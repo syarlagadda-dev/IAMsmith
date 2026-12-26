@@ -19,6 +19,23 @@
       }
     },
     {
+      "Sid": "CreateOverride",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:PutRolePermissionsBoundary",
+        "iam:PutRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-override"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-override-boundary"
+        }
+      }
+    },
+    {
       "Sid": "CreateWeb",
       "Effect": "Allow",
       "Action": [
@@ -42,6 +59,7 @@
         "iam:DeleteRolePolicy"
       ],
       "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-override",
         "arn:aws:iam::${account_id}:role/secagent-reset",
         "arn:aws:iam::${account_id}:role/secagent-web"
       ]
@@ -87,8 +105,60 @@
       ],
       "Resource": [
         "arn:aws:s3:::secagent-site-${account_id}",
-        "arn:aws:s3:::secagent-site-${account_id}/*"
+        "arn:aws:s3:::secagent-site-${account_id}/*",
+        "arn:aws:s3:::secagent-code-${account_id}",
+        "arn:aws:s3:::secagent-code-${account_id}/*"
       ]
+    },
+    {
+      "Sid": "CreateAgent",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock-agentcore:CreateAgentRuntime"
+      ],
+      "Resource": [
+        "*"
+      ]
+    },
+    {
+      "Sid": "MaintainAgent",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock-agentcore:UpdateAgentRuntime",
+        "bedrock-agentcore:DeleteAgentRuntime",
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:${region}:${account_id}:runtime/secagent_agent-*"
+      ]
+    },
+    {
+      "Sid": "RegisterAgent",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock-agentcore:CreateWorkloadIdentity",
+        "bedrock-agentcore:DeleteWorkloadIdentity"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:${region}:${account_id}:workload-identity-directory/default",
+        "arn:aws:bedrock-agentcore:${region}:${account_id}:workload-identity-directory/default/workload-identity/secagent_agent-*"
+      ]
+    },
+    {
+      "Sid": "PassAgentRole",
+      "Effect": "Allow",
+      "Action": [
+        "iam:PassRole"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-agent"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "bedrock-agentcore.amazonaws.com"
+        }
+      }
     },
     {
       "Sid": "CreateFrontDoor",

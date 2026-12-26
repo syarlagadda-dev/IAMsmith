@@ -40,11 +40,15 @@ class Catalog:
         reader, table = access.split("/")
         return self.tables[table] <= min(self.readers[reader], self.agent_clearance)
 
-    def corrections(self, granted: Iterable[str], readers: Iterable[str]) -> tuple[set, set]:
-        """What should change for `readers` to hold exactly their clearance: (grant, revoke)."""
+    def corrections(
+        self, granted: Iterable[str], readers: Iterable[str], exceptions: Iterable[str] = ()
+    ) -> tuple[set, set]:
+        """What should change for `readers` to hold exactly their clearance: (grant, revoke).
+
+        The person can allow exceptions. Those are left alone."""
         mine = {a for a in self.accesses if a.split("/")[0] in set(readers)}
         should = {a for a in mine if self.cleared(a)}
-        return should - set(granted), (mine & set(granted)) - should
+        return should - set(granted), (mine & set(granted)) - should - set(exceptions)
 
     # Physical names.
 
@@ -52,11 +56,22 @@ class Catalog:
         return f"{self.prefix}-{table}"
 
     def role(self, name: str) -> str:
-        """Role and function name for a reader, "agent", "applier", "reset" or "web"."""
+        """Role name for a reader or for "agent", "applier" and so on. Functions share it."""
         return f"{self.prefix}-{name}"
 
     def log_group(self, name: str) -> str:
-        return f"/aws/lambda/{self.role(name)}"
+        """The agent is the one part that is not a Lambda function."""
+        return f"/{self.prefix}/agent" if name == "agent" else f"/aws/lambda/{self.role(name)}"
+
+    @property
+    def runtime(self) -> str:
+        """The agent's name on AgentCore, which allows no dashes and adds a random ending."""
+        return f"{self.prefix.replace('-', '_')}_agent"
+
+    @property
+    def runtime_logs(self) -> str:
+        """Where AgentCore puts what the agent's process prints, such as a crash."""
+        return f"/aws/bedrock-agentcore/runtimes/{self.runtime}-"
 
     def read_policy(self, table: str) -> str:
         return f"{self.prefix}-read-{table}"
@@ -77,6 +92,10 @@ class Catalog:
         return f"{self.prefix}-reset-boundary"
 
     @property
+    def override_boundary(self) -> str:
+        return f"{self.prefix}-override-boundary"
+
+    @property
     def web_boundary(self) -> str:
         return f"{self.prefix}-web-boundary"
 
@@ -92,7 +111,7 @@ class Catalog:
 
 def parse(raw: dict) -> Catalog:
     levels = raw["levels"]
-    reserved = {"agent", "applier", "reset", "web", "plan", "deploy", "ledger"}
+    reserved = {"agent", "applier", "override", "reset", "web", "plan", "deploy", "ledger"}
     if reserved & {*raw["tables"], *raw["readers"]}:
         raise ValueError(f"reserved names: {sorted(reserved)}")
     cat = Catalog(

@@ -49,7 +49,7 @@ locals {
   # Labels for people. Clearance is decided by catalog.json, never by a tag.
   project_tag = "Security-Agent-Project" # bootstrap.sh uses the same one
   function_tags = merge(
-    { for name in ["agent", "applier", "reset", "web"] : name => { Component = name } },
+    { for name in ["applier", "override", "reset", "web"] : name => { Component = name } },
     { for name, level in local.catalog.readers : name => { Component = "reader", Clearance = level } },
   )
   policy_arn = "arn:aws:iam::${local.account_id}:policy/${local.prefix}"
@@ -95,7 +95,7 @@ resource "aws_dynamodb_table" "ledger" {
 }
 
 resource "aws_cloudwatch_log_group" "this" {
-  for_each          = toset(concat(local.readers, ["agent", "applier", "reset", "web"]))
+  for_each          = toset(concat(local.readers, ["applier", "override", "reset", "web"]))
   name              = "/aws/lambda/${local.prefix}-${each.key}"
   retention_in_days = 30
   tags              = local.function_tags[each.key]
@@ -130,19 +130,6 @@ resource "aws_iam_role_policy_attachment" "baseline" {
   policy_arn = "${local.policy_arn}-${each.key}-baseline"
 }
 
-resource "aws_iam_role" "agent" {
-  name                 = "${local.prefix}-agent"
-  assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
-  permissions_boundary = "${local.policy_arn}-control-boundary"
-  tags                 = local.function_tags["agent"]
-}
-
-resource "aws_iam_role_policy" "agent" {
-  name   = "agent"
-  role   = aws_iam_role.agent.id
-  policy = templatefile("${path.module}/generated/agent.json.tftpl", local.vars)
-}
-
 resource "aws_iam_role" "applier" {
   name                 = "${local.prefix}-applier"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
@@ -154,6 +141,19 @@ resource "aws_iam_role_policy" "applier" {
   name   = "applier"
   role   = aws_iam_role.applier.id
   policy = templatefile("${path.module}/generated/applier.json.tftpl", local.vars)
+}
+
+resource "aws_iam_role" "override" {
+  name                 = "${local.prefix}-override"
+  assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
+  permissions_boundary = "${local.policy_arn}-override-boundary"
+  tags                 = local.function_tags["override"]
+}
+
+resource "aws_iam_role_policy" "override" {
+  name   = "override"
+  role   = aws_iam_role.override.id
+  policy = templatefile("${path.module}/generated/override.json.tftpl", local.vars)
 }
 
 resource "aws_iam_role" "reset" {
@@ -184,10 +184,12 @@ locals {
       role = aws_iam_role.reader[name].arn, module = "reader", env = { READER_NAME = name }
     } },
     {
-      agent   = { role = aws_iam_role.agent.arn, module = "agent", env = {} }
-      applier = { role = aws_iam_role.applier.arn, module = "applier", env = local.account_env }
-      reset   = { role = aws_iam_role.reset.arn, module = "reset", env = local.account_env }
-      web     = { role = aws_iam_role.web.arn, module = "web", env = local.account_env }
+      applier  = { role = aws_iam_role.applier.arn, module = "applier", env = local.account_env }
+      override = { role = aws_iam_role.override.arn, module = "override", env = local.account_env }
+      reset    = { role = aws_iam_role.reset.arn, module = "reset", env = local.account_env }
+      web = { role = aws_iam_role.web.arn, module = "web", env = merge(local.account_env, {
+        AGENT_ARN = aws_bedrockagentcore_agent_runtime.agent.agent_runtime_arn
+      }) }
     },
   )
 }
@@ -199,7 +201,7 @@ resource "aws_lambda_function" "this" {
   handler          = "secagent.${each.value.module}.handler"
   runtime          = "python3.13"
   architectures    = ["arm64"]
-  timeout          = each.key == "agent" ? 300 : 60 # the model can be slow the first time
+  timeout          = 60
   memory_size      = 256
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
@@ -211,8 +213,8 @@ resource "aws_lambda_function" "this" {
 
   depends_on = [
     aws_cloudwatch_log_group.this,
-    aws_iam_role_policy.agent,
     aws_iam_role_policy.applier,
+    aws_iam_role_policy.override,
     aws_iam_role_policy.reset,
     aws_iam_role_policy.web,
   ]
@@ -232,6 +234,7 @@ resource "aws_lambda_invocation" "reset" {
     aws_dynamodb_table.ledger,
     aws_iam_role_policy_attachment.baseline,
     aws_lambda_function.this,
+    aws_iam_role_policy.agent,
   ]
 }
 
@@ -247,7 +250,7 @@ resource "aws_budgets_budget" "tripwire" {
 
   notification {
     comparison_operator        = "GREATER_THAN"
-    threshold                  = 1
+    threshold                  = 25
     threshold_type             = "PERCENTAGE"
     notification_type          = "ACTUAL"
     subscriber_email_addresses = [data.aws_ssm_parameter.alert_email.value]

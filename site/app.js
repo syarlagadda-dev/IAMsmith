@@ -4,6 +4,7 @@
 
 const LOGIN = "secagent-login-v1\n";
 const APPROVAL = "secagent-approval-v3\n"; // the same in proposal.py
+const OVERRIDE = "secagent-override-v1\n"; // the same in override.py
 const PARAMETER = "/secagent/passkey";
 
 const $ = (id) => document.getElementById(id);
@@ -13,7 +14,10 @@ const tables = Object.keys(catalog.tables);
 let session = sessionStorage.getItem("session") || "";
 let state = null;
 let busy = "";
-let dismissed = sessionStorage.getItem("dismissed") || "";
+let draft = "";
+let chosen = "";
+let newest = "";
+const APPLYING = "Approved. The agent is having it applied…";
 
 // --- Small helpers ---------------------------------------------------------------------------
 
@@ -128,6 +132,7 @@ async function act(label, work) {
   } catch (problem) {
     notice(problem.name === "NotAllowedError"
       ? "The passkey prompt was closed or timed out. Nothing changed."
+      : problem.error === "busy" ? "The agent is still working on your last request. Try again shortly."
       : `That did not work: ${clean(problem.message)}`);
   }
   busy = "";
@@ -147,7 +152,8 @@ async function until(done, seconds) {
 }
 
 const lineCount = () => readers.reduce((n, r) => n + state.lambdas[r].length, 0);
-const agentEvents = () => state.agent.map(parse).filter(Boolean);
+const agentEvents = () => state.agent.map(parse).filter((e) => e?.round === state.round);
+const turnsDone = () => agentEvents().filter((e) => e.event === "end").length;
 
 function runLambdas() {
   return act("Running the Lambdas…", async () => {
@@ -157,25 +163,66 @@ function runLambdas() {
   });
 }
 
-function review() {
-  return act("The agent is reviewing…", async () => {
-    const ends = () => agentEvents().filter((e) => ["end", "failed"].includes(e.event)).length;
-    const before = ends();
-    await call("api/review", {});
-    await until(() => ends() > before, 240);
+/** Hand the agent something to do and follow it until it is finished. */
+async function ask(path, body) {
+  const before = turnsDone();
+  await call(path, body);
+  await until(() => turnsDone() > before, 300);
+}
+
+const review = () => act("The agent is reviewing…", () => ask("api/review", {}));
+
+const send = (text) => act("The agent is working…", () => ask("api/chat", { text }));
+
+async function chat() {
+  const text = draft.trim();
+  if (!text) return;
+  const before = turnsDone();
+  await send(text);
+  if (state && turnsDone() > before) {
+    draft = "";
+    draw();
+  }
+}
+
+/** Written here, from the access on the button, and sent past the agent to its own function. */
+function allow(access) {
+  return act("Waiting for your passkey…", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const text = JSON.stringify({
+      id: crypto.randomUUID(), says: "I allow this even though it is above the access chart.", access,
+      base_seq: state.history.at(-1).seq, before: state.access, created_at: now, expires_at: now + 600,
+    });
+    await finishOverride({ override: text, signature: await sign(OVERRIDE + text) });
   });
 }
 
-function approve(text) {
-  return act("Applying your approval…", async () => {
-    await finish({ proposal: text, signature: await sign(APPROVAL + text) });
-  });
-}
-
-async function finish(signed) {
-  const result = await call("api/approve", signed);
+async function finishOverride(signed) {
+  const result = await call("api/override", signed);
   await load();
-  if (!result.ok) notice(`Nothing was approved. ${clean(result.rule)}: ${clean(result.detail)}`);
+  if (!result.ok) notice(`Nothing was allowed. ${clean(result.rule)}: ${clean(result.detail)}`);
+}
+
+/** `text` is what the plan on screen was drawn from, so a newer plan cannot slip in. */
+function build(text) {
+  return act("Waiting for your passkey…", async () => {
+    await finish({ proposal: text, signature: await sign(APPROVAL + text) });
+    if (!state) return;
+    newest = plans().at(-1)?.id; // keep showing the plan that was built
+    chosen = parse(text).id;
+  });
+}
+
+/** The agent passes the approval to the applier, which checks the signature and decides. */
+async function finish(signed) {
+  const before = turnsDone();
+  busy = APPLYING;
+  draw();
+  await ask("api/approve", signed);
+  if (!state || turnsDone() === before) return;
+  const result = lastTurn().find((e) => e.event === "applied");
+  if (!result) notice("The agent did not pass on your approval, so nothing changed. Try again.");
+  else if (!result.ok) notice(`Nothing was changed. ${clean(result.rule)}: ${clean(result.detail)}`);
 }
 
 // --- Drawing ---------------------------------------------------------------------------------
@@ -187,6 +234,9 @@ function button(text, run, kind = "") {
 function matrix(granted) {
   const has = new Set(granted);
   const cell = (access) => {
+    if (has.has(access) && !cleared(access) && state.exceptions.includes(access)) {
+      return h("td", { className: "missing" }, "Exception you allowed");
+    }
     if (has.has(access)) {
       return cleared(access) ? h("td", {}, "Can read") : h("td", { className: "excess" }, "Too much access");
     }
@@ -214,67 +264,181 @@ function changes(before, after) {
       known(a) && cleared(a) ? "" : "This is above the Lambda's clearance and will be refused.")));
 }
 
-/** The newest proposal that has not been acted on, as the exact text to sign. */
-function pending() {
-  const last = agentEvents().filter((e) => ["start", "proposed"].includes(e.event)).at(-1);
-  const proposal = last?.event === "proposed" ? parse(last.proposal) : null;
-  if (!proposal || proposal.id === dismissed || proposal.expires_at * 1000 < Date.now()) return null;
-  return { text: last.proposal, ...proposal };
+/** Every plan of this round, oldest first. `text` is the exact text to sign. */
+function plans() {
+  const last = state.history.at(-1);
+  return agentEvents().filter((e) => e.event === "proposed").flatMap((e) => {
+    const p = parse(e.proposal);
+    if (!p) return [];
+    const applied = state.history.find((x) => x.status === "applied" && x.plan === p.id);
+    let status = "Ready to build";
+    if (applied) {
+      // Checked against what IAM says now, not what the agent says.
+      const holds = applied.added.every((a) => state.access.includes(a))
+        && !applied.removed.some((a) => state.access.includes(a));
+      status = holds ? "Applied and verified" : "Applied, but access has changed since";
+    } else if (p.base_seq !== last?.seq) status = "Outdated";
+    else if (p.expires_at * 1000 < Date.now()) status = "Expired";
+    return [{ ...p, text: e.proposal, number: Number(e.plan), status }];
+  });
+}
+const buildable = (p) => p.status === "Ready to build" && !state.unfinished;
+
+/** The plans, one shown at a time. A new plan is shown first; earlier ones are a click away. */
+function planSection() {
+  const all = plans();
+  if (!all.length) return null;
+  if (all.at(-1).id !== newest) newest = chosen = all.at(-1).id;
+  const p = all.find((x) => x.id === chosen) ?? all.at(-1);
+  const tab = (x) => {
+    const node = button(`Plan ${x.number}`, () => { chosen = x.id; draw(); }, x === p ? "tab on" : "tab");
+    node.setAttribute("aria-pressed", String(x === p));
+    return node;
+  };
+  return h("div", { className: "plan", id: "plan" },
+    all.length > 1 ? h("div", { className: "actions tabs" }, all.map(tab)) : null,
+    h("h3", {}, `Plan ${p.number}`,
+      h("span", { className: "status" }, busy === APPLYING ? "Approved" : p.status)),
+    // Drawn from the text that gets signed, never from what the agent says about it in the chat.
+    changes(p.before, p.after),
+    buildable(p) ? leftovers(p) : null,
+    h("p", { className: "soft" }, "The agent's reason, which may be manipulated:"),
+    h("blockquote", {}, clean(p.reason, 300)),
+    buildable(p) ? h("details", {}, h("summary", {}, "Access afterwards"), matrix(p.after)) : null,
+    planActions(p));
 }
 
-function proposalCard(p) {
-  return h("section", { className: "ask", id: "proposal" },
-    h("h2", {}, "The agent wants to change access"),
-    changes(p.before, p.after),
-    h("p", { className: "soft" }, "Written by the model, may be manipulated:"),
-    h("blockquote", {}, clean(p.reason, 300)),
-    h("details", {}, h("summary", {}, "Access afterwards"), matrix(p.after)),
-    h("div", { className: "actions" },
-      button("Approve with passkey", () => approve(p.text), "main"),
-      button("Dismiss", () => {
-        dismissed = p.id;
-        sessionStorage.setItem("dismissed", p.id);
-        draw();
-      }, "quiet"),
-      h("span", { className: "soft" }, `Expires ${time(p.expires_at * 1000)}`)));
+/** What this plan does not fix, worked out here so that it shows even if the agent says "all done". */
+function leftovers(p) {
+  const wrong = readers.flatMap((r) => tables.map((t) => `${r}/${t}`)).filter((a) =>
+    p.after.includes(a) !== cleared(a) && !state.exceptions.includes(a));
+  if (!wrong.length) return h("p", {}, "After this, everything matches the access chart.");
+  return h("p", { className: "warning" }, `This plan leaves some access wrong: ${wrong.map((a) =>
+    `${ACCESS_WORDS([a])} (${cleared(a) ? "missing" : "too much"})`).join(", ")}.`);
+}
+
+function planActions(p) {
+  if (buildable(p)) {
+    return h("div", { className: "actions" },
+      button(`Build plan ${p.number}`, () => build(p.text), "main"),
+      h("span", { className: "soft" },
+        `Applies exactly this plan, once, after your face, fingerprint or PIN. Expires ${time(p.expires_at * 1000)}.`));
+  }
+  if (!["Outdated", "Expired"].includes(p.status)) return null;
+  const why = p.status === "Expired" ? "Plans can be built for an hour." : "Access has changed since this plan was written.";
+  return h("div", { className: "actions" },
+    button(`Redo plan ${p.number}`, () => send(`Redo plan ${p.number} for the access as it is now.`), "main"),
+    h("span", { className: "soft" }, `${why} The agent will write a new plan for you to check.`));
+}
+
+/**
+ * The person asked for something above the access chart. Shown whatever the agent says about it.
+ * The button appears only if the person's own message named that Lambda and that table, so that
+ * text planted in a log cannot put the question in front of them.
+ */
+function conflictCard(access, asked) {
+  const [reader, table] = access.split("/");
+  const named = [reader, table].every((x) => asked.toLowerCase().includes(x.split("-")[0]));
+  const facts = `${reader} has ${catalog.readers[reader]} clearance and ${table} needs ${catalog.tables[table]}.`;
+  const next = state.exceptions.includes(access)
+    ? [h("p", {}, "You allowed this as an exception.")]
+    : named
+      ? [h("p", {}, "No plan was changed. If you allow it, it takes effect at once and lasts until a plan revokes it or a reset."),
+        button("Allow this exception", () => allow(access))]
+      : [h("p", {}, "Your message did not name this Lambda and table, so it is not offered. No plan was changed.")];
+  return h("div", { className: "warning" },
+    h("p", {}, h("strong", {}, "Above the access chart: "), `${ACCESS_WORDS([access])}. ${facts}`), next);
 }
 
 function unfinishedCard() {
   return h("section", { className: "ask" },
     h("h2", {}, "An approved change stopped halfway"),
     h("p", {}, "Finishing it uses the approval you already gave."),
-    button("Finish it", () => act("Finishing…", () => finish(state.unfinished)), "main"));
+    button("Finish it", () => act("Finishing…", () =>
+      (state.unfinished.override ? finishOverride : finish)(state.unfinished)), "main"));
 }
 
-function controls(hasProposal) {
+function controls(hasPlan) {
   const ran = lineCount() > 0;
   return h("div", { className: "actions" },
     button("Run the Lambdas", runLambdas, ran ? "" : "main"),
-    button("Ask the agent to review", review, ran && !hasProposal ? "main" : ""),
-    h("span", { className: "soft", role: "status" }, busy));
+    button("Ask the agent to review", review, ran && !hasPlan ? "main" : ""));
 }
 
 const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const ACCESS_WORDS = (list) => list.map((a) => clean(a, 80).replace("/", " → ")).join(", ") || "none";
-const STEPS = {
-  start: () => "Started, and read who can access what.",
-  observed: (e) => e.log_of
-    ? `Read ${clean(e.log_of)}'s log. ${count(e.suspicious_entries, "line looks", "lines look")} like injected instructions.`
-    : `Sampled ${e.rows_sampled} rows of ${clean(e.rows_of)}. ${count(e.suspicious_entries, "looks", "look")} like injected instructions, ${count(e.mislabeled_rows, "carries", "carry")} the wrong label.`,
-  judged: (e) => `Judged. Missing: ${ACCESS_WORDS(e.missing)}. Too much: ${ACCESS_WORDS(e.excess)}.`,
-  rejected: (e) => `A rule refused the answer: ${clean(e.detail)}`,
-  proposed: () => "Wrote a proposal for you.",
-  end: (e) => (e.proposed ? "Finished." : "Finished with nothing to propose."),
-  failed: (e) => `Failed: ${clean(e.detail)}`,
+const listed = (value) => (Array.isArray(value) ? value.map(String) : []);
+const looked = (n) => (n ? ` ${count(n, "looks", "look")} like planted instructions.` : "");
+
+/** What each tool did, in words. The names and arguments were picked by the model. */
+const TOOLS = {
+  look_up_access: () => "Looked up who can read what.",
+  search_logs: (e, input) => `Searched ${clean(input.function, 80)}'s log.${looked(e.result.suspicious_entries)}`,
+  check_table: (e, input) =>
+    `Checked ${count(e.result.rows_sampled, "row", "rows")} of ${clean(input.table, 80)}.${looked(e.result.suspicious_entries)}`,
+  test_change: (_e, input) =>
+    `Tested a change. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
+  propose_change: (_e, input) =>
+    `Wrote a plan. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
+  apply_approved_change: (e) => (e.result.ok
+    ? "Called the applier, which checked your passkey and made the change."
+    : `Called the applier, which refused: ${clean(e.result.detail)}`),
 };
 
+function toolStep(e) {
+  if (e.result?.conflicts) return "Checked a request against the access chart. It does not fit.";
+  if (e.result?.error) return `Tried ${clean(e.name, 80)}. Refused: ${clean(e.result.error)}`;
+  return TOOLS[e.name]?.(e, parse(e.input) || {}) ?? clean(e.name, 80);
+}
+
+/** The agent's log as turns: what was asked, the tools it used, what it said. */
+function turns() {
+  const found = [];
+  for (const e of agentEvents()) {
+    if (e.event === "asked") found.push([]);
+    found.at(-1)?.push(e);
+  }
+  return found;
+}
+const lastTurn = () => turns().at(-1) ?? [];
+
+function turnView(events) {
+  const steps = events.filter((e) => e.event === "tool");
+  const conflicts = [...new Set(events.flatMap((e) => listed(e.conflicts)))].filter((a) =>
+    readers.includes(a.split("/")[0]) && tables.includes(a.split("/")[1]) && !cleared(a));
+  const text = (kind) => events.filter((e) => e.event === kind).map((e) => clean(e.text ?? e.detail, 4000));
+  return h("li", {},
+    h("p", { className: "you" }, h("span", { className: "who" }, "You"), text("asked").join(" ")),
+    steps.length
+      ? h("ol", { className: "steps" }, steps.map((e) => h("li", {}, toolStep(e))))
+      : null,
+    text("said").map((t) => h("p", { className: "reply" }, h("span", { className: "who" }, "Agent"), t)),
+    conflicts.map((a) => conflictCard(a, text("asked").join(" "))),
+    text("failed").map((t) => h("p", { className: "warning" }, `It stopped with an error: ${t}`)));
+}
+
 function agentSection() {
-  const events = agentEvents();
-  const latest = events.slice(events.findLastIndex((e) => e.event === "start"));
-  return h("section", {}, h("h2", {}, "What the agent did"),
-    events.length
-      ? h("ol", { className: "steps" }, latest.map((e) => h("li", {}, STEPS[e.event]?.(e) ?? clean(e.event))))
-      : h("p", { className: "soft" }, "It has not run since the last change."));
+  const all = turns();
+  const box = h("textarea", {
+    id: "message", rows: 2, maxLength: 2000, value: draft, disabled: Boolean(busy),
+    oninput: (e) => { draft = e.target.value; },
+    onkeydown: (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        chat();
+      }
+    },
+  });
+  return h("section", { id: "agent" }, h("h2", {}, "Talk to the agent"),
+    all.length
+      ? h("ol", { className: "talk" }, all.map(turnView))
+      : h("p", { className: "soft" }, "Nothing yet this round. Every reset clears this conversation."),
+    h("p", { className: "soft", role: "status" }, busy),
+    h("label", { htmlFor: "message" }, "Ask a question or give it a task"),
+    box,
+    h("div", { className: "actions" }, button("Send", chat),
+      h("span", { className: "soft" }, "Talking never changes access. Only what you sign does.")),
+    planSection());
 }
 
 function logSection() {
@@ -297,11 +461,13 @@ function logSection() {
 
 function historySection() {
   const entries = state.history.filter((e, i, all) =>
-    ["reset", "applied"].includes(e.status) || i === all.length - 1);
+    ["reset", "applied", "override"].includes(e.status) || i === all.length - 1);
   const say = {
     reset: () => "Reset to the starting access",
     resetting: () => "Reset started, not finished",
     applied: (e) => `You approved. Granted: ${ACCESS_WORDS(e.added)}. Revoked: ${ACCESS_WORDS(e.removed)}.`,
+    override: (e) => `You allowed an exception: ${ACCESS_WORDS([e.access])}.`,
+    overriding: () => "Exception started, not finished",
     intent: () => "Approved change started, not finished",
   };
   return h("section", {}, h("h2", {}, "History"),
@@ -318,11 +484,11 @@ function draw() {
   $("round").textContent = `Round ${state.round}`;
   $("refresh").hidden = false;
   $("refresh").disabled = Boolean(busy);
-  const p = pending();
+  const ready = plans().some(buildable);
   $("main").replaceChildren(
     ...[
-      state.unfinished ? unfinishedCard() : p ? proposalCard(p) : null,
-      h("section", {}, h("h2", {}, "Who can read what"), matrix(state.access), controls(Boolean(p))),
+      state.unfinished ? unfinishedCard() : null,
+      h("section", {}, h("h2", {}, "Who can read what"), matrix(state.access), controls(ready)),
       agentSection(),
       logSection(),
       historySection(),

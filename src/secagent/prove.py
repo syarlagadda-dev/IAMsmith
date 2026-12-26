@@ -174,6 +174,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     boundary = docs[f"{cat.prefix}-reader-boundary"]
     policy_arn, role_boundary = context("iam:PolicyARN"), context("iam:PermissionsBoundary")
     web_boundary = _policy(f"{cat.prefix}-web-boundary")
+    override_boundary = _policy(f"{cat.prefix}-override-boundary")
     reset_boundary = _policy(f"{cat.prefix}-reset-boundary")
     reader_boundary = _policy(f"{cat.prefix}-reader-boundary")
     control_boundary = _policy(f"{cat.prefix}-control-boundary")
@@ -211,17 +212,35 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     sampled = [t for t, level in cat.tables.items() if level <= cat.agent_rows]
     managed = [reader_logs[r] for r, level in cat.readers.items() if level <= cat.agent_clearance]
     model = f"arn:aws:bedrock:{REGION}::foundation-model/{cat.agent_model}"
+    own_log = f"/{cat.prefix}/agent"
+
+    def functions(*names: str) -> z3.BoolRef:
+        base = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{cat.prefix}-"
+        return _is(RESOURCE, *(base + n for n in names))
+
     agent_spec = z3.Or(
         z3.And(_is(ACTION, "bedrock:invokemodel"), _is(RESOURCE, model)),
         z3.And(_is(ACTION, "dynamodb:scan"), _tables(cat, *sampled)),
-        z3.And(_is(ACTION, "logs:filterlogevents"), _logs(*managed)),
+        z3.And(_is(ACTION, "logs:filterlogevents"), _logs(*managed, own_log)),
         z3.And(_is(ACTION, "dynamodb:query"), _tables(cat, "ledger")),
         sees_access,
-        _writes_log(f"/aws/lambda/{cat.prefix}-agent"),
+        z3.And(_is(ACTION, "lambda:invokefunction"), functions("applier")),
+        _writes_log(own_log),
+        z3.And(
+            _is(ACTION, "logs:createlogstream", "logs:putlogevents", "logs:describelogstreams"),
+            z3.PrefixOf(
+                z3.StringVal(
+                    f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:"
+                    f"/aws/bedrock-agentcore/runtimes/{cat.prefix}_agent-"
+                ),
+                RESOURCE,
+            ),
+        ),
     )
     results.append(
         never(
-            "Agent: can only look, within its clearance, ask its one model and write its own log",
+            "Agent: can only look, within its clearance, ask its one model, call the applier and "
+            "write its own logs",
             z3.And(effective([docs["agent"]]), z3.Not(agent_spec)),
         )
     )
@@ -257,10 +276,6 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         _writes_log(f"/aws/lambda/{cat.prefix}-applier"),
     )
 
-    def functions(*names: str) -> z3.BoolRef:
-        base = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{cat.prefix}-"
-        return _is(RESOURCE, *(base + n for n in names))
-
     web_spec = z3.Or(
         z3.And(
             _is(ACTION, "iam:listattachedrolepolicies", "iam:listrolepolicies", "iam:getrole"),
@@ -268,11 +283,20 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         ),
         z3.And(
             _is(ACTION, "logs:filterlogevents"),
-            _logs(*reader_logs.values(), f"/aws/lambda/{cat.prefix}-agent"),
+            _logs(*reader_logs.values(), own_log),
         ),
         z3.And(_is(ACTION, "dynamodb:query"), _tables(cat, "ledger")),
         reads_passkey,
-        z3.And(_is(ACTION, "lambda:invokefunction"), functions(*readers, "agent", "applier")),
+        z3.And(_is(ACTION, "lambda:invokefunction"), functions(*readers, "override")),
+        z3.And(
+            _is(ACTION, "bedrock-agentcore:invokeagentruntime"),
+            z3.PrefixOf(
+                z3.StringVal(
+                    f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT}:runtime/{cat.prefix}_agent-"
+                ),
+                RESOURCE,
+            ),
+        ),
         _writes_log(f"/aws/lambda/{cat.prefix}-web"),
     )
     hostile_web = effective([ANY_POLICY], docs[f"{cat.prefix}-web-boundary"])
@@ -297,6 +321,19 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
         _writes_log(f"/aws/lambda/{cat.prefix}-reset"),
     )
+    override_spec = z3.Or(
+        z3.And(
+            _is(ACTION, attach),
+            _roles(cat, *readers),
+            _is(policy_arn, *read_policies),
+            role_boundary == reader_boundary,
+        ),
+        sees_access,
+        reads_passkey,
+        z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
+        _writes_log(f"/aws/lambda/{cat.prefix}-override"),
+    )
+    hostile_override = effective([ANY_POLICY], docs[f"{cat.prefix}-override-boundary"])
     hostile_reset = effective([ANY_POLICY], docs[f"{cat.prefix}-reset-boundary"])
     control = effective([ANY_POLICY], docs[f"{cat.prefix}-control-boundary"])
     results += [
@@ -318,7 +355,13 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             z3.And(z3.Or(hostile_reset, effective([docs["reset"]])), z3.Not(reset_spec)),
         ),
         never(
-            "Web page server: no policy, however hostile, lets it change access or read a table",
+            "Override: no policy, however hostile, lets it do more than give the three Lambdas "
+            "read access to the three tables",
+            z3.And(z3.Or(hostile_override, effective([docs["override"]])), z3.Not(override_spec)),
+        ),
+        never(
+            "Web page server: no policy, however hostile, lets it change access itself, call the "
+            "applier or read a table",
             z3.And(z3.Or(hostile_web, effective([docs["web"]])), z3.Not(web_spec)),
         ),
     ]
@@ -331,7 +374,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         z3.Concat(
             z3.Union(*[z3.Re(f"{s}:") for s in
                        ("iam", "dynamodb", "logs", "lambda", "budgets", "ssm", "s3",
-                        "cloudfront", "resource-groups")]),
+                        "cloudfront", "resource-groups", "bedrock-agentcore")]),
             z3.Union(*[z3.Re(verb) for verb in ("get", "list", "describe", "view")]),
             z3.Star(z3.AllChar(z3.ReSort(z3.StringSort()))),
         ),
@@ -340,11 +383,13 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         ACTION, "dynamodb:getitem", "dynamodb:batchgetitem", "dynamodb:query", "dynamodb:scan",
         "dynamodb:putitem", "dynamodb:updateitem", "dynamodb:deleteitem", "logs:filterlogevents",
         "logs:getlogevents", "logs:startquery",
-        "ssm:putparameter", "ssm:deleteparameter",
+        "ssm:putparameter", "ssm:deleteparameter", "bedrock-agentcore:invokeagentruntime",
+        "bedrock-agentcore:invokeagentruntimecommand",
     )  # fmt: skip
     own_boundary = z3.Or(
         z3.And(_roles(cat, *readers), role_boundary == reader_boundary),
         z3.And(_roles(cat, "agent", "applier"), role_boundary == control_boundary),
+        z3.And(_roles(cat, "override"), role_boundary == override_boundary),
         z3.And(_roles(cat, "reset"), role_boundary == reset_boundary),
         z3.And(_roles(cat, "web"), role_boundary == web_boundary),
     )
@@ -357,7 +402,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             z3.And(
                 z3.PrefixOf(z3.StringVal("iam:"), ACTION),
                 z3.Not(read_only),
-                z3.Not(_roles(cat, *readers, "agent", "applier", "reset", "web")),
+                z3.Not(_roles(cat, *readers, "agent", "applier", "override", "reset", "web")),
             ),
         ),
         never_any(
@@ -387,7 +432,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         ),
         never_any(
             "Deploy and plan: cannot read or write table rows, read logs, replace your passkey, "
-            "call any function but reset, or open any but the page's server",
+            "talk to the agent, call any function but reset, or open any but the page's server",
             deployer,
             z3.Or(
                 contents,

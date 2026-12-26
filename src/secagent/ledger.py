@@ -5,6 +5,8 @@ carry the signed proposal, so an auditor can re-verify every approval from the l
 
 A reset writes "resetting" and "reset" the same way and starts a new round. History is kept.
 Proposals name the entry they follow, so a reset also makes every earlier proposal stale.
+
+An exception to the access chart writes "overriding" and "override", with its own signed statement.
 """
 
 from __future__ import annotations
@@ -26,21 +28,25 @@ class Entry:
     seq: int
     round: int
     at: int  # milliseconds since 1970
-    status: str  # "intent" then "applied", or "resetting" then "reset"
-    proposal: str  # for a reset, the starting access instead
+    status: str  # "intent" then "applied", "resetting" then "reset", "overriding" then "override"
+    proposal: str  # for a reset, the starting access; for an exception, its statement
     signature: str  # empty for a reset
     prev_hash: str
     hash: str = ""
 
     @property
     def unfinished(self) -> bool:
-        return self.status in ("intent", "resetting")
+        return self.status in ("intent", "resetting", "overriding")
 
     @property
     def access(self) -> list[str]:
         """The access this entry leads to."""
         content = json.loads(self.proposal)
-        return content if self.status in ("resetting", "reset") else content["after"]
+        if self.status in ("resetting", "reset"):
+            return content
+        if self.status in ("overriding", "override"):
+            return sorted({*content["before"], content["access"]})
+        return content["after"]
 
     def digest(self) -> str:
         body = [self.seq, self.round, self.at, self.status, self.proposal, self.signature,

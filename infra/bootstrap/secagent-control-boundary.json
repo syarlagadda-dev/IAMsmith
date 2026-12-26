@@ -21,7 +21,8 @@
       "Resource": [
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
       ]
     },
     {
@@ -57,18 +58,40 @@
       ]
     },
     {
-      "Sid": "WriteOwnLog5",
+      "Sid": "CallApplier5",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:InvokeFunction"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-applier"
+      ]
+    },
+    {
+      "Sid": "WriteOwnLog6",
       "Effect": "Allow",
       "Action": [
         "logs:CreateLogStream",
         "logs:PutLogEvents"
       ],
       "Resource": [
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-agent:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
       ]
     },
     {
-      "Sid": "GrantClientReader6",
+      "Sid": "WriteCrashLog7",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents",
+        "logs:DescribeLogStreams"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/secagent_agent-*"
+      ]
+    },
+    {
+      "Sid": "GrantClientReader8",
       "Effect": "Allow",
       "Action": [
         "iam:AttachRolePolicy"
@@ -88,7 +111,7 @@
       }
     },
     {
-      "Sid": "GrantDevReader7",
+      "Sid": "GrantDevReader9",
       "Effect": "Allow",
       "Action": [
         "iam:AttachRolePolicy"
@@ -109,7 +132,7 @@
       }
     },
     {
-      "Sid": "GrantAdminReader8",
+      "Sid": "GrantAdminReader10",
       "Effect": "Allow",
       "Action": [
         "iam:AttachRolePolicy"
@@ -131,7 +154,7 @@
       }
     },
     {
-      "Sid": "Revoke9",
+      "Sid": "Revoke11",
       "Effect": "Allow",
       "Action": [
         "iam:DetachRolePolicy"
@@ -155,7 +178,7 @@
       }
     },
     {
-      "Sid": "SeeAccess10",
+      "Sid": "SeeAccess12",
       "Effect": "Allow",
       "Action": [
         "iam:ListAttachedRolePolicies"
@@ -167,7 +190,7 @@
       ]
     },
     {
-      "Sid": "AppendLedger11",
+      "Sid": "AppendLedger13",
       "Effect": "Allow",
       "Action": [
         "dynamodb:PutItem",
@@ -178,7 +201,7 @@
       ]
     },
     {
-      "Sid": "ReadPasskey12",
+      "Sid": "ReadPasskey14",
       "Effect": "Allow",
       "Action": [
         "ssm:GetParameter"
@@ -188,7 +211,7 @@
       ]
     },
     {
-      "Sid": "WriteOwnLog13",
+      "Sid": "WriteOwnLog15",
       "Effect": "Allow",
       "Action": [
         "logs:CreateLogStream",

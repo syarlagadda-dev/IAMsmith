@@ -50,6 +50,19 @@ class Arns:
     def site(self) -> str:
         return f"arn:aws:s3:::{self.cat.prefix}-site-{self.account}"
 
+    @property
+    def code(self) -> str:
+        return f"arn:aws:s3:::{self.cat.prefix}-code-{self.account}"
+
+    def runtime(self, tail: str = "*") -> str:
+        """The agent on AgentCore. AWS adds a random ending to its name, hence the wildcard."""
+        base = f"arn:aws:bedrock-agentcore:{self.region}:{self.account}:runtime"
+        return f"{base}/{self.cat.runtime}-{tail}"
+
+    def runtime_logs(self) -> str:
+        base = f"arn:aws:logs:{self.region}:{self.account}:log-group"
+        return f"{base}:{self.cat.runtime_logs}*"
+
     def function(self, name: str) -> str:
         return f"arn:aws:lambda:{self.region}:{self.account}:function:{self.cat.role(name)}"
 
@@ -103,18 +116,25 @@ def reader_boundary(a: Arns) -> dict:
 
 
 def agent(a: Arns) -> dict:
-    """The agent looks, asks one model and writes its own log. It cannot change anything."""
+    """The agent looks, asks one model, writes its own log, and may call the applier.
+
+    Calling the applier is safe to allow because the applier does nothing without a signature from
+    the person's passkey. The agent cannot change access itself.
+    """
     cat = a.cat
     managed = [r for r, level in cat.readers.items() if level <= cat.agent_clearance]
     tables = [t for t, level in cat.tables.items() if level <= cat.agent_rows]
     allows = [
         _allow("SampleRows", ["dynamodb:Scan"], [a.table(t) for t in tables]),
-        _allow("ReadLogs", ["logs:FilterLogEvents"], [a.logs(r) for r in managed]),
+        _allow("ReadLogs", ["logs:FilterLogEvents"],
+               [a.logs(r) for r in (*managed, "agent")]),
         _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], [a.role(r) for r in cat.readers]),
         _allow("AskModel", ["bedrock:InvokeModel"], [a.model()]),
         _allow("ReadLedger", ["dynamodb:Query"], [a.table("ledger")]),
+        _allow("CallApplier", ["lambda:InvokeFunction"], [a.function("applier")]),
         _allow("WriteOwnLog", LOG_WRITE, [a.logs("agent")]),
-    ]
+        _allow("WriteCrashLog", [*LOG_WRITE, "logs:DescribeLogStreams"], [a.runtime_logs()]),
+    ]  # fmt: skip
     return _doc([*allows, _only_on(allows)])
 
 
@@ -164,6 +184,28 @@ def control_boundary(a: Arns) -> dict:
     return _doc([{**s, "Sid": f"{s['Sid']}{i}"} for i, s in enumerate(allows)])
 
 
+def override(a: Arns) -> dict:
+    """May attach any table's read policy to any of the Lambdas, which is the point of it.
+
+    AWS cannot check the person's signature, so if this function's code were hijacked it could give
+    the Lambdas read access to all three tables. It could not revoke, touch any other role or
+    policy, or forge the signature that its ledger entry needs, so the audit would show it.
+    """
+    cat = a.cat
+    readers = [a.role(r) for r in cat.readers]
+    return _doc(
+        [
+            _allow("GrantAnyTable", ["iam:AttachRolePolicy"], readers,
+                   StringEquals={"iam:PermissionsBoundary": a.policy(cat.reader_boundary)},
+                   ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in cat.tables]}),
+            _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], readers),
+            _allow("AppendLedger", ["dynamodb:PutItem", "dynamodb:Query"], [a.table("ledger")]),
+            _allow("ReadPasskey", ["ssm:GetParameter"], [a.passkey()]),
+            _allow("WriteOwnLog", LOG_WRITE, [a.logs("override")]),
+        ]
+    )  # fmt: skip
+
+
 def reset(a: Arns) -> dict:
     """Puts the experiment back to its start. Runs on every Terraform apply, with no AI.
 
@@ -208,14 +250,14 @@ def reset(a: Arns) -> dict:
 
 
 def web(a: Arns) -> dict:
-    """The page's server: look, and start this project's functions. It changes nothing itself.
+    """The page's server: look, run the Lambdas, and talk to the agent. It changes nothing.
 
-    It may call the applier because the applier does nothing without a passkey signature.
+    It cannot reach the applier. An approval goes to the agent, which passes it on. It may call the
+    override function, which does nothing without a passkey signature of its own kind.
     """
     cat = a.cat
     readers = [a.role(r) for r in cat.readers]
     looks = ["iam:ListAttachedRolePolicies", "iam:ListRolePolicies", "iam:GetRole"]
-    starts = [a.function(n) for n in (*cat.readers, "agent", "applier")]
     return _doc(
         [
             _allow("SeeAccess", looks, readers),
@@ -223,7 +265,9 @@ def web(a: Arns) -> dict:
                    [a.logs(n) for n in (*cat.readers, "agent")]),
             _allow("ReadLedger", ["dynamodb:Query"], [a.table("ledger")]),
             _allow("ReadPasskey", ["ssm:GetParameter"], [a.passkey()]),
-            _allow("Start", ["lambda:InvokeFunction"], starts),
+            _allow("RunReaders", ["lambda:InvokeFunction"], [a.function(r) for r in cat.readers]),
+            _allow("PassOnOverride", ["lambda:InvokeFunction"], [a.function("override")]),
+            _allow("TalkToAgent", ["bedrock-agentcore:InvokeAgentRuntime"], [a.runtime()]),
             _allow("WriteOwnLog", LOG_WRITE, [a.logs("web")]),
         ]
     )  # fmt: skip
@@ -247,12 +291,12 @@ PLAN_READS = {
 
 def _deployed(a: Arns) -> dict[str, list[str]]:
     cat = a.cat
-    lambdas = [*cat.readers, "agent", "applier", "reset", "web"]
-    groups = [a.logs(n) for n in lambdas]
+    lambdas = [*cat.readers, "applier", "override", "reset", "web"]
+    groups = [a.logs(n) for n in (*lambdas, "agent")]
     return {
-        "Roles": [a.role(n) for n in lambdas],
+        "Roles": [a.role(n) for n in (*lambdas, "agent")],
         "Tables": [a.table(t) for t in (*cat.tables, "ledger")],
-        "Logs": [arn for g in groups for arn in (g, g[:-2])],
+        "Logs": [*(arn for g in groups for arn in (g, g[:-2])), a.runtime_logs()],
         "Functions": [a.function(n) for n in lambdas],
         "Budget": [f"arn:aws:budgets::{a.account}:budget/{cat.prefix}-tripwire"],
         "State": [f"arn:aws:s3:::{cat.prefix}-tfstate-{a.account}"],
@@ -279,7 +323,11 @@ def plan(a: Arns) -> dict:
             _allow("ListLogGroups", ["logs:DescribeLogGroups"], ["*"]),
             _allow("ReadSetup", ["ssm:GetParameter"], [setup]),
             _allow("FindState", ["s3:ListBucket"], arns["State"]),
-            _allow("ReadSite", ["s3:Get*", "s3:List*"], [a.site, f"{a.site}/*"]),
+            _allow("ReadSite", ["s3:Get*", "s3:List*"],
+                   [arn for bucket in (a.site, a.code) for arn in (bucket, f"{bucket}/*")]),
+            _allow("ReadAgent",
+                   ["bedrock-agentcore:GetAgentRuntime", "bedrock-agentcore:ListTagsForResource"],
+                   [a.runtime()]),
             _allow("ReadFrontDoor",
                    ["cloudfront:GetDistribution", "cloudfront:GetOriginAccessControl",
                     "cloudfront:ListTagsForResource"],
@@ -302,6 +350,7 @@ def deploy(a: Arns) -> dict:
     under_reader = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
     under_control = {"iam:PermissionsBoundary": a.policy(cat.control_boundary)}
     baselines = {"iam:PolicyARN": [a.policy(cat.baseline_policy(r)) for r in cat.readers]}
+    functions = [*cat.readers, "applier", "override", "reset", "web"]
     lambda_only = {"iam:PassedToService": "lambda.amazonaws.com"}
     state = f"{arns['State'][0]}/terraform.tfstate"
     return _doc(
@@ -318,7 +367,7 @@ def deploy(a: Arns) -> dict:
                    ["iam:DeleteRole", "iam:UpdateAssumeRolePolicy", "iam:UpdateRole",
                     "iam:TagRole", "iam:UntagRole"],
                    arns["Roles"]),
-            _allow("PassRoles", ["iam:PassRole"], arns["Roles"],
+            _allow("PassRoles", ["iam:PassRole"], [a.role(n) for n in functions],
                    StringEquals=lambda_only),
             _allow("MaintainTables",
                    ["dynamodb:CreateTable", "dynamodb:UpdateTable", "dynamodb:DeleteTable",
@@ -345,9 +394,12 @@ def deploy(a: Arns) -> dict:
 def deploy_page(a: Arns) -> dict:
     """The rest of the deploy role, split off because IAM limits a policy's size.
 
-    Covers the reset function, the page's server, and the page itself.
+    Covers the reset and override functions, the page and its server, and the agent on AgentCore.
     """
     cat, web = a.cat, a.function("web")
+    identities = f"arn:aws:bedrock-agentcore:{a.region}:{a.account}:workload-identity-directory"
+    identity = f"{identities}/default/workload-identity/{cat.runtime}-*"
+    agentcore_only = {"iam:PassedToService": "bedrock-agentcore.amazonaws.com"}
 
     def under(boundary: str) -> dict:
         return {"iam:PermissionsBoundary": a.policy(boundary)}
@@ -357,8 +409,11 @@ def deploy_page(a: Arns) -> dict:
         [
             _allow("CreateReset", create, [a.role("reset")],
                    StringEquals=under(cat.reset_boundary)),
+            _allow("CreateOverride", create, [a.role("override")],
+                   StringEquals=under(cat.override_boundary)),
             _allow("CreateWeb", create, [a.role("web")], StringEquals=under(cat.web_boundary)),
-            _allow("MaintainThose", ["iam:DeleteRolePolicy"], [a.role("reset"), a.role("web")]),
+            _allow("MaintainThose", ["iam:DeleteRolePolicy"],
+                   [a.role(n) for n in ("override", "reset", "web")]),
             _allow("Reset", ["lambda:InvokeFunction"], [a.function("reset")]),
             _allow("OpenWeb",
                    ["lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig",
@@ -370,7 +425,19 @@ def deploy_page(a: Arns) -> dict:
                     "s3:DeleteBucketPolicy", "s3:PutBucketPublicAccessBlock",
                     "s3:PutObject", "s3:DeleteObject", "s3:PutBucketTagging",
                     "s3:TagResource", "s3:UntagResource"],
-                   [a.site, f"{a.site}/*"]),
+                   [arn for bucket in (a.site, a.code) for arn in (bucket, f"{bucket}/*")]),
+            _allow("CreateAgent", ["bedrock-agentcore:CreateAgentRuntime"], ["*"]),
+            _allow("MaintainAgent",
+                   ["bedrock-agentcore:UpdateAgentRuntime", "bedrock-agentcore:DeleteAgentRuntime",
+                    "bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"],
+                   [a.runtime()]),
+            # AgentCore registers one of these for every agent, on behalf of whoever creates it.
+            _allow("RegisterAgent",
+                   ["bedrock-agentcore:CreateWorkloadIdentity",
+                    "bedrock-agentcore:DeleteWorkloadIdentity"],
+                   [f"{identities}/default", identity]),
+            _allow("PassAgentRole", ["iam:PassRole"], [a.role("agent")],
+                   StringEquals=agentcore_only),
             _allow("CreateFrontDoor",
                    ["cloudfront:CreateDistribution", "cloudfront:CreateOriginAccessControl"],
                    ["*"]),
@@ -397,6 +464,7 @@ def managed(a: Arns) -> dict[str, dict]:
         cat.reader_boundary: reader_boundary(a),
         cat.control_boundary: control_boundary(a),
         cat.reset_boundary: reset(a),
+        cat.override_boundary: override(a),
         cat.web_boundary: web(a),
         **{cat.read_policy(t): read_table(a, t) for t in cat.tables},
         **{cat.baseline_policy(r): reader_baseline(a, r) for r in cat.readers},
@@ -406,7 +474,7 @@ def managed(a: Arns) -> dict[str, dict]:
     }
 
 
-INLINE = {"agent": agent, "applier": applier, "reset": reset, "web": web}
+INLINE = {"agent": agent, "applier": applier, "override": override, "reset": reset, "web": web}
 
 
 def render_all(cat: Catalog) -> dict[str, str]:

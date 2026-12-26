@@ -95,6 +95,12 @@ put_role secagent-plan pull_request "" secagent-plan
 put_role secagent-deploy environment:production \
   ",\"$ISSUER:ref\":\"refs/heads/main\"" secagent-plan secagent-deploy secagent-deploy-page
 
+# AgentCore keeps its agents' identities under this role of its own. Made here, once per account, so
+# that the pipeline needs no right to create roles outside the project.
+aws iam get-role --role-name AWSServiceRoleForBedrockAgentCoreRuntimeIdentity >/dev/null 2>&1 ||
+  aws iam create-service-linked-role \
+    --aws-service-name runtime-identity.bedrock-agentcore.amazonaws.com >/dev/null
+
 echo "4/5 State bucket"
 aws s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1 ||
   aws s3api create-bucket --bucket "$BUCKET" >/dev/null
@@ -107,7 +113,7 @@ aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" --lifecycle-conf
 
 echo "5/5 Alert address"
 if ! aws ssm get-parameter --name /secagent/alert-email >/dev/null 2>&1; then
-  read -rp "Email for the one-cent cost alert: " EMAIL
+  read -rp "Email for the 25-cent cost alert: " EMAIL
   aws ssm put-parameter --type String --name /secagent/alert-email --value "$EMAIL" \
     --tags "${TAG[@]}" >/dev/null
 fi

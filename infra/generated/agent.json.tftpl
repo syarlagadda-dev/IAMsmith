@@ -21,7 +21,8 @@
       "Resource": [
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
       ]
     },
     {
@@ -57,6 +58,16 @@
       ]
     },
     {
+      "Sid": "CallApplier",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:InvokeFunction"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-applier"
+      ]
+    },
+    {
       "Sid": "WriteOwnLog",
       "Effect": "Allow",
       "Action": [
@@ -64,7 +75,19 @@
         "logs:PutLogEvents"
       ],
       "Resource": [
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-agent:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
+      ]
+    },
+    {
+      "Sid": "WriteCrashLog",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents",
+        "logs:DescribeLogStreams"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/secagent_agent-*"
       ]
     },
     {
@@ -79,10 +102,12 @@
         "arn:aws:iam::${account_id}:role/secagent-admin-reader",
         "arn:aws:iam::${account_id}:role/secagent-client-reader",
         "arn:aws:iam::${account_id}:role/secagent-dev-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-applier",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/secagent_agent-*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-agent:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
       ]
     }
   ]

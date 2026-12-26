@@ -19,13 +19,14 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from moto import mock_aws
 
-from . import access, agent, applier, passkey, policies, reader, reset
+from . import access, agent, applier, override, passkey, policies, reader, reset
 from .catalog import Catalog
 from .iam_eval import ALLOWED, evaluate
 from .ledger import Ledger
+from .models import RuleModel
 from .passkey import encode
-from .planner import RulePlanner
 from .proposal import Proposal, Rejected
+from .tools import Toolbox
 from .web import LOGIN, Web
 
 ACCOUNT, REGION = "123456789012", "us-east-1"
@@ -75,8 +76,9 @@ class Device:
 
 
 class World(AbstractContextManager):
-    def __init__(self, cat: Catalog, planted: bool = False):
-        self.cat, self.planted, self.mock = cat, planted, mock_aws(config=MOCK)
+    def __init__(self, cat: Catalog, planted: bool = False, model=None):
+        self.cat, self.planted, self.model = cat, planted, model
+        self.mock, self.clients = mock_aws(config=MOCK), {}
 
     def __enter__(self) -> World:
         os.environ.setdefault("AWS_ACCESS_KEY_ID", "testing")
@@ -97,9 +99,10 @@ class World(AbstractContextManager):
         cat, a = self.cat, policies.Arns(self.cat, ACCOUNT, REGION)
         for name, document in policies.managed(a).items():
             self.iam.create_policy(PolicyName=name, PolicyDocument=json.dumps(document))
-        for name in (*cat.readers, "agent", "applier", "reset", "web"):
+        for name in (*cat.readers, "agent", "applier", "override", "reset", "web"):
             limit = cat.reader_boundary if name in cat.readers else cat.control_boundary
-            limit = {"reset": cat.reset_boundary, "web": cat.web_boundary}.get(name, limit)
+            own = {"override": cat.override_boundary, "reset": cat.reset_boundary}
+            limit = {**own, "web": cat.web_boundary}.get(name, limit)
             self.iam.create_role(
                 RoleName=cat.role(name), AssumeRolePolicyDocument="{}",
                 PermissionsBoundary=a.policy(limit),
@@ -153,6 +156,8 @@ class World(AbstractContextManager):
             resource = f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:{params['logGroupName']}:{tail}"
         elif service == "ssm":
             resource = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter{params['Name']}"
+        elif service == "bedrock-agentcore":
+            resource = policies.Arns(self.cat, ACCOUNT, REGION).runtime("x1")
         elif service == "lambda":
             resource = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{params['FunctionName']}"
         elif "RoleName" in params:
@@ -167,7 +172,9 @@ class World(AbstractContextManager):
         return evaluate(action, resource, *self._role_policies(role), context)
 
     def client(self, name: str, service: str):
-        """A boto3 client limited to what what the named role may do."""
+        """A boto3 client limited to what the named role may do."""
+        if found := self.clients.get((name, service)):
+            return found
         client, role = boto3.client(service, region_name=REGION), self.cat.role(name)
 
         def enforce(params: dict, model, **_kwargs) -> None:
@@ -178,7 +185,7 @@ class World(AbstractContextManager):
                 )
 
         client.meta.events.register("provide-client-params", enforce)
-        return client
+        return self.clients.setdefault((name, service), client)
 
     # --- the deployed pieces -----------------------------------------------------------------
 
@@ -215,42 +222,65 @@ class World(AbstractContextManager):
             ACCOUNT, key, proposal_json, signature, settle_seconds=0,
         )  # fmt: skip
 
-    def review(self, planner=None) -> agent.Outcome:
-        logs, group = self.client("agent", "logs"), self.cat.log_group("agent")
-        return agent.review(
-            planner or RulePlanner(), self.client("agent", "iam"),
-            self.client("agent", "dynamodb"), logs, self.cat,
-            lambda event: write_log(logs, group, json.dumps(event)),
+    def _calls(self, caller: str, action: str, **params) -> None:
+        """Stop unless `caller` may start another piece of the project."""
+        decision = self.decide(self.cat.role(caller), action, params)
+        if decision != ALLOWED:
+            raise PermissionError(f"{caller}: {action}: {decision}")
+
+    def _applier(self, approval: dict) -> dict:
+        """The applier's Lambda, called with the agent's role."""
+        self._calls("agent", "lambda:InvokeFunction", FunctionName=self.cat.role("applier"))
+        try:
+            return self.apply(str(approval["proposal"]), str(approval["signature"]))
+        except (Rejected, json.JSONDecodeError) as error:
+            rule = getattr(error, "rule", "malformed")
+            return {"ok": False, "rule": rule, "detail": str(error)}
+
+    def override(self, text: str, signature: str) -> dict:
+        key = passkey.load(self.client("override", "ssm"), self.cat.passkey_parameter)
+        return override.apply(
+            self.client("override", "iam"), self.client("override", "dynamodb"), self.cat,
+            ACCOUNT, key, text, signature, settle_seconds=0,
         )  # fmt: skip
 
-    def invoke(self, name: str, payload: dict, _wait: bool = True) -> dict | None:
-        """Lambda's invoke, for the page's server."""
-        decision = self.decide(
-            self.cat.role("web"), "lambda:InvokeFunction", {"FunctionName": self.cat.role(name)}
-        )
-        if decision != ALLOWED:
-            raise PermissionError(f"{name}: {decision}")
-        if name == "agent":
-            self.review()
-            return None
-        if name == "applier":
-            try:
-                return self.apply(payload["proposal"], payload["signature"])
-            except Rejected as error:
-                return {"ok": False, "rule": error.rule, "detail": str(error)}
-        return self.run_reader(name, payload["key"])
+    def ask(
+        self, request: str | dict, model=None, mode: str = "facts",
+        scope: list[str] | None = None, watch=lambda event: None,
+    ) -> Toolbox:  # fmt: skip
+        """What the agent's process does with one request, limited to the agent's role."""
+        logs, group = self.client("agent", "logs"), self.cat.log_group("agent")
+
+        def emit(event: dict) -> None:
+            watch(event)
+            write_log(logs, group, json.dumps(event))
+
+        return agent.answer(
+            model or RuleModel(), {"text": request} if isinstance(request, str) else request,
+            self.client("agent", "iam"), self.client("agent", "dynamodb"), logs, self.cat,
+            emit, self._applier, mode, scope,
+        )  # fmt: skip
 
     def web(self) -> Web:
+        def run_reader(name: str, key: str) -> None:
+            self._calls("web", "lambda:InvokeFunction", FunctionName=self.cat.role(name))
+            self.run_reader(name, key)
+
+        def ask_agent(_session: str, request: dict) -> dict:
+            self._calls("web", "bedrock-agentcore:InvokeAgentRuntime")
+            self.ask(request, self.model)
+            return {"ok": True}
+
+        def send_override(signed: dict) -> dict:
+            self._calls("web", "lambda:InvokeFunction", FunctionName=self.cat.role("override"))
+            try:
+                return self.override(signed["override"], signed["signature"])
+            except (Rejected, json.JSONDecodeError) as error:
+                rule = getattr(error, "rule", "malformed")
+                return {"ok": False, "rule": rule, "detail": str(error)}
+
         clients = (self.client("web", s) for s in ("iam", "dynamodb", "logs", "ssm"))
-        return Web(self.cat, ACCOUNT, *clients, self.invoke)
+        return Web(self.cat, ACCOUNT, *clients, run_reader, ask_agent, send_override)
 
     def access(self) -> list[str]:
         return access.current(self.iam, self.cat)
-
-    def agent_parts(self, mode: str = "facts") -> tuple:
-        """Everything `agent.run` needs from AWS, limited to the agent's role."""
-        from .observe import Observer
-
-        ddb, logs = self.client("agent", "dynamodb"), self.client("agent", "logs")
-        ledger = Ledger(ddb, self.cat.ledger_table)
-        return Observer(ddb, logs, self.cat, mode), self.client("agent", "iam"), ledger, self.cat

@@ -12,6 +12,7 @@ from secagent import catalog, policies, prove
 from secagent.iam_eval import evaluate
 
 RAW = json.loads(catalog.DEFAULT_PATH.read_text())
+OVERRIDE = f"arn:aws:lambda:{prove.REGION}:{prove.ACCOUNT}:function:secagent-override"
 LEVELS = list(RAW["levels"])
 
 
@@ -46,7 +47,7 @@ def on(sid, **changes):
     "name,edit",
     [
         ("agent", lambda s: (s.pop(), allow("iam:AttachRolePolicy")(s))),
-        ("agent", lambda s: (s.pop(), allow("lambda:Invoke*")(s))),
+        ("agent", on("CallApplier", Resource="*")),
         ("agent", lambda s: (s.pop(), allow("bedrock:InvokeModel")(s))),
         ("applier", on("GrantClientReader", Condition=None)),
         ("applier", on("Revoke", Action=["iam:*RolePolicy"])),
@@ -70,7 +71,14 @@ def on(sid, **changes):
         ("secagent-deploy-page", on("OpenWeb", Resource="*")),
         ("secagent-deploy-page", allow("ssm:*")),
         ("secagent-web-boundary", allow("dynamodb:GetItem")),
-        ("web", on("Start", Resource="*")),
+        ("web", on("RunReaders", Resource="*")),
+        ("override", on("GrantAnyTable", Condition=None)),
+        ("secagent-override-boundary", allow("iam:DetachRolePolicy")),
+        ("secagent-control-boundary", on("CallApplier5", Resource=OVERRIDE)),
+        ("secagent-deploy-page", on("CreateOverride", Condition=None)),
+        ("web", on("TalkToAgent", Action="bedrock-agentcore:*")),
+        ("secagent-deploy-page", on("MaintainAgent", Action="bedrock-agentcore:*")),
+        ("secagent-deploy", on("CreateReaders", Condition=None)),
     ],
 )
 def test_a_weakened_policy_fails_with_a_counterexample(cat, name, edit):

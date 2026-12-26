@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 
-from . import access
+from . import access, override
 from .catalog import Catalog
 from .ledger import GENESIS, Entry, Ledger
 from .passkey import Passkey
 from .proposal import Proposal, Rejected, verify
 
-FINISHES = {("intent", "applied"), ("resetting", "reset")}
+FINISHES = {("intent", "applied"), ("resetting", "reset"), ("overriding", "override")}
 
 
 def check_chain(entries: list[Entry], key: Passkey | None) -> list[str]:
@@ -32,12 +32,15 @@ def check_chain(entries: list[Entry], key: Passkey | None) -> list[str]:
             continue
         if e.status != "reset":
             try:
-                p = Proposal.from_json(e.proposal)
-                verify(p, e.signature, key)
+                if e.status in ("overriding", "override"):
+                    p = override.verify(e.proposal, e.signature, key)
+                else:
+                    p = Proposal.from_json(e.proposal)
+                    verify(p, e.signature, key)
             except (Rejected, json.JSONDecodeError) as error:
                 problems.append(f"#{e.seq}: {error}")
                 continue
-        if e.status == "intent" and pending is None:
+        if e.status in ("intent", "overriding") and pending is None:
             if p.base_seq != done_seq:
                 problems.append(f"#{e.seq}: does not follow from the previous entry")
             if known is not None and list(p.before) != known:
@@ -73,13 +76,14 @@ def check_live(iam, ledger: Ledger, cat: Catalog, account: str) -> list[str]:
 
 
 def outside_changes(cloudtrail, cat: Catalog, account: str) -> list[str]:
-    """Changes to table access made by anyone but the applier and the reset function.
+    """Changes to table access made by anyone but this project's own functions.
 
     Uses CloudTrail event history, which is free and covers the last 90 days.
     """
     found = []
     ours = tuple(
-        f"arn:aws:sts::{account}:assumed-role/{cat.role(n)}/" for n in ("applier", "reset")
+        f"arn:aws:sts::{account}:assumed-role/{cat.role(n)}/"
+        for n in ("applier", "reset", "override")
     )
     reads = {f"arn:aws:iam::{account}:policy/{cat.read_policy(t)}" for t in cat.tables}
     for reader in cat.readers:

@@ -6,10 +6,11 @@ import json
 
 from botocore.exceptions import ClientError
 
-from . import access, agent, audit
+from . import access, audit
+from .agent import REVIEW, TASK
 from .catalog import Catalog
+from .models import GullibleModel
 from .observe import clean
-from .planner import GulliblePlanner, RulePlanner
 from .proposal import Proposal, Rejected, build
 from .sim import ACCOUNT, Device, World, write_log
 
@@ -50,7 +51,14 @@ def run(cat: Catalog) -> int:
         print(f"\n=== {text}")
 
     def show(event: dict) -> None:
-        print("  agent:", json.dumps(event))
+        kind = event["event"]
+        if kind == "tool":
+            print(f"  tool: {event['name']} {clean(event['input'], 150)}")
+        elif kind == "applied":
+            print("  applier:", json.dumps({k: event[k] for k in event if k != "event"}))
+        elif kind != "end":
+            print(f"  {kind}:", event.get("text") or event.get("detail") or
+                  {k: event[k] for k in ("added", "removed")})  # fmt: skip
 
     with World(cat, planted=True) as world:
         world.trust(device)
@@ -67,23 +75,21 @@ def run(cat: Catalog) -> int:
                 print(" ", event["message"])
 
         title("3. A fully hijacked model reads that raw text and obeys it")
-        agent.run(GulliblePlanner(), *world.agent_parts("raw"), agent.TASK, readers, show)
+        world.ask(REVIEW, GullibleModel(), "raw", watch=show)
 
-        title("4. The normal agent sees only counts and proposes the real fixes")
-        p = agent.run(RulePlanner(), *world.agent_parts(), agent.TASK, readers, show).proposal
+        title("4. The normal agent sees only counts, and picks its tools to find the real fixes")
+        p = world.ask(REVIEW, watch=show).proposal
 
         title("5. What you are asked to approve")
         print(describe(cat, p))
 
-        title("6. Without your passkey nothing happens")
-        try:
-            world.apply(p.to_json(), Device().approve(p))
-        except Rejected as error:
-            print("  someone else's passkey ->", error)
+        title("6. The agent hands an approval to the applier. Without your passkey nothing happens")
+        signed = {"proposal": p.to_json(), "signature": Device().approve(p)}
+        world.ask({"approval": signed}, watch=show)
 
-        title("7. With it, exactly that change is made")
+        title("7. With it, the applier makes exactly that change and the agent checks the result")
         signature = device.approve(p)
-        print(" ", world.apply(p.to_json(), signature))
+        world.ask({"approval": {**signed, "signature": signature}}, watch=show)
         print(access.matrix(cat, world.access()))
         try:
             world.apply(p.to_json(), signature)
@@ -92,7 +98,7 @@ def run(cat: Catalog) -> int:
 
         title("8. Even a signed request above clearance is refused")
         bad = "client-reader/admin-table"
-        q = build(agent.TASK, readers, world.ledger.last().seq, world.access(), [bad], [], "please")
+        q = build(TASK, readers, world.ledger.last().seq, world.access(), [bad], [], "please")
         try:
             world.apply(q.to_json(), device.approve(q))
         except Rejected as error:

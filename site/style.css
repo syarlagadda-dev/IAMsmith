@@ -35,6 +35,12 @@ section {
   padding: 1.25rem;
   margin-bottom: 1.25rem;
 }
+.plan { border: 2px solid var(--accent); border-radius: 6px; padding: 1.1rem; margin-top: 1.5rem; }
+.tabs { margin: 0 0 1rem; }
+button.tab { border-color: var(--line); color: var(--ink); font-weight: 400; }
+button.tab.on { border-color: var(--accent); color: var(--accent); font-weight: 600; box-shadow: inset 0 -3px var(--accent); }
+h3 { font-size: 1rem; margin: 0 0 .75rem; }
+.status { margin-left: .6rem; font-weight: 400; color: var(--soft); }
 section.ask { border-color: var(--accent); border-width: 2px; }
 button {
   font: inherit;
@@ -69,8 +75,24 @@ td.no { color: var(--soft); }
 blockquote { margin: 0 0 1rem; padding-left: .9rem; border-left: 3px solid var(--line); overflow-wrap: anywhere; }
 .log td:last-child { font: .8125rem/1.85 var(--mono); overflow-wrap: anywhere; }
 .log td:not(:last-child), .when { white-space: nowrap; }
-ol.steps { margin: 0; padding-left: 1.3rem; }
-ol.steps li { padding: .2rem 0; overflow-wrap: anywhere; }
+.talk { list-style: none; margin: 0 0 1rem; padding: 0; }
+.talk > li { padding: 0 0 1rem; margin-bottom: 1rem; border-bottom: 1px solid var(--line); }
+.talk p { margin-bottom: .5rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.who { display: block; color: var(--soft); font-size: .875rem; }
+ol.steps { margin: 0 0 .75rem; padding-left: 1.3rem; color: var(--soft); }
+ol.steps li { padding: .15rem 0; overflow-wrap: anywhere; }
+label { display: block; font-weight: 600; margin-bottom: .4rem; }
+textarea {
+  display: block;
+  width: 100%;
+  font: inherit;
+  padding: .6rem .75rem;
+  border: 1px solid var(--soft);
+  border-radius: 5px;
+  background: var(--paper);
+  color: var(--ink);
+  resize: vertical;
+}
 pre {
   background: var(--paper);
   border: 1px solid var(--line);

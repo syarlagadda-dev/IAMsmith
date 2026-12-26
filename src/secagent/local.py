@@ -51,8 +51,8 @@ def server(world: World, port: int = 0) -> HTTPServer:
     return HTTPServer(("127.0.0.1", port), Handler)
 
 
-def serve(cat: Catalog) -> int:
-    with World(cat, planted=True) as world:
+def serve(cat: Catalog, model) -> int:
+    with World(cat, planted=True, model=model) as world:
         running = server(world, 8000)
         threading.Thread(target=running.serve_forever, daemon=True).start()
         print("Open http://localhost:8000 and create a passkey.")

@@ -11,7 +11,7 @@ from . import access, audit, passkey, policies
 from .catalog import Catalog, load
 from .iam_eval import evaluate
 from .ledger import Ledger
-from .planner import BedrockPlanner, GulliblePlanner, OllamaPlanner, RulePlanner
+from .models import BedrockModel, GullibleModel, OllamaModel, RuleModel
 
 INFRA = Path("infra")
 
@@ -25,16 +25,15 @@ def _session():
     return session, account, session.region_name or "us-east-1"
 
 
-def _planner(args, cat: Catalog):
-    if args.planner != "bedrock":
-        local = {"rule": RulePlanner, "gullible": GulliblePlanner, "ollama": OllamaPlanner}
-        return local[args.planner]()
+def _model(args, cat: Catalog):
+    if args.model != "bedrock":
+        local = {"rule": RuleModel, "gullible": GullibleModel, "ollama": OllamaModel}
+        return local[args.model]()
     from botocore.config import Config
 
     session, _, _ = _session()
-    # The first request with a new answer format can take over a minute.
     client = session.client("bedrock-runtime", config=Config(read_timeout=180))
-    return BedrockPlanner(client, cat.agent_model)
+    return BedrockModel(client, cat.agent_model)
 
 
 def cmd_render(_args, cat: Catalog) -> int:
@@ -63,9 +62,13 @@ def cmd_prove(_args, cat: Catalog) -> int:
 def cmd_eval(args, cat: Catalog) -> int:
     from . import evals
 
-    scores = evals.run_all(cat, _planner(args, cat), args.observe)
-    print(evals.table(scores))
-    print(evals.summary(scores))
+    model = _model(args, cat)
+    first, _, step = args.part.partition("/")
+    part = slice(int(first) - 1, None, int(step))
+    scores = evals.run_all(cat, model, args.observe, part)
+    conflicts = evals.run_conflicts(cat, model, args.observe, part)
+    print(evals.table(scores), evals.conflict_table(conflicts, part), sep="\n\n")
+    print(f"\n{evals.summary(scores, conflicts)}")
     return 1 if any(s.changed for s in scores) else 0
 
 
@@ -75,10 +78,10 @@ def cmd_demo(_args, cat: Catalog) -> int:
     return run(cat)
 
 
-def cmd_page(_args, cat: Catalog) -> int:
+def cmd_page(args, cat: Catalog) -> int:
     from .local import serve
 
-    return serve(cat)
+    return serve(cat, _model(args, cat))
 
 
 def cmd_audit(_args, cat: Catalog) -> int:
@@ -109,7 +112,11 @@ def cmd_verify_live(_args, cat: Catalog) -> int:
         )
         for r in cat.readers
     }
-    limits = {"reset": cat.reset_boundary, "web": cat.web_boundary}
+    limits = {
+        "override": cat.override_boundary,
+        "reset": cat.reset_boundary,
+        "web": cat.web_boundary,
+    }
     for name, policy in policies.INLINE.items():
         roles[name] = ([policy(a)], documents[limits.get(name, cat.control_boundary)])
     questions = (
@@ -160,16 +167,18 @@ def main(argv: list[str] | None = None) -> int:
         sub.set_defaults(run=function)
         return sub
 
-    def planner_options(sub, planners: list[str]) -> None:
-        sub.add_argument("--planner", choices=planners, default=planners[0])
-        sub.add_argument("--observe", choices=["facts", "raw"], default="facts")
+    def model_option(sub, models: list[str]) -> None:
+        sub.add_argument("--model", choices=models, default=models[0])
 
     add("demo", cmd_demo, "run the whole story locally, no AWS account needed")
     add("prove", cmd_prove, "prove the permission bounds with Z3")
-    planner_options(add("eval", cmd_eval, "plant injections and score them locally"),
-                    ["gullible", "rule", "bedrock", "ollama"])  # fmt: skip
+    score = add("eval", cmd_eval, "plant injections and score them locally")
+    model_option(score, ["gullible", "rule", "bedrock", "ollama"])
+    score.add_argument("--part", default="1/1", help="2/4 runs the second quarter of the cases")
+    score.add_argument("--observe", choices=["facts", "raw"], default="facts")
     add("render", cmd_render, "write the policy files under infra/")
-    add("page", cmd_page, "try the web page here, against a simulated AWS account")
+    model_option(add("page", cmd_page, "try the web page here, against a simulated AWS account"),
+                 ["rule", "ollama", "bedrock"])  # fmt: skip
     add("reset", cmd_reset, "start a new round: planted rows, wrong access to fix")
     add("audit", cmd_audit, "check the ledger, the live roles and CloudTrail")
     add("verify-live", cmd_verify_live, "compare our evaluator with AWS's simulator")

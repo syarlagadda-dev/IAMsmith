@@ -37,6 +37,8 @@ def apply(
         if refused := [a for a in p.added if a not in cat.accesses or not cat.cleared(a)]:
             raise Rejected("above_clearance", str(refused))
         intent = last
+    elif last and last.unfinished:
+        raise Rejected("unfinished_change", f"entry #{last.seq} must be completed first")
     else:
         check(cat, p, last.seq if last else 0, live)
         intent = ledger.append(last, "intent", canonical, signature)

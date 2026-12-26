@@ -25,7 +25,7 @@
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-agent:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
       ]
     },
     {
@@ -49,7 +49,7 @@
       ]
     },
     {
-      "Sid": "Start",
+      "Sid": "RunReaders",
       "Effect": "Allow",
       "Action": [
         "lambda:InvokeFunction"
@@ -57,9 +57,27 @@
       "Resource": [
         "arn:aws:lambda:${region}:${account_id}:function:secagent-client-reader",
         "arn:aws:lambda:${region}:${account_id}:function:secagent-dev-reader",
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-admin-reader",
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-agent",
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-applier"
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-admin-reader"
+      ]
+    },
+    {
+      "Sid": "PassOnOverride",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:InvokeFunction"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-override"
+      ]
+    },
+    {
+      "Sid": "TalkToAgent",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock-agentcore:InvokeAgentRuntime"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:${region}:${account_id}:runtime/secagent_agent-*"
       ]
     },
     {
