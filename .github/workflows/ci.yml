@@ -19,3 +19,10 @@ jobs:
       - run: uv run secagent prove
       - run: uv run pytest -q
       - run: uv run secagent eval --observe raw
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+      - run: scripts/build_lambda.sh
+      - run: terraform -chdir=infra fmt -check
+      - run: terraform -chdir=infra init -backend=false -input=false
+      - run: terraform -chdir=infra validate
