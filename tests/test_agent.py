@@ -157,6 +157,13 @@ def test_a_forgetful_model_is_reminded(world, approver):
     assert len(model.seen) == 1 + agent.MAX_REMINDERS and world.access() == before
 
 
+def test_a_partial_plan_is_pointed_out(world):
+    revoke = {"grant": [], "revoke": ["client-reader/admin-table"], "reason": "too much"}
+    model = Script(("propose_change", revoke))
+    ask(world, REVIEW, model)
+    assert "leaves something wrong" in model.result(0)["next"]
+
+
 def test_a_plan_in_words_only_is_not_the_end(world):
     """A real model wrote "Proposed change: grant ..." and never called the tool."""
     fix = {"grant": ["dev-reader/dev-table"], "revoke": [], "reason": "missing"}
@@ -173,7 +180,14 @@ def test_a_plan_in_words_only_is_not_the_end(world):
     assert [e["text"] for e in events if e["event"] == "said"] == ["done"]
 
 
-@pytest.mark.parametrize("slip", ["client-reader dev-table", " client-reader -> dev-table"])
+@pytest.mark.parametrize(
+    "slip",
+    [
+        "client-reader dev-table",
+        " client-reader -> dev-table",
+        {"function": "client-reader", "table": "dev-table"},
+    ],
+)
 def test_a_slip_in_a_name_does_not_hide_a_conflict(world, slip):
     """A real model left out the slash, so the page never showed the conflict."""
     model = Script(("flag_conflict", {"access": slip}), says="Do you really want this?")
