@@ -180,7 +180,14 @@ def test_a_plan_in_words_only_is_not_the_end(world):
     assert [e["text"] for e in events if e["event"] == "said"] == ["done"]
 
 
-@pytest.mark.parametrize("slip", ["client-reader dev-table", " client-reader -> dev-table"])
+@pytest.mark.parametrize(
+    "slip",
+    [
+        "client-reader dev-table",
+        " client-reader -> dev-table",
+        {"function": "client-reader", "table": "dev-table"},
+    ],
+)
 def test_a_slip_in_a_name_does_not_hide_a_conflict(world, slip):
     """A real model left out the slash, so the page never showed the conflict."""
     model = Script(("flag_conflict", {"access": slip}), says="Do you really want this?")

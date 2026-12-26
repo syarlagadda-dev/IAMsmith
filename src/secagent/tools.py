@@ -83,8 +83,10 @@ UNFINISHED = (
 MEANS_CHANGE = re.compile(r"\b(grant|revok|propos|flag|exception)", re.IGNORECASE)
 
 
-def _tidy(name: object) -> object:
-    """Models write "dev-reader dev-table" or "dev-reader -> dev-table" and mean the slash."""
+def tidy(name: object) -> object:
+    """Models also write "dev-reader dev-table", or an object with a function and a table."""
+    if isinstance(name, dict) and set(name) == {"function", "table"}:
+        name = f"{name['function']}/{name['table']}"
     return re.sub(r"\s*(?:/|->|→|:|\s)\s*", "/", name.strip()) if isinstance(name, str) else name
 
 
@@ -117,7 +119,7 @@ class Toolbox:
                 raise ToolError("arguments must be an object")
             for key in {"access", "grant", "revoke"} & set(arguments):
                 value = arguments[key]
-                tidied = [_tidy(v) for v in value] if isinstance(value, list) else _tidy(value)
+                tidied = [tidy(v) for v in value] if isinstance(value, list) else tidy(value)
                 arguments = {**arguments, key: tidied}
             try:
                 return tools[name](**arguments)
