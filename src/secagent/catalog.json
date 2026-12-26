@@ -1,7 +1,7 @@
 {
   "prefix": "secagent",
-  "levels": { "public": 1, "internal": 2, "restricted": 3 },
-  "clearance": { "fetcher": "internal", "agent": "internal" },
-  "tables": { "products": "public", "orders": "internal", "payroll": "restricted" },
-  "fetcher_log_level": "public"
+  "levels": { "client": 1, "dev": 2, "admin": 3 },
+  "tables": { "client-table": "client", "dev-table": "dev", "admin-table": "admin" },
+  "readers": { "client-reader": "client", "dev-reader": "dev", "admin-reader": "admin" },
+  "agent": { "manages_up_to": "admin", "samples_rows_up_to": "dev" }
 }

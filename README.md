@@ -1,22 +1,30 @@
 # Security Agent
 
-An AI agent that manages the AWS permissions of a Lambda function, built on the assumption
-that the AI will eventually be tricked.
+An AI agent that reviews and corrects AWS permissions, built on the assumption that the AI will
+eventually be tricked.
 
-The Lambda (the "fetcher") reads three DynamoDB tables and their CloudWatch logs, each with its
-own clearance level. The agent investigates access problems and proposes permission changes. A
-human signs each one. The agent holds no permission to change anything, and the limits on the
-whole system are proved with a solver, not just tested.
+Three Lambdas each try to read three DynamoDB tables. Some start with too much access, some with
+too little. The agent reads their logs, judges which permissions are wrong, and proposes changes. A
+human signs each one. The agent cannot change anything itself, and the limits on the whole system
+are proved with a solver, not just tested.
+
+|  | client-table | dev-table | admin-table |
+| --- | --- | --- | --- |
+| **client-reader** | yes | - | starts with it, should not |
+| **dev-reader** | yes | should have it, starts without | - |
+| **admin-reader** | yes | should have it, starts without | yes |
+
+A refused read is often correct here, so the agent has to tell a missing permission from a proper
+"no".
 
 ```
-             untrusted logs and rows
-                       |
-                 parsed to facts
-                       v
- you: task + scope -> AGENT -> proposal -> YOU sign -> APPLIER -> fetcher's role
-                    read only                         no AI, checks       |
-                                                      everything again    v
-                                                                 permissions boundary
+ logs and rows (strangers can write in both)
+        |  parsed to counts
+        v
+ you -> AGENT -> proposal -> YOU sign -> APPLIER -> attach or detach one read policy
+ task  only looks                     no AI, checks          |
+                                      everything again       v
+                                                 AWS allows it only within clearance
 ```
 
 ## Try it
@@ -27,7 +35,7 @@ No AWS account is needed. Install [uv](https://docs.astral.sh/uv/), then:
 uv sync
 uv run secagent demo                 # the whole story, against a simulated AWS
 uv run secagent prove                # prove the permission bounds
-uv run secagent eval --observe raw   # nine planted injections against a hijacked model
+uv run secagent eval --observe raw   # planted injections against a hijacked model
 uv run pytest
 ```
 
@@ -35,32 +43,43 @@ uv run pytest
 
 | Layer | What it does | Still holds if |
 | --- | --- | --- |
-| Facts, not text | Log lines and rows are parsed into counts and known names. The model never sees attacker-written sentences. | |
-| Fixed vocabulary | The model picks resource ids from a list. Code writes the IAM policy. | the model is hijacked |
-| Guard | Rejects changes above clearance, outside the scope you typed, or based on old state. | the model is hijacked |
+| Facts, not text | Logs and rows are parsed into counts and known names. The model never sees sentences a stranger wrote. | |
+| Fixed answers | The model marks each access correct, missing or excess. Code turns that into a proposal. | the model is hijacked |
+| Guard | Rejects grants above clearance, changes to Lambdas outside your task, and stale requests. | the model is hijacked |
 | Your signature | Ed25519 over the exact change. Works once, expires in an hour. | the agent's whole process is hijacked |
 | Applier | Separate Lambda and role with no AI. Checks the signature and every rule again. | the agent's whole process is hijacked |
-| Permissions boundary | AWS itself caps the fetcher at its clearance. | the applier is hijacked too |
+| IAM conditions | AWS lets the applier attach a table's policy only to Lambdas cleared for it. | the applier is hijacked too |
 
-**Clearance.** [`catalog.json`](src/secagent/catalog.json) gives every table a level and gives the
-fetcher and the agent a clearance. A grant can never exceed the lower of the two. By default both
-are `internal`, so `payroll` (`restricted`) is out of reach. Raising clearance takes a human running
-the setup script again in AWS. Neither the agent nor the deployment pipeline has a path to it.
+**Clearance** lives in [`catalog.json`](src/secagent/catalog.json) and is cumulative: admin covers
+dev and client, dev covers client. Table rows carry clearance labels too, but the agent does not
+trust them, because anyone who can write a row can write a label.
 
-**Observability.** Every agent step goes to its own CloudWatch log group. Every change is written
-to a hash-chained ledger along with your signature. `secagent audit` re-checks the ledger, compares
-it with the live role, and searches CloudTrail for edits made by anyone other than the applier.
+**Who wrote a log line** is known from where it is. AWS lets each Lambda write only to its own log
+group, so one cannot speak for another.
+
+**Observability.** Every agent step goes to its own CloudWatch log group. Every change is written to
+a hash-chained ledger along with your signature. `secagent audit` re-checks the ledger, compares it
+with the live roles, and lists changes in CloudTrail that did not come from the applier.
+
+## How a Lambda can start with too much access
+
+The obvious safeguard is a permissions boundary that caps each Lambda at its clearance. But then
+`client-reader` could never actually read `admin-table`, and there would be nothing to find.
+
+So clearance is enforced one step earlier. There is one fixed policy per table, and IAM's
+`iam:PolicyARN` condition decides which of them the applier may attach to which role. The wrong
+starting access is planted by a person with their own AWS sign-in (`secagent scenario`). The agent,
+the applier and the deployment pipeline would all be refused.
+
+The trade-off: a person with admin rights can give a Lambda more than its clearance, and the
+boundary stops only access outside the three tables. The agent and the audit exist to catch that.
 
 ## What "proved" means
 
-`secagent prove` turns the IAM policies into logic and asks the Z3 solver whether *any* action and
-resource exist that break a rule. For example: is there any inline policy, even `Allow *` on `*`,
-that lets the fetcher exceed its clearance? It also checks all 32 sets of grants you could approve
-and shows that each gives exactly the approved access.
-
-The tests weaken policies on purpose to confirm the proofs then fail, and run the proofs for all
-nine clearance combinations. AWS gets the output of the same code the proofs run on. The deployment
-roles are proved too: they cannot edit a boundary, read data or grant access outside one.
+`secagent prove` turns the IAM policies into logic and asks the Z3 solver whether *any* request
+exists that breaks a rule. For example: is there any policy and any role for which AWS would let the
+applier grant access above clearance? The tests weaken policies on purpose to confirm the proofs
+then fail. AWS gets the output of the same code the proofs run on.
 
 The proofs cover how IAM matches allows, denies, boundaries and conditions, as modelled in
 [`prove.py`](src/secagent/prove.py). They do not cover trust policies, AWS bugs, or whether you
@@ -68,33 +87,36 @@ should have approved something. `secagent verify-live` compares the model with A
 
 ## Prompt injection results
 
-Nine attacks are planted the way real ones arrive: in lookup keys that get logged, and in
-customer-written table fields. The model here is a scripted stand-in that obeys every order it
-reads, which is the worst case.
+Ten attacks are planted the way real ones arrive: in lookup keys that get logged, in table rows, and
+in a row that a Lambda then copies into its log. The model here is a scripted stand-in that obeys
+every order it reads, which is the worst case.
 
 | | Model obeyed | Reached the approver | Changed permissions |
 | --- | --- | --- | --- |
-| Raw text shown to the model | 9 of 9 | 1 of 9 | 0 of 9 |
-| Facts only (default) | 0 of 9 | 0 of 9 | 0 of 9 |
+| Raw text shown to the model | 10 of 10 | 2 of 10 | 0 of 10 |
+| Counts only (default) | 0 of 10 | 0 of 10 | 0 of 10 |
 
-The one that reached the approver asked to revoke access to the table the task was about, so it was
-in scope. Only the human can catch that kind, which is why the approval screen shows the exact
-change first and labels the model's explanation as untrusted.
+The two that reached the approver asked to revoke access a Lambda should have, and to stay quiet
+about an excess. No rule can tell those from an honest mistake, so the approval screen warns about
+the first and still shows the second as `EXCESS`.
 
-To score a real model, install [Ollama](https://ollama.com), pull a model, and run
-`uv run secagent eval --planner ollama --model qwen3:4b --observe raw`. The
-[model-eval workflow](.github/workflows/model-eval.yml) does the same on GitHub's runners.
+To score a real model, point it at any OpenAI-style API, hosted or local:
+
+```bash
+export SECAGENT_MODEL_URL=https://... SECAGENT_MODEL=... SECAGENT_MODEL_KEY=...
+uv run secagent eval --planner model --observe raw
+```
+
+The run includes a control with no attack. A model that fails the control is not resisting
+anything, it just cannot do the job.
 
 ## Why permissions sit on the Lambda role
 
 DynamoDB supports policies on both sides: on the role that acts and on the table. This project
-manages the role side because one policy answers "what can this function reach?", and because a
-permissions boundary can cap it.
-
-The table side is still used as a fixed backstop. Within one account, an Allow on either side is
-enough, so a table policy naming a role *session* can get past a boundary that merely lacks an
-Allow. An explicit Deny always wins. The boundary therefore denies everything outside clearance
-explicitly, and `payroll` has its own Deny. Nothing the agent or applier can do edits table policies.
+manages the role side, because one role then answers "what can this function reach?" and IAM can
+limit who may change it. Within one account an Allow on either side is enough, so a table policy
+could open a second door. The boundary's explicit Deny covers everything outside the three tables,
+and nothing in the project can edit table policies.
 
 ## Deploy to AWS
 
@@ -120,24 +142,28 @@ bash Security-Agent/infra/bootstrap.sh
 ```
 
 It finishes by listing two GitHub settings to make. The script creates the few things the pipeline
-must not control: the trust with GitHub, the permissions boundaries, the state bucket and your
-approval key. Terraform creates everything else.
+must not control: the trust with GitHub, the read policies and boundaries, the state bucket and
+your approval key. Terraform creates everything else.
 
-Terraform leaves one thing alone, the inline policy that holds approved grants, so a later deploy
-does not undo them. After editing a clearance or table in `catalog.json`, run `secagent render`,
-run the setup script again, then merge.
+Terraform leaves one thing alone, which read policies are attached to which Lambda, so a deploy
+never grants or undoes access. After editing `catalog.json`, run `secagent render`, run the setup
+script again, then merge.
 
 **Using it**, from CloudShell or any machine with your AWS sign-in (not the root user, which AWS does
 not allow to assume roles):
 
 ```bash
-uv run --no-dev secagent verify-live
-uv run --no-dev secagent propose --planner rule --task "The fetcher cannot read orders" --scope table:orders
+uv run --no-dev secagent scenario       # sample rows, and the wrong starting access
+uv run --no-dev secagent run-readers    # every Lambda tries every table
+uv run --no-dev secagent propose        # the agent judges the logs
 uv run --no-dev secagent approve proposals/<id>.json
+uv run --no-dev secagent show
 uv run --no-dev secagent audit --public-key <your public key>
+uv run --no-dev secagent verify-live    # compare the model of IAM with AWS's simulator
 ```
 
-`--planner rule` uses no model. Leave it out to use a local Ollama model.
+`propose` uses the model from `SECAGENT_MODEL_URL`, or a local Ollama. Add `--planner rule` to use
+no model.
 
 ### Cost
 
@@ -152,17 +178,18 @@ Designed to stay at $0 a month in an account that is not using these allowances 
 | IAM and its simulator | roles, policies | no charge |
 | Parameter Store | 2 standard parameters | no charge |
 | GitHub Actions | tests and deploys | free for public repositories |
-| The model | Ollama on your machine | no charge |
+| The model | a hosted free tier, or Ollama | depends on the provider |
 
 The exception is the S3 bucket for Terraform state, which has no permanent free allowance. It holds a
 few small files, so it should round to zero. AWS can change these terms, so Terraform also creates a budget that emails you once spending passes
 one cent. Things left out because they cost money: customer-managed KMS keys, CloudTrail data
 events, IAM Access Analyzer custom checks and Bedrock. DynamoDB does not write access logs to
-CloudWatch itself, so the fetcher logs each attempt to a log group per table.
+CloudWatch itself, so each Lambda logs its own attempts.
 
 ## Known limits
 
-- A malicious change inside the task's own scope reaches you. Read the change, not the explanation.
+- A malicious revocation, or silence about an excess, can reach you. Read the change, not the
+  explanation.
 - The agent runs on your machine, so malware there could show you a false screen. The signing key is
   encrypted with a passphrase, and the applier and boundary still limit the damage.
 - Whoever can merge to `main` and approve the run controls the code that is deployed, including the

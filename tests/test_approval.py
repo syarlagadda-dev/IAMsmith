@@ -8,138 +8,133 @@ import pytest
 from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from secagent import audit, policies
+from secagent import access, audit
 from secagent.cli import describe
-from secagent.ledger import Ledger
-from secagent.proposal import Proposal, Rejected, build, check, policy_hash, sign
-from secagent.sim import ACCOUNT, REGION
+from secagent.proposal import Proposal, Rejected, sign
+from secagent.scenario import START
+from secagent.sim import ACCOUNT
 
-PAYROLL = ["table:payroll"]
-
-
-def orders(cat, **changes):
-    p = build(cat, "t", ["table:orders"], 0, [], ["table:orders"], [], "r")
-    return dataclasses.replace(p, **changes)
+FIX = "dev-reader/dev-table"
+EXCESS = "client-reader/admin-table"
 
 
 @pytest.mark.parametrize(
-    "rule,make",
+    "rule,changes",
     [
-        ("above_clearance", lambda c: build(c, "t", PAYROLL, 0, [], PAYROLL, [], "")),
-        ("out_of_scope", lambda c: orders(c, scope=("table:products",))),
-        ("stale", lambda c: orders(c, base_seq=4)),
-        ("stale", lambda c: orders(c, before=("logs:orders",))),
-        ("no_change", lambda c: orders(c, after=())),
-        ("unknown_resource", lambda c: orders(c, after=("table:*",))),
-        ("policy_mismatch", lambda c: orders(c, policy_sha256=policy_hash(c, ["logs:orders"]))),
-        ("expired", lambda c: orders(c, created_at=1, expires_at=2)),
-        ("expired", lambda c: orders(c, expires_at=2**40)),
+        ("above_clearance", {"after": ("dev-reader/admin-table",)}),
+        ("out_of_scope", {"scope": ("client-reader",)}),
+        ("stale", {"base_seq": 4}),
+        ("stale", {"before": tuple(sorted(set(START) - {"client-reader/client-table"}))}),
+        ("no_change", {"after": None}),
+        ("unknown_access", {"after": ("dev-reader/*",)}),
+        ("unknown_access", {"scope": ("other",)}),
+        ("expired", {"created_at": 1, "expires_at": 2}),
+        ("expired", {"expires_at": 2**40}),
     ],
-)  # fmt: skip
-def test_applier_rejects_even_signed_rule_breakers(cat, world, approver, rule, make):
-    p = make(cat)
+)
+def test_applier_rejects_even_signed_rule_breakers(world, approver, rule, changes):
+    p, before = approver.propose(world, [FIX]), world.access()
+    if "after" in changes:
+        changes = {"after": tuple(sorted({*p.before, *(changes["after"] or ())}))}
     with pytest.raises(Rejected) as caught:
-        approver.apply(world, p)
+        approver.apply(world, dataclasses.replace(p, **changes))
     assert caught.value.rule == rule
-    assert world.live_policy() is None and world.ledger.entries() == []
+    assert world.access() == before and world.ledger.entries() == []
 
 
-def test_signature_must_match_key_and_content(cat, world, approver):
-    p = orders(cat)
+def test_signature_must_match_key_and_content(world, approver):
+    p, before = approver.propose(world, [FIX]), world.access()
     signature = sign(p, approver.key)
-    tampered = dataclasses.replace(p, reason="something else")
     attempts = [
         (p, sign(p, Ed25519PrivateKey.generate())),
-        (tampered, signature),
+        (dataclasses.replace(p, reason="something else"), signature),
         (p, ""),
         (p, "zz"),
     ]
     for proposal, sig in attempts:
         with pytest.raises(Rejected, match="bad_signature"):
             world.apply(approver.public, proposal.to_json(), sig)
-    assert world.live_policy() is None
+    assert world.access() == before
 
 
-def test_approved_change_applies_once(cat, world, approver):
-    assert world.fetch("orders", "o1")["outcome"] == "denied"
-    p, result = approver.change(world, grant=["table:orders"])
+def test_approved_change_applies_once(world, approver):
+    assert world.run_reader("dev-reader")["dev-table"] is None
+    assert world.run_reader("client-reader")["admin-table"]
+    p, result = approver.change(world, [FIX], [EXCESS])
     assert result["seq"] == 2
-    assert world.fetch("orders", "o1")["ok"]
-    assert world.fetch("products", "p1")["outcome"] == "denied"
+    assert world.run_reader("dev-reader")["dev-table"]
+    assert world.run_reader("client-reader")["admin-table"] is None
     with pytest.raises(Rejected, match="stale"):
         approver.apply(world, p)
 
 
-def test_revoking_everything_removes_the_policy(world, approver):
-    approver.change(world, grant=["table:orders", "logs:orders"])
-    assert world.fetch("orders", op="read_logs")["ok"]
-    approver.change(world, revoke=["table:orders", "logs:orders"])
-    assert world.live_policy() is None
-    assert world.fetch("orders", "o1")["outcome"] == "denied"
+def test_aws_refuses_a_hijacked_applier(cat, world):
+    """No signature, no guard, straight to IAM: clearance still holds."""
+    iam = world.client("applier", "iam")
+    for item in cat.accesses:
+        if cat.cleared(item):
+            access.grant(iam, cat, ACCOUNT, item)
+        else:
+            with pytest.raises(ClientError, match="AccessDenied"):
+                access.grant(iam, cat, ACCOUNT, item)
+    with pytest.raises(ClientError, match="AccessDenied"):
+        iam.attach_role_policy(
+            RoleName=cat.role("client-reader"),
+            PolicyArn="arn:aws:iam::aws:policy/AdministratorAccess",
+        )
 
 
-def test_drift_blocks_new_changes_and_is_reported(cat, world, approver):
-    document = policies.fetcher_grants(cat, ["table:products"], ACCOUNT, REGION)
-    world.iam.put_role_policy(
-        RoleName=cat.fetcher_role,
-        PolicyName=policies.INLINE_POLICY_NAME,
-        PolicyDocument=json.dumps(document),
-    )
-    with pytest.raises(Rejected, match="drift"):
-        approver.change(world, grant=["table:orders"])
-    assert "differs" in audit.check_live(world.iam, world.ledger, cat, ACCOUNT, REGION)[0]
+def test_admin_access_attached_by_someone_else_is_capped_by_the_boundary(cat, world):
+    everything = {"Effect": "Allow", "Action": "*", "Resource": "*"}
+    document = json.dumps({"Version": "2012-10-17", "Statement": [everything]})
+    role = cat.role("client-reader")
+    world.iam.put_role_policy(RoleName=role, PolicyName="extra", PolicyDocument=document)
+    with pytest.raises(ClientError, match="AccessDenied"):
+        world.client("client-reader", "dynamodb").scan(TableName=cat.table_name("dev-table"))
+    found = audit.check_live(world.iam, world.ledger, cat, ACCOUNT)
+    assert found == ["client-reader: unexpected policies ['extra']"]
 
 
-def test_audit_reports_extra_policies_on_the_role(cat, world):
-    document = json.dumps(policies.fetcher_grants(cat, ["table:orders"], ACCOUNT, REGION))
-    world.iam.put_role_policy(
-        RoleName=cat.fetcher_role, PolicyName="extra", PolicyDocument=document
-    )
-    found = audit.check_live(world.iam, world.ledger, cat, ACCOUNT, REGION)
-    assert found == ["unexpected policies on the fetcher role: ['extra']"]
+def test_outside_changes_make_a_proposal_stale_and_show_in_the_audit(cat, world, approver):
+    approver.change(world, [FIX])
+    p = approver.propose(world, revoke=[EXCESS])
+    access.grant(world.iam, cat, ACCOUNT, "admin-reader/dev-table")
+    with pytest.raises(Rejected, match="stale"):
+        approver.apply(world, p)
+    assert "differs" in audit.check_live(world.iam, world.ledger, cat, ACCOUNT)[0]
+    approver.change(world, revoke=[EXCESS])
+    problems = audit.check_chain(world.ledger.entries(), approver.public)
+    assert problems == ["#3: access was changed outside this process before it"]
 
 
-def test_crash_between_intent_and_write_can_only_be_finished(world, approver, monkeypatch):
-    seq, grants = world.ledger.head()
-    p = build(world.cat, "t", ["table:orders"], seq, grants, ["table:orders"], [], "r")
-    real_client = world.client
-
-    def crashing(role, service):
-        client = real_client(role, service)
-        if service == "iam":
-            client.put_role_policy = lambda **_kwargs: 1 / 0
-        return client
-
+def test_crash_halfway_can_only_be_finished(cat, world, approver, monkeypatch):
+    p, real = approver.propose(world, [FIX], [EXCESS]), access.grant
     with monkeypatch.context() as m:
-        m.setattr(world, "client", crashing)
+        m.setattr(access, "grant", lambda *_args: 1 / 0)
         with pytest.raises(ZeroDivisionError):
             approver.apply(world, p)
-    assert [e.status for e in world.ledger.entries()] == ["intent"]
+    assert access.grant is real
+    assert EXCESS not in world.access() and FIX not in world.access()
     assert "never completed" in audit.check_chain(world.ledger.entries(), approver.public)[0]
-
-    other = build(world.cat, "t", ["logs:orders"], 0, [], ["logs:orders"], [], "r")
     with pytest.raises(Rejected, match="unfinished_change"):
-        approver.apply(world, other)
+        approver.apply(world, approver.propose(world, ["admin-reader/dev-table"]))
     assert approver.apply(world, p)["ok"]
+    assert FIX in world.access()
     assert audit.check_chain(world.ledger.entries(), approver.public) == []
 
 
-def test_two_changes_from_the_same_state_cannot_both_land(cat, world, approver):
-    first, second = orders(cat), orders(cat)
-    approver.apply(world, first)
+def test_two_writers_cannot_take_the_same_ledger_slot(world, approver):
+    approver.change(world, [FIX])
     with pytest.raises(Rejected, match="stale"):
-        approver.apply(world, second)
-    ledger = Ledger(world.ddb, cat.ledger_table)
-    with pytest.raises(Rejected, match="stale"):
-        ledger.append(ledger.entries()[0], "applied", "{}", "")
+        world.ledger.append(world.ledger.entries()[0], "applied", "{}", "")
 
 
-def test_ledger_tampering_is_detected(cat, world, approver):
-    approver.change(world, grant=["table:orders"])
+def test_ledger_tampering_is_detected(world, approver):
+    approver.change(world, [FIX])
     entries = world.ledger.entries()
     assert audit.check_chain(entries, approver.public) == []
     p = Proposal.from_json(entries[0].proposal)
-    forged = dataclasses.replace(p, after=("table:products",)).to_json()
+    forged = dataclasses.replace(p, after=(EXCESS,)).to_json()
     edited = [dataclasses.replace(entries[0], proposal=forged), entries[1]]
     assert any("altered" in x for x in audit.check_chain(edited, approver.public))
     assert audit.check_chain(entries[1:], approver.public)
@@ -147,18 +142,20 @@ def test_ledger_tampering_is_detected(cat, world, approver):
 
 
 def test_applier_role_needs_the_boundary_in_place(cat, world, approver):
-    world.iam.delete_role_permissions_boundary(RoleName=cat.fetcher_role)
+    world.iam.delete_role_permissions_boundary(RoleName=cat.role("dev-reader"))
     with pytest.raises(ClientError, match="implicitDeny"):
-        approver.change(world, grant=["table:orders"])
-    assert world.live_policy() is None
+        approver.change(world, [FIX])
+    assert FIX not in world.access()
 
 
-def test_approver_screen_neutralises_model_text(cat):
-    p = orders(cat, reason="ok\x1b[2K\r\u202e\nChange: none")
-    screen = describe(cat, p)
-    assert "+ table:orders  (internal)" in screen
+def test_approver_screen(cat, world, approver):
+    p = approver.propose(world, [FIX], ["dev-reader/client-table"])
+    screen = describe(cat, dataclasses.replace(p, reason="ok\x1b[2K\r\u202e\nChanges: none"))
+    assert "GRANT  dev-reader -> dev-table" in screen
+    assert "REVOKE dev-reader -> client-table   WARNING" in screen
+    assert "EXCESS" in screen.split("Access afterwards")[1]  # left alone, so still visible
     assert not {"\x1b", "\r", "\u202e"} & set(screen)
-    assert '"ok[2KChange: none"' in screen
+    assert '"ok[2KChanges: none"' in screen
 
 
 def test_malformed_proposals_are_rejected():
@@ -167,25 +164,26 @@ def test_malformed_proposals_are_rejected():
             Proposal.from_json(text)
 
 
-def test_cloudtrail_check_flags_other_actors(cat):
-    good = f"arn:aws:sts::{ACCOUNT}:assumed-role/{cat.applier_role}/x"
-    bad = f"arn:aws:iam::{ACCOUNT}:user/mallory"
+def test_outside_changes_names_other_actors(cat):
+    applier = f"arn:aws:sts::{ACCOUNT}:assumed-role/{cat.role('applier')}/x"
+    mallory = f"arn:aws:iam::{ACCOUNT}:user/mallory"
+    policy = f"arn:aws:iam::{ACCOUNT}:policy/{cat.read_policy('admin-table')}"
 
-    def event(arn):
-        detail = {"userIdentity": {"arn": arn}}
-        return {"EventName": "PutRolePolicy", "EventTime": datetime.now(UTC),
+    def event(name, arn, policy_arn=policy):
+        detail = {"userIdentity": {"arn": arn}, "requestParameters": {"policyArn": policy_arn}}
+        return {"EventName": name, "EventTime": datetime.now(UTC),
                 "CloudTrailEvent": json.dumps(detail)}  # fmt: skip
 
     class Trail:
         def get_paginator(self, _name):
             return self
 
-        def paginate(self, **_kwargs):
-            return [{"Events": [event(good), event(bad)]}]
+        def paginate(self, LookupAttributes):  # noqa: N803
+            if LookupAttributes[0]["AttributeValue"] != cat.role("client-reader"):
+                return []
+            baseline = event("AttachRolePolicy", mallory, "arn:aws:iam::1:policy/baseline")
+            return [{"Events": [event("AttachRolePolicy", applier), baseline,
+                                event("AttachRolePolicy", mallory)]}]  # fmt: skip
 
-    problems = audit.check_cloudtrail(Trail(), cat, ACCOUNT)
-    assert len(problems) == 1 and "mallory" in problems[0]
-
-
-def test_check_accepts_the_honest_case(cat):
-    check(cat, orders(cat), 0, [])
+    found = audit.outside_changes(Trail(), cat, ACCOUNT)
+    assert len(found) == 1 and "mallory" in found[0]

@@ -33,17 +33,8 @@ locals {
   prefix     = local.catalog.prefix
   vars       = { account_id = local.account_id, region = var.region }
 
-  # Created by bootstrap.sh. The deploy role can use these but not edit them.
-  boundary = {
-    for b in ["fetcher", "control"] :
-    b => "arn:aws:iam::${local.account_id}:policy/${local.prefix}-${b}-boundary"
-  }
-
-  # Rendered by `secagent render` from the same code the proofs run on.
-  policy = {
-    for f in fileset("${path.module}/generated", "*.json.tftpl") :
-    trimsuffix(f, ".json.tftpl") => templatefile("${path.module}/generated/${f}", local.vars)
-  }
+  readers    = keys(local.catalog.readers)
+  policy_arn = "arn:aws:iam::${local.account_id}:policy/${local.prefix}"
 }
 
 # --- Data -----------------------------------------------------------------------------------
@@ -62,12 +53,6 @@ resource "aws_dynamodb_table" "data" {
     name = "id"
     type = "S"
   }
-}
-
-resource "aws_dynamodb_resource_policy" "backstop" {
-  for_each     = { for t, _ in local.catalog.tables : t => local.policy["table_${t}"] if contains(keys(local.policy), "table_${t}") }
-  resource_arn = aws_dynamodb_table.data[each.key].arn
-  policy       = each.value
 }
 
 resource "aws_dynamodb_table" "ledger" {
@@ -91,8 +76,8 @@ resource "aws_dynamodb_table" "ledger" {
 
 resource "aws_cloudwatch_log_group" "this" {
   for_each = toset(concat(
-    [for t, _ in local.catalog.tables : "/${local.prefix}/table/${t}"],
-    ["/${local.prefix}/agent", "/aws/lambda/${local.prefix}-fetcher", "/aws/lambda/${local.prefix}-applier"],
+    [for name in concat(local.readers, ["applier"]) : "/aws/lambda/${local.prefix}-${name}"],
+    ["/${local.prefix}/agent"],
   ))
   name              = each.key
   retention_in_days = 30
@@ -122,45 +107,44 @@ data "aws_iam_policy_document" "operator_trust" {
   }
 }
 
-resource "aws_iam_policy" "fetcher_baseline" {
-  name   = "${local.prefix}-fetcher-baseline"
-  policy = local.policy["fetcher_baseline"]
-}
-
-# The applier manages one inline policy on this role, which Terraform deliberately ignores.
-resource "aws_iam_role" "fetcher" {
-  name                 = "${local.prefix}-fetcher"
+# The policies and boundaries named here are created by bootstrap.sh. The deploy role can use
+# them but not edit them. Table access is attached later by the applier, not by Terraform, so an
+# apply never grants or undoes it.
+resource "aws_iam_role" "reader" {
+  for_each             = toset(local.readers)
+  name                 = "${local.prefix}-${each.key}"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
-  permissions_boundary = local.boundary.fetcher
+  permissions_boundary = "${local.policy_arn}-reader-boundary"
 }
 
-resource "aws_iam_role_policy_attachment" "fetcher_baseline" {
-  role       = aws_iam_role.fetcher.name
-  policy_arn = aws_iam_policy.fetcher_baseline.arn
+resource "aws_iam_role_policy_attachment" "baseline" {
+  for_each   = aws_iam_role.reader
+  role       = each.value.name
+  policy_arn = "${local.policy_arn}-${each.key}-baseline"
 }
 
 resource "aws_iam_role" "agent" {
   name                 = "${local.prefix}-agent"
   assume_role_policy   = data.aws_iam_policy_document.operator_trust.json
-  permissions_boundary = local.boundary.control
+  permissions_boundary = "${local.policy_arn}-control-boundary"
 }
 
 resource "aws_iam_role_policy" "agent" {
   name   = "agent"
   role   = aws_iam_role.agent.id
-  policy = local.policy["agent"]
+  policy = templatefile("${path.module}/generated/agent.json.tftpl", local.vars)
 }
 
 resource "aws_iam_role" "applier" {
   name                 = "${local.prefix}-applier"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
-  permissions_boundary = local.boundary.control
+  permissions_boundary = "${local.policy_arn}-control-boundary"
 }
 
 resource "aws_iam_role_policy" "applier" {
   name   = "applier"
   role   = aws_iam_role.applier.id
-  policy = local.policy["applier"]
+  policy = templatefile("${path.module}/generated/applier.json.tftpl", local.vars)
 }
 
 # --- Functions ------------------------------------------------------------------------------
@@ -172,27 +156,32 @@ data "archive_file" "lambda" {
 }
 
 resource "aws_lambda_function" "this" {
-  for_each = {
-    fetcher = { role = aws_iam_role.fetcher.arn, env = {} }
-    applier = {
-      role = aws_iam_role.applier.arn
-      env  = { ACCOUNT_ID = local.account_id, APPROVER_PUBLIC_KEY = data.aws_ssm_parameter.approver_public_key.value }
-    }
-  }
+  for_each = merge(
+    { for name in local.readers : name => {
+      role    = aws_iam_role.reader[name].arn
+      handler = "secagent.reader.handler"
+      env     = { READER_NAME = name }
+    } },
+    { applier = {
+      role    = aws_iam_role.applier.arn
+      handler = "secagent.applier.handler"
+      env = {
+        ACCOUNT_ID          = local.account_id
+        APPROVER_PUBLIC_KEY = data.aws_ssm_parameter.approver_public_key.value
+      }
+    } },
+  )
   function_name    = "${local.prefix}-${each.key}"
   role             = each.value.role
-  handler          = "secagent.${each.key}.handler"
+  handler          = each.value.handler
   runtime          = "python3.13"
   architectures    = ["arm64"]
   timeout          = 30
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
 
-  dynamic "environment" {
-    for_each = length(each.value.env) > 0 ? [each.value.env] : []
-    content {
-      variables = environment.value
-    }
+  environment {
+    variables = each.value.env
   }
 
   depends_on = [aws_cloudwatch_log_group.this]

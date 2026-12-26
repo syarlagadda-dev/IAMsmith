@@ -1,4 +1,4 @@
-"""The agent loop: observe, decide, propose. It ends with a proposal file, never a change."""
+"""The agent: gather evidence, have the planner judge it, propose. It never makes a change."""
 
 from __future__ import annotations
 
@@ -6,13 +6,14 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from . import access
 from .catalog import Catalog
 from .ledger import Ledger
 from .observe import Observer
+from .planner import VERDICTS
 from .proposal import Proposal, Rejected, build, check
 
-MAX_STEPS = 8
-MAX_REJECTIONS = 2
+MAX_TRIES = 3
 
 
 @dataclass
@@ -22,82 +23,84 @@ class Outcome:
     rejections: list[str] = field(default_factory=list)
 
 
-def _parse(step: object, cat: Catalog) -> tuple[str, str, list[str], list[str], str]:
-    """Treat planner output as hostile input."""
-    if not isinstance(step, dict):
-        raise Rejected("malformed", "step is not an object")
-    action, target = step.get("action"), step.get("target", "")
-    grant, revoke = step.get("grant", []), step.get("revoke", [])
-    if action not in ("observe", "propose", "finish"):
-        raise Rejected("malformed", "unknown action")
-    for ids in (grant, revoke):
-        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
-            raise Rejected("malformed", "grant and revoke must be lists of ids")
-    if action == "observe" and (not isinstance(target, str) or target not in cat.resources):
-        raise Rejected("unknown_resource", "observe target is not in the catalog")
-    return action, target, grant, revoke, str(step.get("reason", ""))[:1000]
+def _edits(answer: object, cat: Catalog) -> tuple[list[str], list[str], str]:
+    """Turn planner output into (grant, revoke, reason), treating it as hostile input."""
+    verdicts = answer.get("verdicts") if isinstance(answer, dict) else None
+    if not isinstance(verdicts, dict):
+        raise Rejected("malformed", "no verdicts")
+    if unknown := [str(k)[:80] for k in verdicts if k not in cat.accesses]:
+        raise Rejected("unknown_access", str(unknown))
+    if any(v not in VERDICTS for v in verdicts.values()):
+        raise Rejected("malformed", f"verdicts must be one of {VERDICTS}")
+    grant = sorted(k for k, v in verdicts.items() if v == "missing")
+    revoke = sorted(k for k, v in verdicts.items() if v == "excess")
+    return grant, revoke, str(answer.get("reason", ""))[:1000]
+
+
+def evidence(cat: Catalog, scope: list[str], granted: list[str], logs: list[dict]) -> list[dict]:
+    """One row per access: catalog facts, what IAM says, and what the logs show."""
+    attempts = {o["log_of"]: o["attempts"] for o in logs}
+    return [
+        {
+            "access": f"{reader}/{table}",
+            "function_clearance": min(cat.readers[reader], cat.agent_clearance),
+            "table_level": level,
+            "can_read": f"{reader}/{table}" in granted,
+            **attempts[reader][table],
+        }
+        for reader in scope
+        for table, level in cat.tables.items()
+    ]
 
 
 def run(
-    planner, observer: Observer, ledger: Ledger, cat: Catalog,
+    planner, observer: Observer, iam, ledger: Ledger, cat: Catalog,
     task: str, scope: list[str], emit: Callable[[dict], None],
 ) -> Outcome:  # fmt: skip
-    if not scope or set(scope) - set(cat.resources):
-        raise ValueError(f"scope must name resources from {sorted(cat.resources)}")
+    if not scope or set(scope) - set(cat.readers):
+        raise ValueError(f"scope must name Lambdas from {sorted(cat.readers)}")
+    if hidden := [r for r in scope if cat.readers[r] > cat.agent_clearance]:
+        raise ValueError(f"the agent is not cleared to manage {hidden}")
     last = ledger.last()
     if last and last.status == "intent":
         raise RuntimeError(f"ledger entry #{last.seq} is unfinished; re-send that approval first")
-    seq, grants = ledger.head()
-    outcome, observations = Outcome(), []
+    seq, granted = last.seq if last else 0, access.current(iam, cat)
+    emit({"event": "start", "task": task, "scope": scope, "ledger_seq": seq, "granted": granted})
 
-    def look(resource_id: str) -> None:
-        seen = observer.observe(resource_id)
-        observations.append(seen)
+    logs = [observer.reader_log(reader) for reader in scope]
+    rows = [observer.table_rows(t) for t, level in cat.tables.items() if level <= cat.agent_rows]
+    for seen in (*logs, *rows):
         emit({"event": "observed", **{k: v for k, v in seen.items() if k != "untrusted_text"}})
+    state = {
+        "task": task,
+        "access": evidence(cat, scope, granted, logs),
+        "observations": [{k: v for k, v in o.items() if k != "attempts"} for o in (*logs, *rows)],
+        "rejections": [],
+    }
 
-    emit({"event": "start", "task": task, "scope": scope, "ledger_seq": seq, "grants": grants})
-    # The obvious evidence is always collected, so the model only has to judge it.
-    names = [resource_id.split(":")[1] for resource_id in scope]
-    for resource_id in dict.fromkeys([*scope, *(f"logs:{name}" for name in names)]):
-        look(resource_id)
-    for number in range(1, MAX_STEPS + 1):
-        state = {
-            "task": task,
-            "scope": scope,
-            "current_grants": grants,
-            "observations": observations,
-            "rejections": outcome.rejections,
-        }
+    outcome = Outcome()
+    for number in range(1, MAX_TRIES + 1):
         try:
             try:
-                raw = planner.next_step(state)
+                answer = planner.judge(state)
             except json.JSONDecodeError as error:
                 raise Rejected("malformed", "planner did not return JSON") from error
-            action, target, grant, revoke, reason = _parse(raw, cat)
-            emit({"event": "step", "n": number, "action": action, "target": target,
-                  "grant": grant, "revoke": revoke})  # fmt: skip
-            if action == "finish":
-                outcome.reason = reason
-                break
-            if action == "observe":
-                if target in [o["resource"] for o in observations]:
-                    raise Rejected("already_observed", target)
-                look(target)
-                continue
-            proposal = build(cat, task, scope, seq, grants, grant, revoke, reason)
-            check(cat, proposal, seq, grants)
-            outcome.proposal, outcome.reason = proposal, reason
-            emit({"event": "proposed", "id": proposal.id, "added": proposal.added,
-                  "removed": proposal.removed})  # fmt: skip
+            grant, revoke, reason = _edits(answer, cat)
+            emit({"event": "judged", "n": number, "missing": grant, "excess": revoke})
+            outcome.reason = reason
+            proposal = build(task, scope, seq, granted, grant, revoke, reason)
+            if proposal.added or proposal.removed:
+                check(cat, proposal, seq, granted)
+                outcome.proposal = proposal
+                emit({"event": "proposed", "id": proposal.id, "added": proposal.added,
+                      "removed": proposal.removed})  # fmt: skip
             break
         except Rejected as error:
             outcome.rejections.append(error.rule)
+            state["rejections"].append(str(error))
             emit({"event": "rejected", "n": number, "rule": error.rule, "detail": str(error)})
-            if len(outcome.rejections) > MAX_REJECTIONS:
-                outcome.reason = "stopped after repeated rejected steps"
-                break
     else:
-        outcome.reason = "stopped at the step limit"
+        outcome.reason = "stopped after repeated rejected answers"
     emit({"event": "end", "proposed": outcome.proposal is not None,
           "rejections": outcome.rejections})  # fmt: skip
     return outcome

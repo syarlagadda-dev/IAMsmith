@@ -51,9 +51,15 @@ def _matches(var: z3.SeqRef, patterns, fold: bool = False) -> z3.BoolRef:
     return z3.Or([z3.InRe(var, _glob(p.lower() if fold else p)) for p in as_list(patterns)])
 
 
-def condition_var(operator: str, key: str, values) -> z3.BoolRef:
-    """A condition is an unknown truth value; proofs must hold whichever way it goes."""
-    return z3.Bool(f"{operator}|{key}|{','.join(as_list(values))}")
+def context(key: str) -> z3.SeqRef:
+    """A request's value for a condition key. Unknown, so proofs hold whatever it is."""
+    return z3.String(key)
+
+
+def _condition(operator: str, key: str, values) -> z3.BoolRef:
+    if operator not in ("StringEquals", "ArnEquals"):
+        raise ValueError(f"unsupported condition operator {operator}")
+    return _is(context(key), *as_list(values))
 
 
 def _applies(statement: dict) -> z3.BoolRef:
@@ -67,7 +73,7 @@ def _applies(statement: dict) -> z3.BoolRef:
     else:
         parts.append(z3.Not(_matches(RESOURCE, statement["NotResource"])))
     for operator, tests in statement.get("Condition", {}).items():
-        parts += [condition_var(operator, key, values) for key, values in tests.items()]
+        parts += [_condition(operator, key, values) for key, values in tests.items()]
     return z3.And(parts)
 
 
@@ -124,158 +130,144 @@ def _is(var: z3.SeqRef, *values: str) -> z3.BoolRef:
     return z3.Or([var == z3.StringVal(v) for v in values])
 
 
-def _in_group(group: str) -> z3.BoolRef:
-    prefix = f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:{group}:"
-    return z3.PrefixOf(z3.StringVal(prefix), RESOURCE)
+def _roles(cat: Catalog, *names: str) -> z3.BoolRef:
+    return _is(RESOURCE, *(f"arn:aws:iam::{ACCOUNT}:role/{cat.prefix}-{n}" for n in names))
 
 
-def _table(name: str) -> z3.BoolRef:
-    return RESOURCE == z3.StringVal(f"arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/{name}")
+def _policy(name: str) -> str:
+    return f"arn:aws:iam::{ACCOUNT}:policy/{name}"
 
 
-def _on(cat: Catalog, resource_id: str) -> z3.BoolRef:
-    resource = cat.resources[resource_id]
-    return _table(resource.name) if resource.kind == "table" else _in_group(resource.name)
+def _tables(cat: Catalog, *names: str) -> z3.BoolRef:
+    base = f"arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/{cat.prefix}-"
+    return _is(RESOURCE, *(base + n for n in names))
 
 
-def _reads(cat: Catalog, resource_id: str) -> z3.BoolRef:
-    if resource_id.startswith("table:"):
-        actions = _is(ACTION, "dynamodb:getitem", "dynamodb:query")
-    else:
-        actions = _is(ACTION, "logs:filterlogevents")
-    return z3.And(actions, _on(cat, resource_id))
+def _logs(*groups: str) -> z3.BoolRef:
+    base = f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:"
+    return z3.Or([z3.PrefixOf(z3.StringVal(f"{base}{g}:"), RESOURCE) for g in groups])
 
 
-def _log_writes(groups: list[str]) -> z3.BoolRef:
-    return z3.And(
-        _is(ACTION, "logs:createlogstream", "logs:putlogevents"),
-        z3.Or([_in_group(g) for g in groups]),
-    )
+def _reads(cat: Catalog, *tables: str) -> z3.BoolRef:
+    return z3.And(_is(ACTION, "dynamodb:getitem", "dynamodb:query"), _tables(cat, *tables))
 
 
-def reachable_states(cat: Catalog) -> Iterator[tuple[str, ...]]:
-    ids = cat.grantable
-    for size in range(len(ids) + 1):
-        yield from combinations(ids, size)
+def _writes_log(*groups: str) -> z3.BoolRef:
+    return z3.And(_is(ACTION, "logs:createlogstream", "logs:putlogevents"), _logs(*groups))
 
 
-def prove_all(cat: Catalog, docs: dict[str, dict] | None = None) -> list[Result]:
-    """Check every invariant. Tests pass broken `docs` to show a proof can fail."""
-    where = (ACCOUNT, REGION)
+def _subsets(items: list[str]) -> Iterator[tuple[str, ...]]:
+    for size in range(len(items) + 1):
+        yield from combinations(items, size)
+
+
+def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Result]:
+    """Check every invariant. Tests pass a weakened policy in `replace` to show a proof can fail."""
+    a = policies.Arns(cat, ACCOUNT, REGION)
     docs = {
-        "boundary": policies.fetcher_boundary(cat, *where),
-        "baseline": policies.fetcher_baseline(cat, *where),
-        "agent": policies.agent(cat, *where),
-        "applier": policies.applier(cat, *where),
-        "control": policies.control_boundary(cat, *where),
-        "plan": policies.plan(cat, *where),
-        "deploy": policies.deploy(cat, *where),
-        **(docs or {}),
+        **policies.managed(a),
+        "agent": policies.agent(a),
+        "applier": policies.applier(a),
+        **(replace or {}),
     }
-    levels = {rid: r.level for rid, r in cat.resources.items()}
-    limit = min(cat.fetcher_clearance, cat.agent_clearance)
-    below = [rid for rid, level in levels.items() if level <= limit]
-    above = [rid for rid, level in levels.items() if level > limit]
-    log_groups = [r.name for r in cat.resources.values() if r.kind == "logs"]
-    fetcher_spec = z3.Or([_reads(cat, rid) for rid in below] + [_log_writes(log_groups)])
+    tables, readers = list(cat.tables), list(cat.readers)
+    reader_logs = {r: f"/aws/lambda/{cat.prefix}-{r}" for r in readers}
+    boundary = docs[f"{cat.prefix}-reader-boundary"]
+    policy_arn, role_boundary = context("iam:PolicyARN"), context("iam:PermissionsBoundary")
+    reader_boundary = _policy(f"{cat.prefix}-reader-boundary")
+    control_boundary = _policy(f"{cat.prefix}-control-boundary")
 
     results = [
         never(
-            "Fetcher: no inline policy, however hostile, can exceed the clearance ceiling",
-            z3.And(effective([ANY_POLICY], docs["boundary"]), z3.Not(fetcher_spec)),
+            "Lambdas: no policy, however hostile, reaches past reading the three tables "
+            "and writing Lambda logs",
+            z3.And(
+                effective([ANY_POLICY], boundary),
+                z3.Not(z3.Or(_reads(cat, *tables), _writes_log(*reader_logs.values()))),
+            ),
         )
     ]
-    if above:
-        results.append(
-            never(
-                "Fetcher: resources above clearance are explicitly denied, "
-                "so a resource policy cannot open them",
-                z3.And(
-                    z3.Or([_reads(cat, rid) for rid in above]),
-                    z3.Not(_effect([docs["boundary"]], "Deny")),
-                ),
-            )
-        )
-
     failures, count = [], 0
-    for state in reachable_states(cat):
-        count += 1
-        grant_doc = policies.fetcher_grants(cat, state, *where)
-        identity = [docs["baseline"], *([grant_doc] if grant_doc else [])]
-        allowed = effective(identity, docs["boundary"])
-        exact = z3.Or([_reads(cat, rid) for rid in state] + [_log_writes(log_groups)])
-        check = never(f"state {state}", allowed != exact)
-        if not check.holds:
-            failures.append(f"{state or 'no grants'}: {check.counterexample}")
+    for reader in readers:
+        for attached in _subsets(tables):
+            count += 1
+            identity = [docs[f"{cat.prefix}-{reader}-baseline"]]
+            identity += [docs[f"{cat.prefix}-read-{t}"] for t in attached]
+            exact = z3.Or(_reads(cat, *attached), _writes_log(reader_logs[reader]))
+            check = never(reader, effective(identity, boundary) != exact)
+            if not check.holds:
+                failures.append(f"{reader} with {attached}: {check.counterexample}")
     results.append(
         Result(
-            f"Fetcher: in all {count} approvable grant sets, access is exactly what was approved",
+            f"Lambdas: in all {count} combinations, each reads exactly the tables attached to it "
+            "and writes only its own log",
             not failures,
             "; ".join(failures[:3]),
         )
     )
 
-    agent_allows = effective([docs["agent"]])
-    readable = [r for r in cat.resources.values() if r.level <= cat.agent_clearance]
+    sees_access = z3.And(_is(ACTION, "iam:listattachedrolepolicies"), _roles(cat, *readers))
+    sampled = [t for t, level in cat.tables.items() if level <= cat.agent_rows]
+    managed = [reader_logs[r] for r, level in cat.readers.items() if level <= cat.agent_clearance]
     agent_spec = z3.Or(
-        z3.And(
-            _is(ACTION, "dynamodb:scan"),
-            z3.Or([_table(r.name) for r in readable if r.kind == "table"]),
-        ),
-        z3.And(
-            _is(ACTION, "logs:filterlogevents"),
-            z3.Or([_in_group(r.name) for r in readable if r.kind == "logs"]),
-        ),
-        z3.And(_is(ACTION, "dynamodb:query"), _table(f"{cat.prefix}-ledger")),
-        _log_writes([f"/{cat.prefix}/agent"]),
+        z3.And(_is(ACTION, "dynamodb:scan"), _tables(cat, *sampled)),
+        z3.And(_is(ACTION, "logs:filterlogevents"), _logs(*managed)),
+        z3.And(_is(ACTION, "dynamodb:query"), _tables(cat, "ledger")),
+        sees_access,
+        _writes_log(f"/{cat.prefix}/agent"),
     )
-    results += [
+    results.append(
         never(
-            "Agent: can only read within its clearance, read the ledger and write its own log",
-            z3.And(agent_allows, z3.Not(agent_spec)),
-        ),
-        never(
-            "Agent: has no IAM, STS or Lambda permission of any kind",
-            z3.And(
-                agent_allows,
-                z3.Or([z3.PrefixOf(z3.StringVal(s), ACTION) for s in ("iam:", "sts:", "lambda:")]),
-            ),
-        ),
-    ]
+            "Agent: can only look, within its clearance, and write its own log",
+            z3.And(effective([docs["agent"]]), z3.Not(agent_spec)),
+        )
+    )
 
-    applier_allows = effective([docs["applier"]])
-    fetcher_arn = f"arn:aws:iam::{ACCOUNT}:role/{cat.prefix}-fetcher"
-    boundary_arn = f"arn:aws:iam::{ACCOUNT}:policy/{cat.prefix}-fetcher-boundary"
-    writes_policy = _is(ACTION, "iam:putrolepolicy", "iam:deleterolepolicy")
-    applier_spec = z3.Or(
-        z3.And(
-            z3.Or(writes_policy, _is(ACTION, "iam:getrolepolicy")),
-            RESOURCE == z3.StringVal(fetcher_arn),
-        ),
-        z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _table(f"{cat.prefix}-ledger")),
-        _log_writes([f"/aws/lambda/{cat.prefix}-applier"]),
+    def cleared_policies(reader: str) -> list[str]:
+        limit = min(cat.readers[reader], cat.agent_clearance)
+        return [_policy(f"{cat.prefix}-read-{t}") for t, lv in cat.tables.items() if lv <= limit]
+
+    read_policies = [_policy(f"{cat.prefix}-read-{t}") for t in tables]
+    attach, detach = "iam:attachrolepolicy", "iam:detachrolepolicy"
+    within_clearance = z3.Or(
+        [
+            z3.And(_roles(cat, r), _is(policy_arn, *cleared_policies(r)))
+            for r in readers
+            if cleared_policies(r)
+        ]
     )
+    applier_spec = z3.Or(
+        z3.And(_is(ACTION, attach), within_clearance, role_boundary == reader_boundary),
+        z3.And(
+            _is(ACTION, detach),
+            _roles(cat, *readers),
+            _is(policy_arn, *read_policies),
+            role_boundary == reader_boundary,
+        ),
+        sees_access,
+        z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
+        _writes_log(f"/aws/lambda/{cat.prefix}-applier"),
+    )
+    control = effective([ANY_POLICY], docs[f"{cat.prefix}-control-boundary"])
     results += [
         never(
-            "Applier: can only edit the fetcher role, append to the ledger and write its own log",
-            z3.And(applier_allows, z3.Not(applier_spec)),
+            "Applier: AWS refuses to let it attach a table's policy to a Lambda below that "
+            "table's level",
+            z3.And(effective([docs["applier"]]), _is(ACTION, attach), z3.Not(within_clearance)),
         ),
         never(
-            "Applier: cannot edit the fetcher if its permissions boundary is missing",
-            z3.And(
-                applier_allows,
-                writes_policy,
-                z3.Not(condition_var("StringEquals", "iam:PermissionsBoundary", boundary_arn)),
-            ),
+            "Applier: beyond that it can only revoke, append to the ledger and write its own log",
+            z3.And(effective([docs["applier"]]), z3.Not(applier_spec)),
+        ),
+        never(
+            "Agent and applier: no policy, however hostile, can exceed what the two need",
+            z3.And(control, z3.Not(z3.Or(agent_spec, applier_spec))),
         ),
     ]
 
     # The deployment roles. Their limits must hold even if a hostile change is merged.
-    deployer = [docs["plan"], docs["deploy"]]  # the deploy role has both policies
-    iam_arn = f"arn:aws:iam::{ACCOUNT}"
-    roles = [f"{iam_arn}:role/{cat.prefix}-{r}" for r in ("fetcher", "agent", "applier")]
-    baseline = f"{iam_arn}:policy/{cat.prefix}-fetcher-baseline"
-    control_arn = f"{iam_arn}:policy/{cat.prefix}-control-boundary"
+    plan = docs[f"{cat.prefix}-plan"]
+    deployer = [plan, docs[f"{cat.prefix}-deploy"]]  # the deploy role has both policies
     read_only = z3.InRe(
         ACTION,
         z3.Concat(
@@ -290,50 +282,52 @@ def prove_all(cat: Catalog, docs: dict[str, dict] | None = None) -> list[Result]
         "dynamodb:putitem", "dynamodb:updateitem", "dynamodb:deleteitem", "logs:filterlogevents",
         "logs:getlogevents", "logs:startquery", "lambda:invokefunction",
     )  # fmt: skip
-    grants_access = _is(
-        ACTION, "iam:createrole", "iam:putrolepolicy", "iam:attachrolepolicy",
-        "iam:putrolepermissionsboundary",
-    )  # fmt: skip
-
-    def under(arn: str) -> z3.BoolRef:
-        return condition_var("StringEquals", "iam:PermissionsBoundary", arn)
-
+    own_boundary = z3.Or(
+        z3.And(_roles(cat, *readers), role_boundary == reader_boundary),
+        z3.And(_roles(cat, "agent", "applier"), role_boundary == control_boundary),
+    )
+    baselines = [_policy(f"{cat.prefix}-{r}-baseline") for r in readers]
     results += [
-        never(
-            "Agent and applier: no policy, however hostile, can exceed what the two need",
-            z3.And(
-                effective([ANY_POLICY], docs["control"]), z3.Not(z3.Or(agent_spec, applier_spec))
-            ),
-        ),
         never_any(
-            "Deploy: can change IAM only on this project's three roles and one policy, "
-            "never the boundaries or itself",
+            "Deploy: can change IAM only on this project's roles, never a policy, a boundary "
+            "or itself",
             deployer,
             z3.And(
                 z3.PrefixOf(z3.StringVal("iam:"), ACTION),
                 z3.Not(read_only),
-                z3.Not(_is(RESOURCE, *roles, baseline)),
+                z3.Not(_roles(cat, *readers, "agent", "applier")),
             ),
         ),
         never_any(
-            "Deploy: cannot give a role access unless that role is under its own boundary",
+            "Deploy: cannot give any Lambda access to a table",
             deployer,
-            z3.And(
-                grants_access,
-                z3.Not(z3.And(_is(RESOURCE, roles[0]), under(boundary_arn))),
-                z3.Not(z3.And(_is(RESOURCE, *roles[1:]), under(control_arn))),
+            z3.Or(
+                z3.And(_is(ACTION, attach), z3.Not(_is(policy_arn, *baselines))),
+                z3.And(_is(ACTION, "iam:putrolepolicy"), _roles(cat, *readers)),
             ),
         ),
         never_any(
-            "Deploy: cannot remove a permissions boundary",
+            "Deploy: cannot create or empower a role outside its boundary, or remove a boundary",
             deployer,
-            _is(ACTION, "iam:deleterolepermissionsboundary"),
+            z3.Or(
+                z3.And(
+                    _is(
+                        ACTION,
+                        "iam:createrole",
+                        "iam:putrolepolicy",
+                        attach,
+                        "iam:putrolepermissionsboundary",
+                    ),
+                    z3.Not(own_boundary),
+                ),
+                _is(ACTION, "iam:deleterolepermissionsboundary"),
+            ),
         ),
         never_any(
             "Deploy and plan: cannot read or write table rows, read logs or call functions",
             deployer,
             contents,
         ),
-        never_any("Plan: cannot change anything", [docs["plan"]], z3.Not(read_only)),
+        never_any("Plan: cannot change anything", [plan], z3.Not(read_only)),
     ]
     return results

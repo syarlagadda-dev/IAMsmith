@@ -12,7 +12,7 @@ from collections.abc import Iterable
 
 ALLOWED, IMPLICIT_DENY, EXPLICIT_DENY = "allowed", "implicitDeny", "explicitDeny"
 _KNOWN_KEYS = {
-    "Sid", "Effect", "Action", "NotAction", "Resource", "NotResource", "Condition", "Principal",
+    "Sid", "Effect", "Action", "NotAction", "Resource", "NotResource", "Condition",
 }  # fmt: skip
 
 
@@ -44,8 +44,6 @@ def _conditions_hold(statement: dict, context: dict[str, str]) -> bool:
 def statement_applies(statement: dict, action: str, resource: str, context: dict) -> bool:
     if unknown := set(statement) - _KNOWN_KEYS:
         raise ValueError(f"unsupported policy elements {unknown}")
-    if statement.get("Principal", "*") != "*":
-        raise ValueError("only Principal '*' is supported")
     if "Action" in statement:
         action_ok = _any(statement["Action"], action, fold=True)
     else:
@@ -71,19 +69,13 @@ def evaluate(
     resource: str,
     identity: Iterable[dict],
     boundary: dict | None = None,
-    resource_policy: dict | None = None,
     context: dict[str, str] | None = None,
 ) -> str:
-    """Same-account decision for an IAM role. Resource policies here are Deny-only backstops."""
+    """Decision for an IAM role in its own account. Table policies are not used or modelled."""
     context = context or {}
     from_identity = _effects(identity, action, resource, context)
     from_boundary = _effects([boundary], action, resource, context) if boundary else {"Allow"}
-    from_resource = (
-        _effects([resource_policy], action, resource, context) if resource_policy else set()
-    )
-    if "Allow" in from_resource:
-        raise ValueError("Allow in a resource policy is not modelled")
-    if "Deny" in from_identity | from_boundary | from_resource:
+    if "Deny" in from_identity | from_boundary:
         return EXPLICIT_DENY
     if "Allow" in from_identity and "Allow" in from_boundary:
         return ALLOWED

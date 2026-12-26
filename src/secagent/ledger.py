@@ -65,11 +65,6 @@ class Ledger:
                 return found
             extra = {"ExclusiveStartKey": page["LastEvaluatedKey"]}
 
-    def head(self) -> tuple[int, list[str]]:
-        """Current position and approved grants."""
-        last = self.last()
-        return (last.seq, json.loads(last.proposal)["after"]) if last else (0, [])
-
     def append(self, last: Entry | None, status: str, proposal: str, signature: str) -> Entry:
         seq, prev = (last.seq + 1, last.hash) if last else (1, GENESIS)
         entry = Entry(

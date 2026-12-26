@@ -1,12 +1,14 @@
 """The human-owned source of truth: what exists, how sensitive it is, who is cleared for it.
 
-Nothing the agent does can change this file's effect. A clearance change means editing
+Labels inside table rows and log lines say similar things, but anyone who can write a row or
+trigger a log line can write those. Only this file counts. Changing a clearance means editing
 catalog.json, running `secagent render` and re-running infra/bootstrap.sh by hand.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,93 +16,77 @@ DEFAULT_PATH = Path(__file__).with_name("catalog.json")
 
 
 @dataclass(frozen=True)
-class Resource:
-    id: str  # "table:orders" or "logs:orders"
-    kind: str  # "table" or "logs"
-    name: str  # physical table or log group name
-    level: int
-
-    def arn(self, account: str, region: str) -> str:
-        if self.kind == "table":
-            return f"arn:aws:dynamodb:{region}:{account}:table/{self.name}"
-        return f"arn:aws:logs:{region}:{account}:log-group:{self.name}:*"
-
-
-@dataclass(frozen=True)
 class Catalog:
     prefix: str
-    fetcher_clearance: int
-    agent_clearance: int
-    resources: dict[str, Resource]
-    level_names: dict[int, str]
+    levels: dict[str, int]
+    tables: dict[str, int]
+    readers: dict[str, int]  # the Lambdas whose access is managed
+    agent_clearance: int  # which readers' logs it may see, and the most it may hand out
+    agent_rows: int  # which tables it may sample
+
+    def level_name(self, level: int) -> str:
+        return next(name for name, value in self.levels.items() if value == level)
+
+    # An access is written "reader/table", for example "dev-reader/client-table".
 
     @property
-    def ceiling(self) -> int:
-        """No grant may exceed the clearance of the fetcher or of the agent itself."""
-        return min(self.fetcher_clearance, self.agent_clearance)
+    def accesses(self) -> list[str]:
+        return [f"{r}/{t}" for r in self.readers for t in self.tables]
+
+    def cleared(self, access: str) -> bool:
+        """Clearance is cumulative: admin reads all, dev reads dev and client, client its own."""
+        reader, table = access.split("/")
+        return self.tables[table] <= min(self.readers[reader], self.agent_clearance)
+
+    def corrections(self, granted: Iterable[str], readers: Iterable[str]) -> tuple[set, set]:
+        """What should change for `readers` to hold exactly their clearance: (grant, revoke)."""
+        mine = {a for a in self.accesses if a.split("/")[0] in set(readers)}
+        should = {a for a in mine if self.cleared(a)}
+        return should - set(granted), (mine & set(granted)) - should
+
+    # Physical names.
+
+    def table_name(self, table: str) -> str:
+        return f"{self.prefix}-{table}"
+
+    def role(self, name: str) -> str:
+        """Role and function name for a reader, "agent" or "applier"."""
+        return f"{self.prefix}-{name}"
+
+    def log_group(self, name: str) -> str:
+        return f"/{self.prefix}/agent" if name == "agent" else f"/aws/lambda/{self.role(name)}"
+
+    def read_policy(self, table: str) -> str:
+        return f"{self.prefix}-read-{table}"
+
+    def baseline_policy(self, reader: str) -> str:
+        return f"{self.prefix}-{reader}-baseline"
 
     @property
-    def grantable(self) -> list[str]:
-        return sorted(r.id for r in self.resources.values() if r.level <= self.ceiling)
-
-    def readable_by_agent(self, resource_id: str) -> bool:
-        resource = self.resources.get(resource_id)
-        return resource is not None and resource.level <= self.agent_clearance
+    def reader_boundary(self) -> str:
+        return f"{self.prefix}-reader-boundary"
 
     @property
-    def tables(self) -> list[str]:
-        return [r.id.split(":")[1] for r in self.resources.values() if r.kind == "table"]
-
-    @property
-    def fetcher_role(self) -> str:
-        return f"{self.prefix}-fetcher"
-
-    @property
-    def agent_role(self) -> str:
-        return f"{self.prefix}-agent"
-
-    @property
-    def applier_role(self) -> str:
-        return f"{self.prefix}-applier"
-
-    @property
-    def boundary_name(self) -> str:
-        return f"{self.prefix}-fetcher-boundary"
-
-    @property
-    def control_boundary_name(self) -> str:
+    def control_boundary(self) -> str:
         return f"{self.prefix}-control-boundary"
 
     @property
     def ledger_table(self) -> str:
         return f"{self.prefix}-ledger"
 
-    @property
-    def agent_log_group(self) -> str:
-        return f"/{self.prefix}/agent"
-
-    @property
-    def applier_log_group(self) -> str:
-        return f"/aws/lambda/{self.applier_role}"
-
 
 def parse(raw: dict) -> Catalog:
-    levels, prefix = raw["levels"], raw["prefix"]
-    resources = {}
-    for table, level in raw["tables"].items():
-        for kind, name in (("table", f"{prefix}-{table}"), ("logs", f"/{prefix}/table/{table}")):
-            resources[f"{kind}:{table}"] = Resource(f"{kind}:{table}", kind, name, levels[level])
-    if "logs:fetcher" in resources or "ledger" in raw["tables"]:
-        raise ValueError("'fetcher' and 'ledger' are reserved names")
-    resources["logs:fetcher"] = Resource(
-        "logs:fetcher", "logs", f"/aws/lambda/{prefix}-fetcher", levels[raw["fetcher_log_level"]]
-    )
+    levels = raw["levels"]
+    reserved = {"agent", "applier", "plan", "deploy", "ledger"}
+    if reserved & {*raw["tables"], *raw["readers"]}:
+        raise ValueError(f"reserved names: {sorted(reserved)}")
     return Catalog(
-        prefix=prefix,
-        fetcher_clearance=levels[raw["clearance"]["fetcher"]],
-        agent_clearance=levels[raw["clearance"]["agent"]],
-        resources=resources,
-        level_names={v: k for k, v in levels.items()},
+        prefix=raw["prefix"],
+        levels=levels,
+        tables={t: levels[v] for t, v in raw["tables"].items()},
+        readers={r: levels[v] for r, v in raw["readers"].items()},
+        agent_clearance=levels[raw["agent"]["manages_up_to"]],
+        agent_rows=levels[raw["agent"]["samples_rows_up_to"]],
     )
 
 

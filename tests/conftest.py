@@ -25,10 +25,14 @@ class Approver:
         self.key = Ed25519PrivateKey.generate()
         self.public = public_hex(self.key)
 
+    def propose(self, world, grant=(), revoke=()):
+        last = world.ledger.last()
+        seq, readers = last.seq if last else 0, list(world.cat.readers)
+        return build("t", readers, seq, world.access(), grant, revoke, "r")
+
     def change(self, world, grant=(), revoke=()):
         """Build, sign and apply a change in one go."""
-        seq, grants = world.ledger.head()
-        p = build(world.cat, "t", [*grant, *revoke], seq, grants, grant, revoke, "r")
+        p = self.propose(world, grant, revoke)
         return p, self.apply(world, p)
 
     def apply(self, world, p):

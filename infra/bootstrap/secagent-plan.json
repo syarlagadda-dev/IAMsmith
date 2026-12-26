@@ -2,7 +2,7 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "ReadRole",
+      "Sid": "ReadRoles",
       "Effect": "Allow",
       "Action": [
         "iam:GetRole",
@@ -13,38 +13,27 @@
         "iam:ListRoleTags"
       ],
       "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-fetcher",
-        "arn:aws:iam::${account_id}:role/secagent-agent",
-        "arn:aws:iam::${account_id}:role/secagent-applier"
+        "arn:aws:iam::${account_id}:role/secagent-client-reader",
+        "arn:aws:iam::${account_id}:role/secagent-dev-reader",
+        "arn:aws:iam::${account_id}:role/secagent-admin-reader",
+        "arn:aws:iam::${account_id}:role/secagent-applier",
+        "arn:aws:iam::${account_id}:role/secagent-agent"
       ]
     },
     {
-      "Sid": "ReadPolicy",
-      "Effect": "Allow",
-      "Action": [
-        "iam:GetPolicy",
-        "iam:GetPolicyVersion",
-        "iam:ListPolicyVersions"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:policy/secagent-fetcher-baseline"
-      ]
-    },
-    {
-      "Sid": "ReadTable",
+      "Sid": "ReadTables",
       "Effect": "Allow",
       "Action": [
         "dynamodb:DescribeTable",
         "dynamodb:DescribeContinuousBackups",
         "dynamodb:DescribeTimeToLive",
-        "dynamodb:ListTagsOfResource",
-        "dynamodb:GetResourcePolicy"
+        "dynamodb:ListTagsOfResource"
       ],
       "Resource": [
-        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger",
-        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-orders",
-        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-payroll",
-        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-products"
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-client-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-dev-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-admin-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger"
       ]
     },
     {
@@ -54,22 +43,20 @@
         "logs:ListTagsForResource"
       ],
       "Resource": [
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-fetcher",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-fetcher:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier",
         "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/orders",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/orders:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/payroll",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/payroll:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/products",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/products:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent"
       ]
     },
     {
-      "Sid": "ReadFunction",
+      "Sid": "ReadFunctions",
       "Effect": "Allow",
       "Action": [
         "lambda:GetFunction",
@@ -80,7 +67,9 @@
         "lambda:GetPolicy"
       ],
       "Resource": [
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-fetcher",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-client-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-dev-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-admin-reader",
         "arn:aws:lambda:${region}:${account_id}:function:secagent-applier"
       ]
     },

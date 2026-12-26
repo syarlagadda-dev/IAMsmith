@@ -8,11 +8,12 @@
 #   - trust between AWS and GitHub Actions, so no access key is ever stored
 #   - a read-only "plan" role for pull requests, and a "deploy" role for approved runs on main,
 #     both usable only by this one repository
-#   - two permissions boundaries that cap everything the deploy role can build
+#   - one "may read this table" policy per table, and permissions boundaries that cap everything
+#     the deploy role can build. Nothing in the project can edit these.
 #   - a private bucket for Terraform's state
 #   - your approval key, kept in your CloudShell home and locked with your passphrase
 #
-# Re-run it after changing a clearance in catalog.json: the boundaries change only here.
+# Re-run it after changing a clearance in catalog.json: the limits change only here.
 set -euo pipefail
 
 REGION=us-east-1
@@ -76,13 +77,12 @@ aws iam get-open-id-connect-provider \
   aws iam create-open-id-connect-provider --url "https://$ISSUER" \
     --client-id-list sts.amazonaws.com >/dev/null
 
-echo "2/5 Permissions boundaries"
-put_policy secagent-fetcher-boundary "$(fill fetcher-boundary)"
-put_policy secagent-control-boundary "$(fill control-boundary)"
+echo "2/5 Policies and permissions boundaries"
+for file in *.json; do
+  put_policy "${file%.json}" "$(fill "${file%.json}")"
+done
 
 echo "3/5 Deployment roles"
-put_policy secagent-plan "$(fill plan)"
-put_policy secagent-deploy "$(fill deploy)"
 put_role secagent-plan pull_request "" secagent-plan
 # Both must hold: the job runs in the "production" environment, where GitHub waits for your
 # approval, and it runs on main. A pull request or another branch fails the second test even

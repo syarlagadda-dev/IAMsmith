@@ -12,71 +12,88 @@ from secagent import catalog, policies, prove
 from secagent.iam_eval import evaluate
 
 RAW = json.loads(catalog.DEFAULT_PATH.read_text())
-WHERE = (prove.ACCOUNT, prove.REGION)
+LEVELS = list(RAW["levels"])
 
 
-def with_clearance(fetcher, agent):
-    return catalog.parse({**RAW, "clearance": {"fetcher": fetcher, "agent": agent}})
+def arns(cat):
+    return policies.Arns(cat, prove.ACCOUNT, prove.REGION)
 
 
-@pytest.mark.parametrize("fetcher,agent", list(product(RAW["levels"], repeat=2)))
-def test_bounds_hold_for_every_clearance_setting(fetcher, agent):
-    results = prove.prove_all(with_clearance(fetcher, agent))
+@pytest.mark.parametrize("first,agent", list(product(LEVELS, repeat=2)))
+def test_bounds_hold_for_other_clearances(first, agent):
+    readers = {**RAW["readers"], "client-reader": first}
+    limits = {"manages_up_to": agent, "samples_rows_up_to": agent}
+    results = prove.prove_all(catalog.parse({**RAW, "readers": readers, "agent": limits}))
     assert [r for r in results if not r.holds] == []
 
 
-def broken(cat, name, edit):
-    doc = copy.deepcopy(getattr(policies, name)(cat, *WHERE))
-    edit(doc["Statement"])
-    key = {"fetcher_boundary": "boundary", "control_boundary": "control"}.get(name, name)
-    return [r for r in prove.prove_all(cat, {key: doc}) if not r.holds]
-
-
-def drop_denies(statements):
-    statements[:] = [s for s in statements if s["Effect"] == "Allow"]
-
-
-def allow(action, resource):
+def allow(action, resource="*"):
     return lambda s: s.append({"Effect": "Allow", "Action": action, "Resource": resource})
+
+
+def on(sid, **changes):
+    """Edit the statement called `sid`; a None value removes that part."""
+
+    def edit(statements):
+        found = next(s for s in statements if s["Sid"] == sid)
+        for key, value in changes.items():
+            found.pop(key, None) if value is None else found.update({key: value})
+
+    return edit
 
 
 @pytest.mark.parametrize(
     "name,edit",
     [
-        ("agent", lambda s: (s.pop(), allow("iam:PutRolePolicy", "*")(s))),
-        ("agent", lambda s: s[-1].update(NotResource=["*"]) or allow("lambda:Invoke*", "*")(s)),
-        ("applier", lambda s: s[0].pop("Condition")),
-        ("applier", lambda s: s[0].update(Resource="arn:aws:iam::111122223333:role/secagent-*")),
-        ("applier", allow("iam:DeleteRolePermissionsBoundary", "*")),
-        ("fetcher_boundary", drop_denies),
-        ("fetcher_boundary", lambda s: s[0].update(Action="dynamodb:*")),
-        ("control_boundary", allow("dynamodb:Scan", "*")),
-        ("plan", allow("s3:PutObject", "*")),
-        ("deploy", allow("dynamodb:Scan", "*")),
-        ("deploy", allow("iam:CreatePolicyVersion", "*")),
-        ("deploy", allow("iam:DeleteRolePermissionsBoundary", "*")),
-        ("deploy", lambda s: [x.pop("Condition") for x in s if x["Sid"] == "BuildControlRoles"]),
+        ("agent", lambda s: (s.pop(), allow("iam:AttachRolePolicy")(s))),
+        ("agent", lambda s: (s.pop(), allow("lambda:Invoke*")(s))),
+        ("applier", on("GrantClientReader", Condition=None)),
+        ("applier", on("Revoke", Action=["iam:*RolePolicy"])),
+        ("applier", allow("iam:DeleteRolePermissionsBoundary")),
+        ("secagent-control-boundary", allow("dynamodb:Scan")),
+        ("secagent-reader-boundary", on("DenyElsewhere", Effect="Allow")),
+        ("secagent-reader-boundary", on("ReadTables", Action="dynamodb:*")),
+        ("secagent-read-client-table", allow("dynamodb:GetItem")),
+        ("secagent-client-reader-baseline", allow("logs:PutLogEvents")),
+        ("secagent-plan", allow("s3:PutObject")),
+        ("secagent-deploy", allow("dynamodb:Scan")),
+        ("secagent-deploy", allow("iam:CreatePolicyVersion")),
+        ("secagent-deploy", allow("iam:DeleteRolePermissionsBoundary")),
+        ("secagent-deploy", on("AttachBaselines", Condition=None)),
+        ("secagent-deploy", on("CreateControl", Condition=None)),
     ],
-)  # fmt: skip
+)
 def test_a_weakened_policy_fails_with_a_counterexample(cat, name, edit):
-    failed = broken(cat, name, edit)
+    a = arns(cat)
+    originals = {**policies.managed(a), "agent": policies.agent(a), "applier": policies.applier(a)}
+    doc = copy.deepcopy(originals[name])
+    edit(doc["Statement"])
+    failed = [r for r in prove.prove_all(cat, {name: doc}) if not r.holds]
     assert failed and all(r.counterexample for r in failed)
 
 
 def test_solver_and_evaluator_agree(cat):
     """Two independent readings of IAM semantics must give the same answers."""
-    boundary = policies.fetcher_boundary(cat, *WHERE)
-    baseline = policies.fetcher_baseline(cat, *WHERE)
-    grants = policies.fetcher_grants(cat, ["table:orders", "logs:products"], *WHERE)
-    actions = ["dynamodb:GetItem", "DYNAMODB:query", "dynamodb:Scan", "logs:FilterLogEvents",
-               "logs:PutLogEvents", "iam:PutRolePolicy"]  # fmt: skip
-    arns = [r.arn(*WHERE).replace(":*", ":log-stream:x") for r in cat.resources.values()] + ["*"]
-    formula = prove.effective([baseline, grants], boundary)
-    for action, arn in product(actions, arns):
+    a = arns(cat)
+    key = "iam:PolicyARN"
+    roles = [([policies.applier(a)], None), ([policies.read_table(a, "dev-table")],
+             policies.reader_boundary(a))]  # fmt: skip
+    actions = ["dynamodb:GetItem", "DYNAMODB:query", "dynamodb:Scan", "iam:AttachRolePolicy",
+               "iam:DetachRolePolicy"]  # fmt: skip
+    resources = [a.table(t) for t in cat.tables] + [a.role(r) for r in cat.readers] + ["*"]
+    attached = [a.read_policy(t) for t in cat.tables]
+    limit = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
+    for (identity, boundary), action, arn, policy in product(roles, actions, resources, attached):
         solver = z3.Solver()
-        solver.add(formula, prove.ACTION == action.lower(), prove.RESOURCE == arn)
-        expected = evaluate(action, arn, [baseline, grants], boundary) == "allowed"
-        assert (solver.check() == z3.sat) == expected, (action, arn)
+        solver.add(
+            prove.effective(identity, boundary),
+            prove.ACTION == action.lower(),
+            prove.RESOURCE == arn,
+            prove.context(key) == policy,
+            prove.context("iam:PermissionsBoundary") == limit["iam:PermissionsBoundary"],
+        )
+        decision = evaluate(action, arn, identity, boundary, {key: policy, **limit})
+        assert (solver.check() == z3.sat) == (decision == "allowed"), (action, arn, policy)
 
 
 def test_evaluator_refuses_what_it_does_not_understand():
@@ -86,7 +103,7 @@ def test_evaluator_refuses_what_it_does_not_understand():
         evaluate("a:b", "*", [odd])
 
 
-def test_committed_templates_match_the_compiler(cat):
+def test_committed_policies_match_the_code(cat):
     infra = Path(__file__).parent.parent / "infra"
     found = [*infra.glob("generated/*"), *infra.glob("bootstrap/*.json")]
     assert {str(f.relative_to(infra)): f.read_text() for f in found} == policies.render_all(cat)

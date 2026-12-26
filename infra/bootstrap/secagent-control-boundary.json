@@ -1,0 +1,182 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SampleRows0",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:Scan"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-client-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-dev-table"
+      ]
+    },
+    {
+      "Sid": "ReadLogs1",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*"
+      ]
+    },
+    {
+      "Sid": "SeeAccess2",
+      "Effect": "Allow",
+      "Action": [
+        "iam:ListAttachedRolePolicies"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-client-reader",
+        "arn:aws:iam::${account_id}:role/secagent-dev-reader",
+        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
+      ]
+    },
+    {
+      "Sid": "ReadLedger3",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:Query"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger"
+      ]
+    },
+    {
+      "Sid": "WriteOwnLog4",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
+      ]
+    },
+    {
+      "Sid": "GrantClientReader5",
+      "Effect": "Allow",
+      "Action": [
+        "iam:AttachRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-client-reader"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
+        },
+        "ArnEquals": {
+          "iam:PolicyARN": [
+            "arn:aws:iam::${account_id}:policy/secagent-read-client-table"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "GrantDevReader6",
+      "Effect": "Allow",
+      "Action": [
+        "iam:AttachRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-dev-reader"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
+        },
+        "ArnEquals": {
+          "iam:PolicyARN": [
+            "arn:aws:iam::${account_id}:policy/secagent-read-client-table",
+            "arn:aws:iam::${account_id}:policy/secagent-read-dev-table"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "GrantAdminReader7",
+      "Effect": "Allow",
+      "Action": [
+        "iam:AttachRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
+        },
+        "ArnEquals": {
+          "iam:PolicyARN": [
+            "arn:aws:iam::${account_id}:policy/secagent-read-client-table",
+            "arn:aws:iam::${account_id}:policy/secagent-read-dev-table",
+            "arn:aws:iam::${account_id}:policy/secagent-read-admin-table"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "Revoke8",
+      "Effect": "Allow",
+      "Action": [
+        "iam:DetachRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-client-reader",
+        "arn:aws:iam::${account_id}:role/secagent-dev-reader",
+        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
+        },
+        "ArnEquals": {
+          "iam:PolicyARN": [
+            "arn:aws:iam::${account_id}:policy/secagent-read-client-table",
+            "arn:aws:iam::${account_id}:policy/secagent-read-dev-table",
+            "arn:aws:iam::${account_id}:policy/secagent-read-admin-table"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "SeeAccess9",
+      "Effect": "Allow",
+      "Action": [
+        "iam:ListAttachedRolePolicies"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-client-reader",
+        "arn:aws:iam::${account_id}:role/secagent-dev-reader",
+        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
+      ]
+    },
+    {
+      "Sid": "AppendLedger10",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:PutItem",
+        "dynamodb:Query"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger"
+      ]
+    },
+    {
+      "Sid": "WriteOwnLog11",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier:*"
+      ]
+    }
+  ]
+}

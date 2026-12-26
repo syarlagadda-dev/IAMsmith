@@ -1,8 +1,11 @@
-"""Deterministic compiler from the catalog to IAM policy documents.
+"""Every IAM policy in the project, generated from the catalog.
 
-The model never writes IAM JSON. It picks resource ids from a fixed list and this module
-turns the approved set into a policy. The same functions feed Terraform, the applier, the
-local simulator and the proofs, so what is proved is what is deployed.
+There is one fixed policy per table, "may read this table". Granting access means attaching one
+of them to a Lambda's role, and revoking means detaching it. Nobody writes policy text at
+runtime, and IAM itself can then limit *which* policy may be attached to *which* role.
+
+Terraform, the setup script, the local simulator and the proofs all use these functions, so what
+is proved is what is deployed.
 """
 
 from __future__ import annotations
@@ -10,306 +13,258 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 
-from .catalog import Catalog, Resource
+from .catalog import Catalog
 
-INLINE_POLICY_NAME = "secagent-managed-grants"
-READ_ACTIONS = {
-    "table": ["dynamodb:GetItem", "dynamodb:Query"],
-    "logs": ["logs:FilterLogEvents"],
-}
+READ_ACTIONS = ["dynamodb:GetItem", "dynamodb:Query"]
 LOG_WRITE = ["logs:CreateLogStream", "logs:PutLogEvents"]
+
+
+class Arns:
+    def __init__(self, cat: Catalog, account: str, region: str):
+        self.cat, self.account, self.region = cat, account, region
+
+    def role(self, name: str) -> str:
+        return f"arn:aws:iam::{self.account}:role/{self.cat.role(name)}"
+
+    def policy(self, name: str) -> str:
+        return f"arn:aws:iam::{self.account}:policy/{name}"
+
+    def read_policy(self, table: str) -> str:
+        return self.policy(self.cat.read_policy(table))
+
+    def table(self, table: str) -> str:
+        name = self.cat.table_name(table)
+        return f"arn:aws:dynamodb:{self.region}:{self.account}:table/{name}"
+
+    def logs(self, name: str) -> str:
+        group = self.cat.log_group(name)
+        return f"arn:aws:logs:{self.region}:{self.account}:log-group:{group}:*"
+
+    def function(self, name: str) -> str:
+        return f"arn:aws:lambda:{self.region}:{self.account}:function:{self.cat.role(name)}"
 
 
 def _doc(statements: list[dict]) -> dict:
     return {"Version": "2012-10-17", "Statement": statements}
 
 
-def _allow(sid: str, actions: list[str], arns: list[str]) -> dict:
-    return {"Sid": sid, "Effect": "Allow", "Action": actions, "Resource": arns}
+def _allow(sid: str, actions: list[str], arns: Iterable[str], **conditions) -> dict:
+    statement = {"Sid": sid, "Effect": "Allow", "Action": actions, "Resource": list(arns)}
+    return {**statement, "Condition": conditions} if conditions else statement
 
 
-def _arns(resources: Iterable[Resource], account: str, region: str) -> list[str]:
-    return sorted(r.arn(account, region) for r in resources)
+def _sid(name: str) -> str:
+    return "".join(part.title() for part in name.split("-"))
 
 
-def _group_arn(name: str, account: str, region: str) -> str:
-    return f"arn:aws:logs:{region}:{account}:log-group:{name}:*"
+def _only_on(allowing: list[dict]) -> dict:
+    """Deny everything outside the resources that `allowing` mentions."""
+    resources = sorted({arn for s in allowing for arn in s["Resource"]})
+    return {"Sid": "DenyElsewhere", "Effect": "Deny", "Action": "*", "NotResource": resources}
 
 
-def _table_arn(name: str, account: str, region: str) -> str:
-    return f"arn:aws:dynamodb:{region}:{account}:table/{name}"
+# --- Readers --------------------------------------------------------------------------------
 
 
-def fetcher_grants(cat: Catalog, grants: Iterable[str], account: str, region: str) -> dict | None:
-    """The only policy the applier ever writes. None means "remove the inline policy"."""
-    chosen = [cat.resources[g] for g in sorted(set(grants))]
-    statements = [
-        _allow(f"Read{kind.title()}", READ_ACTIONS[kind], _arns(of_kind, account, region))
-        for kind in ("table", "logs")
-        if (of_kind := [r for r in chosen if r.kind == kind])
-    ]
-    return _doc(statements) if statements else None
+def read_table(a: Arns, table: str) -> dict:
+    return _doc([_allow("ReadTable", READ_ACTIONS, [a.table(table)])])
 
 
-def fetcher_baseline(cat: Catalog, account: str, region: str) -> dict:
-    """Fixed permission to write logs. Writing "up" to a restricted log group reveals nothing."""
-    logs = [r for r in cat.resources.values() if r.kind == "logs"]
-    return _doc([_allow("WriteLogs", LOG_WRITE, _arns(logs, account, region))])
+def reader_baseline(a: Arns, reader: str) -> dict:
+    """Each Lambda writes only to its own log group, so the group proves who wrote a line."""
+    return _doc([_allow("WriteOwnLog", LOG_WRITE, [a.logs(reader)])])
 
 
-def fetcher_boundary(cat: Catalog, account: str, region: str) -> dict:
-    """Hard ceiling on the fetcher, whatever its inline policy says.
+def reader_boundary(a: Arns) -> dict:
+    """The most any reader can ever do, whatever is attached to it.
 
-    The Deny statements matter: a same-account resource policy that names a role *session*
-    is not limited by the boundary's missing Allow, but an explicit Deny always wins.
+    It spans all three tables, so that a Lambda can start with too much access and the logs show
+    it. Clearance is enforced one step earlier, by what the applier may attach. The explicit Deny
+    also stops a table policy that names a role session, which a missing Allow would not.
     """
-    within = [r for r in cat.resources.values() if r.level <= cat.ceiling]
-    above_logs = [r for r in cat.resources.values() if r.kind == "logs" and r.level > cat.ceiling]
-    all_logs = [r for r in cat.resources.values() if r.kind == "logs"]
-    statements = [
-        _allow(
-            f"Read{kind.title()}UpToCeiling",
-            READ_ACTIONS[kind],
-            _arns([r for r in within if r.kind == kind], account, region),
-        )
-        for kind in ("table", "logs")
-        if any(r.kind == kind for r in within)
+    allows = [
+        _allow("ReadTables", READ_ACTIONS, [a.table(t) for t in a.cat.tables]),
+        _allow("WriteLogs", LOG_WRITE, [a.logs(r) for r in a.cat.readers]),
     ]
-    statements.append(_allow("WriteLogs", LOG_WRITE, _arns(all_logs, account, region)))
-    statements.append(
-        {
-            "Sid": "DenyEverythingElse",
-            "Effect": "Deny",
-            "Action": "*",
-            "NotResource": _arns({*within, *all_logs}, account, region),
-        }
-    )
-    if above_logs:
-        statements.append(
-            {
-                "Sid": "DenyReadingLogsAboveCeiling",
-                "Effect": "Deny",
-                "NotAction": LOG_WRITE,
-                "Resource": _arns(above_logs, account, region),
-            }
-        )
-    return _doc(statements)
+    return _doc([*allows, _only_on(allows)])
 
 
-def agent(cat: Catalog, account: str, region: str) -> dict:
-    """The agent observes and writes its own log. It holds no permission to change anything."""
-    readable = [r for r in cat.resources.values() if r.level <= cat.agent_clearance]
-    tables = _arns([r for r in readable if r.kind == "table"], account, region)
-    logs = _arns([r for r in readable if r.kind == "logs"], account, region)
-    ledger = _table_arn(cat.ledger_table, account, region)
-    own_log = _group_arn(cat.agent_log_group, account, region)
+# --- Agent and applier ----------------------------------------------------------------------
+
+
+def agent(a: Arns) -> dict:
+    """The agent looks and writes its own log. It holds no permission to change anything."""
+    cat = a.cat
+    managed = [r for r, level in cat.readers.items() if level <= cat.agent_clearance]
+    tables = [t for t, level in cat.tables.items() if level <= cat.agent_rows]
+    allows = [
+        _allow("SampleRows", ["dynamodb:Scan"], [a.table(t) for t in tables]),
+        _allow("ReadLogs", ["logs:FilterLogEvents"], [a.logs(r) for r in managed]),
+        _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], [a.role(r) for r in cat.readers]),
+        _allow("ReadLedger", ["dynamodb:Query"], [a.table("ledger")]),
+        _allow("WriteOwnLog", LOG_WRITE, [a.logs("agent")]),
+    ]
+    return _doc([*allows, _only_on(allows)])
+
+
+def applier(a: Arns) -> dict:
+    """May attach a table's read policy only to Lambdas cleared for that table.
+
+    This is AWS enforcing clearance, not our code: even a hijacked applier cannot attach
+    "read admin-table" to client-reader. It may detach any of the read policies.
+    """
+    cat = a.cat
+    bounded = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
+    grants = []
+    for reader in cat.readers:
+        if cleared := [t for t in cat.tables if cat.cleared(f"{reader}/{t}")]:
+            grants.append(
+                _allow(
+                    f"Grant{_sid(reader)}",
+                    ["iam:AttachRolePolicy"],
+                    [a.role(reader)],
+                    StringEquals=bounded,
+                    ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in cleared]},
+                )
+            )
+    readers = [a.role(r) for r in cat.readers]
     return _doc(
         [
-            _allow("SampleRows", ["dynamodb:Scan"], tables),
-            _allow("ReadLogs", ["logs:FilterLogEvents"], logs),
-            _allow("ReadLedger", ["dynamodb:Query"], [ledger]),
-            _allow("WriteOwnLog", LOG_WRITE, [own_log]),
-            {
-                "Sid": "DenyEverythingElse",
-                "Effect": "Deny",
-                "Action": "*",
-                "NotResource": sorted([*tables, *logs, ledger, own_log]),
-            },
-        ]
-    )
-
-
-def applier(cat: Catalog, account: str, region: str) -> dict:
-    """Can edit inline policies on one role, and only while that role keeps its boundary."""
-    role = f"arn:aws:iam::{account}:role/{cat.fetcher_role}"
-    boundary = f"arn:aws:iam::{account}:policy/{cat.boundary_name}"
-    return _doc(
-        [
-            {
-                **_allow("EditFetcher", ["iam:PutRolePolicy", "iam:DeleteRolePolicy"], [role]),
-                "Condition": {"StringEquals": {"iam:PermissionsBoundary": boundary}},
-            },
-            _allow("ReadFetcher", ["iam:GetRolePolicy"], [role]),
+            *grants,
             _allow(
-                "AppendLedger",
-                ["dynamodb:PutItem", "dynamodb:Query"],
-                [_table_arn(cat.ledger_table, account, region)],
+                "Revoke",
+                ["iam:DetachRolePolicy"],
+                readers,
+                StringEquals=bounded,
+                ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in cat.tables]},
             ),
-            _allow("WriteOwnLog", LOG_WRITE, [_group_arn(cat.applier_log_group, account, region)]),
+            _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], readers),
+            _allow("AppendLedger", ["dynamodb:PutItem", "dynamodb:Query"], [a.table("ledger")]),
+            _allow("WriteOwnLog", LOG_WRITE, [a.logs("applier")]),
         ]
     )
 
 
-def table_policy(cat: Catalog, table: str, account: str, region: str) -> dict | None:
-    """Table-side backstop: refuse principals below the table's level even if a role is wrong."""
-    resource = cat.resources[f"table:{table}"]
-    barred = [
-        f"arn:aws:iam::{account}:role/{role}"
-        for role, clearance in (
-            (cat.agent_role, cat.agent_clearance),
-            (cat.fetcher_role, cat.ceiling),
-        )
-        if clearance < resource.level
-    ]
-    if not barred:
-        return None
-    return _doc(
-        [
-            {
-                "Sid": "DenyBelowClearance",
-                "Effect": "Deny",
-                "Principal": "*",
-                "Action": "dynamodb:*",
-                "Resource": resource.arn(account, region),
-                "Condition": {"ArnEquals": {"aws:PrincipalArn": sorted(barred)}},
-            }
-        ]
-    )
-
-
-# --- Deployment -----------------------------------------------------------------------------
-# These are created once by infra/bootstrap.sh, run by a human. The pipeline cannot edit them,
-# so a bad merge can break the project but cannot lift its limits.
-
-GRANTING = ["iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy",
-            "iam:PutRolePermissionsBoundary"]  # fmt: skip
-PLAN_READS = {
-    "role": ["iam:GetRole", "iam:GetRolePolicy", "iam:ListRolePolicies",
-             "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole", "iam:ListRoleTags"],
-    "policy": ["iam:GetPolicy", "iam:GetPolicyVersion", "iam:ListPolicyVersions"],
-    "table": ["dynamodb:DescribeTable", "dynamodb:DescribeContinuousBackups",
-              "dynamodb:DescribeTimeToLive", "dynamodb:ListTagsOfResource",
-              "dynamodb:GetResourcePolicy"],
-    "logs": ["logs:ListTagsForResource"],
-    "function": ["lambda:GetFunction", "lambda:GetFunctionConfiguration",
-                 "lambda:GetFunctionCodeSigningConfig", "lambda:ListVersionsByFunction",
-                 "lambda:ListTags", "lambda:GetPolicy"],
-    "budget": ["budgets:ViewBudget", "budgets:ListTagsForResource"],
-}  # fmt: skip
-
-
-def _deploy_arns(cat: Catalog, account: str, region: str) -> dict[str, list[str]]:
-    iam = f"arn:aws:iam::{account}"
-    data = [_table_arn(f"{cat.prefix}-{t}", account, region) for t in (*cat.tables, "ledger")]
-    groups = [r.name for r in cat.resources.values() if r.kind == "logs"]
-    groups += [cat.agent_log_group, cat.applier_log_group]
-    return {
-        "role": [f"{iam}:role/{r}" for r in (cat.fetcher_role, cat.agent_role, cat.applier_role)],
-        "policy": [f"{iam}:policy/{cat.fetcher_role}-baseline"],
-        "table": sorted(data),
-        "logs": sorted(
-            arn
-            for g in groups
-            for arn in (_group_arn(g, account, region), _group_arn(g, account, region)[:-2])
-        ),
-        "function": [
-            f"arn:aws:lambda:{region}:{account}:function:{n}"
-            for n in (cat.fetcher_role, cat.applier_role)
-        ],
-        "budget": [f"arn:aws:budgets::{account}:budget/{cat.prefix}-tripwire"],
-        "parameter": [f"arn:aws:ssm:{region}:{account}:parameter/{cat.prefix}/*"],
-        "bucket": [f"arn:aws:s3:::{cat.prefix}-tfstate-{account}"],
-    }
-
-
-def control_boundary(cat: Catalog, account: str, region: str) -> dict:
+def control_boundary(a: Arns) -> dict:
     """Ceiling for the agent and applier roles: together, what the two need and nothing more."""
-    both = agent(cat, account, region)["Statement"] + applier(cat, account, region)["Statement"]
+    both = agent(a)["Statement"] + applier(a)["Statement"]
     allows = [s for s in both if s["Effect"] == "Allow"]
     return _doc([{**s, "Sid": f"{s['Sid']}{i}"} for i, s in enumerate(allows)])
 
 
-def plan(cat: Catalog, account: str, region: str) -> dict:
+# --- Deployment -----------------------------------------------------------------------------
+
+PLAN_READS = {
+    "Roles": ["iam:GetRole", "iam:GetRolePolicy", "iam:ListRolePolicies",
+              "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole",
+              "iam:ListRoleTags"],
+    "Tables": ["dynamodb:DescribeTable", "dynamodb:DescribeContinuousBackups",
+               "dynamodb:DescribeTimeToLive", "dynamodb:ListTagsOfResource"],
+    "Logs": ["logs:ListTagsForResource"],
+    "Functions": ["lambda:GetFunction", "lambda:GetFunctionConfiguration",
+                  "lambda:GetFunctionCodeSigningConfig", "lambda:ListVersionsByFunction",
+                  "lambda:ListTags", "lambda:GetPolicy"],
+    "Budget": ["budgets:ViewBudget", "budgets:ListTagsForResource"],
+}  # fmt: skip
+
+
+def _deployed(a: Arns) -> dict[str, list[str]]:
+    cat = a.cat
+    lambdas = [*cat.readers, "applier"]
+    groups = [a.logs(n) for n in (*lambdas, "agent")]
+    return {
+        "Roles": [a.role(n) for n in (*lambdas, "agent")],
+        "Tables": [a.table(t) for t in (*cat.tables, "ledger")],
+        "Logs": [arn for g in groups for arn in (g, g[:-2])],
+        "Functions": [a.function(n) for n in lambdas],
+        "Budget": [f"arn:aws:budgets::{a.account}:budget/{cat.prefix}-tripwire"],
+        "State": [f"arn:aws:s3:::{cat.prefix}-tfstate-{a.account}"],
+    }
+
+
+def plan(a: Arns) -> dict:
     """Pull requests: read settings and state. No table rows, no log contents, no changes."""
-    arns = _deploy_arns(cat, account, region)
+    arns = _deployed(a)
+    setup = f"arn:aws:ssm:{a.region}:{a.account}:parameter/{a.cat.prefix}/*"
     return _doc(
         [
-            *[_allow(f"Read{k.title()}", v, arns[k]) for k, v in PLAN_READS.items()],
+            *[_allow(f"Read{kind}", actions, arns[kind]) for kind, actions in PLAN_READS.items()],
             _allow("ListLogGroups", ["logs:DescribeLogGroups"], ["*"]),
-            _allow("ReadSetup", ["ssm:GetParameter"], arns["parameter"]),
-            _allow("FindState", ["s3:ListBucket"], arns["bucket"]),
-            _allow("ReadState", ["s3:GetObject"], [f"{arns['bucket'][0]}/terraform.tfstate"]),
+            _allow("ReadSetup", ["ssm:GetParameter"], [setup]),
+            _allow("FindState", ["s3:ListBucket"], arns["State"]),
+            _allow("ReadState", ["s3:GetObject"], [f"{arns['State'][0]}/terraform.tfstate"]),
         ]
     )
 
 
-def deploy(cat: Catalog, account: str, region: str) -> dict:
-    """Merges to main, on top of `plan`: manage this project, under boundaries it cannot touch."""
-    arns = _deploy_arns(cat, account, region)
-    fetcher, *control = arns["role"]
-    state = f"{arns['bucket'][0]}/terraform.tfstate"
+def deploy(a: Arns) -> dict:
+    """Runs on main, on top of `plan`: manage this project, under limits it cannot touch.
 
-    def grant_under(sid: str, roles: list[str], boundary: str) -> dict:
-        arn = f"arn:aws:iam::{account}:policy/{boundary}"
-        return {
-            **_allow(sid, GRANTING, roles),
-            "Condition": {"StringEquals": {"iam:PermissionsBoundary": arn}},
-        }
-
+    It may attach only the log-writing baselines to readers, so a merge cannot grant table access.
+    """
+    cat, arns = a.cat, _deployed(a)
+    readers = [a.role(r) for r in cat.readers]
+    control = [a.role("agent"), a.role("applier")]
+    under_reader = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
+    under_control = {"iam:PermissionsBoundary": a.policy(cat.control_boundary)}
+    baselines = {"iam:PolicyARN": [a.policy(cat.baseline_policy(r)) for r in cat.readers]}
+    lambda_only = {"iam:PassedToService": "lambda.amazonaws.com"}
+    state = f"{arns['State'][0]}/terraform.tfstate"
     return _doc(
         [
-            grant_under("BuildFetcherRole", [fetcher], cat.boundary_name),
-            grant_under("BuildControlRoles", control, cat.control_boundary_name),
-            _allow(
-                "MaintainRoles",
-                ["iam:DeleteRole", "iam:DeleteRolePolicy", "iam:DetachRolePolicy",
-                 "iam:UpdateAssumeRolePolicy", "iam:UpdateRole", "iam:TagRole", "iam:UntagRole"],
-                arns["role"],
-            ),
-            _allow(
-                "MaintainBaselinePolicy",
-                ["iam:CreatePolicy", "iam:DeletePolicy", "iam:CreatePolicyVersion",
-                 "iam:DeletePolicyVersion", "iam:TagPolicy", "iam:UntagPolicy"],
-                arns["policy"],
-            ),
-            {
-                **_allow("PassRolesToLambda", ["iam:PassRole"], [fetcher, control[-1]]),
-                "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}},
-            },
-            _allow(
-                "MaintainTables",
-                ["dynamodb:CreateTable", "dynamodb:UpdateTable", "dynamodb:DeleteTable",
-                 "dynamodb:TagResource", "dynamodb:UntagResource",
-                 "dynamodb:PutResourcePolicy", "dynamodb:DeleteResourcePolicy"],
-                arns["table"],
-            ),
-            _allow(
-                "MaintainLogGroups",
-                ["logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy",
-                 "logs:TagResource", "logs:UntagResource"],
-                arns["logs"],
-            ),
-            _allow(
-                "MaintainFunctions",
-                ["lambda:CreateFunction", "lambda:UpdateFunctionCode",
-                 "lambda:UpdateFunctionConfiguration", "lambda:DeleteFunction",
-                 "lambda:TagResource", "lambda:UntagResource"],
-                arns["function"],
-            ),
+            _allow("CreateReaders", ["iam:CreateRole", "iam:PutRolePermissionsBoundary"],
+                   readers, StringEquals=under_reader),
+            _allow("AttachBaselines", ["iam:AttachRolePolicy", "iam:DetachRolePolicy"],
+                   readers, StringEquals=under_reader, ArnEquals=baselines),
+            _allow("CreateControl",
+                   ["iam:CreateRole", "iam:PutRolePermissionsBoundary", "iam:PutRolePolicy"],
+                   control, StringEquals=under_control),
+            _allow("MaintainControl", ["iam:DeleteRolePolicy"], control),
+            _allow("MaintainRoles",
+                   ["iam:DeleteRole", "iam:UpdateAssumeRolePolicy", "iam:UpdateRole",
+                    "iam:TagRole", "iam:UntagRole"],
+                   arns["Roles"]),
+            _allow("PassRoles", ["iam:PassRole"], [*readers, a.role("applier")],
+                   StringEquals=lambda_only),
+            _allow("MaintainTables",
+                   ["dynamodb:CreateTable", "dynamodb:UpdateTable", "dynamodb:DeleteTable",
+                    "dynamodb:TagResource", "dynamodb:UntagResource"],
+                   arns["Tables"]),
+            _allow("MaintainLogGroups",
+                   ["logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy",
+                    "logs:TagResource", "logs:UntagResource"],
+                   arns["Logs"]),
+            _allow("MaintainFunctions",
+                   ["lambda:CreateFunction", "lambda:UpdateFunctionCode",
+                    "lambda:UpdateFunctionConfiguration", "lambda:DeleteFunction",
+                    "lambda:TagResource", "lambda:UntagResource"],
+                   arns["Functions"]),
             _allow("MaintainBudget",
                    ["budgets:ModifyBudget", "budgets:TagResource", "budgets:UntagResource"],
-                   arns["budget"]),
+                   arns["Budget"]),
             _allow("WriteState", ["s3:PutObject"], [state, f"{state}.tflock"]),
             _allow("ReleaseLock", ["s3:GetObject", "s3:DeleteObject"], [f"{state}.tflock"]),
         ]
     )  # fmt: skip
 
 
+def managed(a: Arns) -> dict[str, dict]:
+    """Policies the setup script creates, by name. The pipeline can use but not edit them."""
+    cat = a.cat
+    return {
+        cat.reader_boundary: reader_boundary(a),
+        cat.control_boundary: control_boundary(a),
+        **{cat.read_policy(t): read_table(a, t) for t in cat.tables},
+        **{cat.baseline_policy(r): reader_baseline(a, r) for r in cat.readers},
+        cat.role("plan"): plan(a),
+        cat.role("deploy"): deploy(a),
+    }
+
+
 def render_all(cat: Catalog) -> dict[str, str]:
     """Every policy file under infra/, by relative path."""
-    where = ("${account_id}", "${region}")
-    docs = {
-        # Loaded by Terraform with templatefile().
-        "generated/fetcher_baseline.json.tftpl": fetcher_baseline(cat, *where),
-        "generated/agent.json.tftpl": agent(cat, *where),
-        "generated/applier.json.tftpl": applier(cat, *where),
-        # Created by a human with bootstrap.sh, out of the pipeline's reach.
-        "bootstrap/fetcher-boundary.json": fetcher_boundary(cat, *where),
-        "bootstrap/control-boundary.json": control_boundary(cat, *where),
-        "bootstrap/plan.json": plan(cat, *where),
-        "bootstrap/deploy.json": deploy(cat, *where),
-    }
-    for table in cat.tables:
-        if policy := table_policy(cat, table, *where):
-            docs[f"generated/table_{table}.json.tftpl"] = policy
+    a = Arns(cat, "${account_id}", "${region}")
+    docs = {f"bootstrap/{name}.json": doc for name, doc in managed(a).items()}
+    docs["generated/agent.json.tftpl"] = agent(a)
+    docs["generated/applier.json.tftpl"] = applier(a)
     return {path: json.dumps(doc, indent=2) + "\n" for path, doc in docs.items()}

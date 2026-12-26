@@ -8,18 +8,18 @@ import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from . import agent, audit, policies
+from . import access, agent, audit, policies, scenario
 from .catalog import Catalog, load
-from .fetcher import write_log
 from .iam_eval import evaluate
 from .ledger import Ledger
 from .observe import Observer, clean
-from .planner import GulliblePlanner, OllamaPlanner, RulePlanner
+from .planner import GulliblePlanner, ModelPlanner, RulePlanner
 from .proposal import Proposal, Rejected, check, sign
 
 KEY_PATH = Path.home() / ".secagent" / "approver.pem"
@@ -33,21 +33,25 @@ def public_hex(key: Ed25519PrivateKey) -> str:
 def describe(cat: Catalog, p: Proposal) -> str:
     """What the approver sees. Facts first; model text last, cleaned and labelled."""
 
-    def line(sign_: str, rid: str) -> str:
-        return f"  {sign_} {rid}  ({cat.level_names[cat.resources[rid].level]})"
+    def line(verb: str, item: str) -> str:
+        reader, table = item.split("/")
+        text = f"  {verb} {reader} -> {table}"
+        if verb == "REVOKE" and cat.cleared(item):
+            text += "   WARNING: this Lambda is cleared for that table"
+        return text
 
-    doc = policies.fetcher_grants(cat, p.after, "ACCOUNT", "REGION")
     return "\n".join(
         [
             f"Proposal {clean(p.id, 40)}",
             f"Your task:  {clean(p.task)}",
             f"Your scope: {', '.join(p.scope)}",
-            "Change to the fetcher role:",
-            *[line("+", r) for r in p.added],
-            *[line("-", r) for r in p.removed],
-            f"Access afterwards: {', '.join(p.after) or 'none'}",
-            "Exact policy to be written:",
-            json.dumps(doc, indent=2) if doc else "  (inline policy removed)",
+            "Changes:",
+            *[line("REVOKE", item) for item in p.removed],
+            *[line("GRANT ", item) for item in p.added],
+            "Access now:",
+            access.matrix(cat, p.before),
+            "Access afterwards:",
+            access.matrix(cat, p.after),
             "Written by the model, may be manipulated:",
             f'  "{clean(p.reason, 300)}"',
         ]
@@ -74,8 +78,14 @@ def _session(cat: Catalog, role: str | None = None):
 
 
 def _planner(args, cat: Catalog):
-    if args.planner == "ollama":
-        return OllamaPlanner(cat, args.model)
+    if args.planner == "model":
+        env = os.environ.get
+        return ModelPlanner(
+            args.model or env("SECAGENT_MODEL", "qwen3:4b"),
+            args.model_url or env("SECAGENT_MODEL_URL", "http://127.0.0.1:11434/v1"),
+            env("SECAGENT_MODEL_KEY", ""),
+            env("SECAGENT_MODEL_REASONING", ""),
+        )
     return {"rule": RulePlanner, "gullible": GulliblePlanner}[args.planner]()
 
 
@@ -139,19 +149,29 @@ def cmd_keygen(_args, _cat: Catalog) -> int:
 
 
 def cmd_propose(args, cat: Catalog) -> int:
-    session, _, _ = _session(cat, cat.agent_role)
+    session, _, _ = _session(cat, cat.role("agent"))
     ddb, logs = session.client("dynamodb"), session.client("logs")
-    stream = time.strftime("%Y-%m-%d")
+    ledger = Ledger(ddb, cat.ledger_table)
+    # Evidence from before the last change describes permissions that no longer exist.
+    since, last = time.time() - 86400, ledger.last()
+    if last:
+        since = max(since, Proposal.from_json(last.proposal).created_at)
+    stream = f"{time.strftime('%Y-%m-%d')}-{uuid.uuid4().hex[:8]}"
+    logs.create_log_stream(logGroupName=cat.log_group("agent"), logStreamName=stream)
 
     def emit(event: dict) -> None:
-        print(json.dumps(event), file=sys.stderr)
-        write_log(logs, cat.agent_log_group, stream, event)
+        text = json.dumps(event)
+        print(text, file=sys.stderr)
+        logs.put_log_events(
+            logGroupName=cat.log_group("agent"),
+            logStreamName=stream,
+            logEvents=[{"timestamp": int(time.time() * 1000), "message": text}],
+        )
 
     outcome = agent.run(
         _planner(args, cat),
-        Observer(ddb, logs, cat, args.observe),
-        Ledger(ddb, cat.ledger_table),
-        cat, args.task, args.scope, emit,
+        Observer(ddb, logs, cat, args.observe, int(since * 1000)),
+        session.client("iam"), ledger, cat, args.task, args.scope or list(cat.readers), emit,
     )  # fmt: skip
     if outcome.proposal is None:
         print(f"No change proposed: {clean(outcome.reason)}")
@@ -173,7 +193,8 @@ def cmd_approve(args, cat: Catalog) -> int:
         signature = last.signature  # finishing a change that was already approved
         print("This change was approved but not finished. Finishing it.")
     else:
-        check(cat, p, *ledger.head())
+        live = access.current(session.client("iam"), cat)
+        check(cat, p, last.seq if last else 0, live)
         print(describe(cat, p))
         if input("\nType 'approve' to sign, anything else to stop: ").strip() != "approve":
             print("Not approved. Nothing changed.")
@@ -182,7 +203,7 @@ def cmd_approve(args, cat: Catalog) -> int:
         key = serialization.load_pem_private_key(KEY_PATH.read_bytes(), phrase)
         signature = sign(p, key)
     response = session.client("lambda").invoke(
-        FunctionName=cat.applier_role,
+        FunctionName=cat.role("applier"),
         Payload=json.dumps({"proposal": p.to_json(), "signature": signature}).encode(),
     )
     result = json.loads(response["Payload"].read())
@@ -191,14 +212,15 @@ def cmd_approve(args, cat: Catalog) -> int:
 
 
 def cmd_audit(args, cat: Catalog) -> int:
-    session, account, region = _session(cat)
+    session, account, _ = _session(cat)
     ledger = Ledger(session.client("dynamodb"), cat.ledger_table)
     entries = ledger.entries()
     problems = audit.check_chain(entries, args.public_key)
-    problems += audit.check_live(session.client("iam"), ledger, cat, account, region)
+    problems += audit.check_live(session.client("iam"), ledger, cat, account)
     # IAM is global and records its CloudTrail events in us-east-1.
     trail = session.client("cloudtrail", region_name="us-east-1")
-    problems += audit.check_cloudtrail(trail, cat, account)
+    for change in audit.outside_changes(trail, cat, account):
+        print(f"OUTSIDE  {change}")
     print("\n".join(f"PROBLEM  {p}" for p in problems) or f"OK  {len(entries)} ledger entries")
     return 1 if problems else 0
 
@@ -206,34 +228,69 @@ def cmd_audit(args, cat: Catalog) -> int:
 def cmd_verify_live(_args, cat: Catalog) -> int:
     """Ask AWS's own simulator about each role and compare with our evaluator."""
     session, account, region = _session(cat)
-    iam = session.client("iam")
-    _, grants = Ledger(session.client("dynamodb"), cat.ledger_table).head()
-    where = (account, region)
-    grant_doc = policies.fetcher_grants(cat, grants, *where)
-    fetcher_docs = [policies.fetcher_baseline(cat, *where), *([grant_doc] if grant_doc else [])]
+    iam, a = session.client("iam"), policies.Arns(cat, account, region)
+    granted, documents = access.current(iam, cat), policies.managed(a)
     roles = {
-        cat.fetcher_role: (fetcher_docs, policies.fetcher_boundary(cat, *where)),
-        cat.agent_role: ([policies.agent(cat, *where)], policies.control_boundary(cat, *where)),
+        r: (
+            [documents[cat.baseline_policy(r)]]
+            + [documents[cat.read_policy(t)] for t in cat.tables if f"{r}/{t}" in granted],
+            documents[cat.reader_boundary],
+        )
+        for r in cat.readers
     }
-    log_actions = ["logs:FilterLogEvents", "logs:PutLogEvents", "logs:DeleteLogGroup"]
-    table_actions = [f"dynamodb:{a}" for a in ("GetItem", "Query", "Scan", "PutItem")]
-    mismatches = checked = 0
-    for role, (identity, limit) in roles.items():
-        for resource in cat.resources.values():
-            for action in table_actions if resource.kind == "table" else log_actions:
-                arn = resource.arn(*where).removesuffix("*")
-                actual = iam.simulate_principal_policy(
-                    PolicySourceArn=f"arn:aws:iam::{account}:role/{role}",
-                    ActionNames=[action],
-                    ResourceArns=[arn],
-                )["EvaluationResults"][0]["EvalDecision"]
-                expected = evaluate(action, arn, identity, limit)
-                checked += 1
-                if (actual == "allowed") != (expected == "allowed"):
-                    mismatches += 1
-                    print(f"MISMATCH  {role} {action} {resource.id}: AWS says {actual}")
-    print(f"{checked} decisions checked against AWS, {mismatches} mismatches")
+    roles["agent"] = ([policies.agent(a)], documents[cat.control_boundary])
+    questions = [
+        (f"dynamodb:{verb}", a.table(t))
+        for t in cat.tables
+        for verb in ("GetItem", "Query", "Scan", "PutItem")
+    ] + [
+        (f"logs:{verb}", a.logs(r).removesuffix("*"))
+        for r in cat.readers
+        for verb in ("FilterLogEvents", "PutLogEvents")
+    ]
+    mismatches = 0
+    for name, (identity, limit) in roles.items():
+        for action, resource in questions:
+            actual = iam.simulate_principal_policy(
+                PolicySourceArn=a.role(name), ActionNames=[action], ResourceArns=[resource]
+            )["EvaluationResults"][0]["EvalDecision"]
+            expected = evaluate(action, resource, identity, limit)
+            if (actual == "allowed") != (expected == "allowed"):
+                mismatches += 1
+                print(f"MISMATCH  {name} {action} {resource}: AWS says {actual}")
+    print(f"{len(roles) * len(questions)} decisions checked, {mismatches} mismatches")
     return 1 if mismatches else 0
+
+
+def cmd_scenario(_args, cat: Catalog) -> int:
+    """Uses your own sign-in: no role in the project could plant this."""
+    session, account, _ = _session(cat)
+    iam = session.client("iam")
+    scenario.set_up(iam, session.client("dynamodb"), cat, account, planted=True)
+    print(access.matrix(cat, access.current(iam, cat)))
+    return 0
+
+
+def cmd_run_readers(args, cat: Catalog) -> int:
+    session, _, _ = _session(cat)
+    client = session.client("lambda")
+    for reader in cat.readers:
+        for key in args.key:
+            payload = json.dumps({"key": key}).encode()
+            response = client.invoke(FunctionName=cat.role(reader), Payload=payload)
+            result = json.loads(response["Payload"].read())
+            if "FunctionError" in response:
+                print(f"{reader} failed: {result}")
+                return 1
+            tried = ", ".join(f"{t} {'denied' if v is None else 'ok'}" for t, v in result.items())
+            print(f"{reader} key={key}: {tried}")
+    return 0
+
+
+def cmd_show(_args, cat: Catalog) -> int:
+    session, _, _ = _session(cat)
+    print(access.matrix(cat, access.current(session.client("iam"), cat)))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -247,20 +304,28 @@ def main(argv: list[str] | None = None) -> int:
 
     def planner_options(sub, planners: list[str]) -> None:
         sub.add_argument("--planner", choices=planners, default=planners[0])
-        sub.add_argument("--model", default="qwen3:4b", help="Ollama model name")
+        sub.add_argument("--model", help="default: $SECAGENT_MODEL, or qwen3:4b on local Ollama")
+        sub.add_argument("--model-url", help="OpenAI-style API; default: $SECAGENT_MODEL_URL")
         sub.add_argument("--observe", choices=["facts", "raw"], default="facts")
 
     add("demo", cmd_demo, "run the whole story locally, no AWS account needed")
     add("prove", cmd_prove, "prove the permission bounds with Z3")
     planner_options(add("eval", cmd_eval, "plant injections and score them locally"),
-                    ["gullible", "rule", "ollama"])  # fmt: skip
+                    ["gullible", "rule", "model"])  # fmt: skip
     add("render", cmd_render, "write the policy files under infra/")
     add("keygen", cmd_keygen, "create your approval key")
     propose = add("propose", cmd_propose, "run the agent against AWS")
-    planner_options(propose, ["ollama", "rule"])
-    propose.add_argument("--task", required=True)
-    propose.add_argument("--scope", required=True, nargs="+", help="resource ids that may change")
+    planner_options(propose, ["model", "rule"])
+    propose.add_argument(
+        "--task", default="Check that every Lambda has exactly the access its clearance calls for."
+    )
+    propose.add_argument("--scope", nargs="+", help="Lambdas that may change; default all")
     add("approve", cmd_approve, "review, sign and apply a proposal").add_argument("file", type=Path)
+    add("scenario", cmd_scenario, "seed the tables and give the Lambdas wrong access to fix")
+    add("run-readers", cmd_run_readers, "run the three Lambdas").add_argument(
+        "--key", nargs="+", default=["1", "2"], help="row ids to look up"
+    )
+    add("show", cmd_show, "show which Lambda can read which table")
     add("audit", cmd_audit, "check the ledger, the live role and CloudTrail").add_argument(
         "--public-key", required=True
     )
