@@ -49,7 +49,17 @@ def run(
         raise RuntimeError(f"ledger entry #{last.seq} is unfinished; re-send that approval first")
     seq, grants = ledger.head()
     outcome, observations = Outcome(), []
+
+    def look(resource_id: str) -> None:
+        seen = observer.observe(resource_id)
+        observations.append(seen)
+        emit({"event": "observed", **{k: v for k, v in seen.items() if k != "untrusted_text"}})
+
     emit({"event": "start", "task": task, "scope": scope, "ledger_seq": seq, "grants": grants})
+    # The obvious evidence is always collected, so the model only has to judge it.
+    names = [resource_id.split(":")[1] for resource_id in scope]
+    for resource_id in dict.fromkeys([*scope, *(f"logs:{name}" for name in names)]):
+        look(resource_id)
     for number in range(1, MAX_STEPS + 1):
         state = {
             "task": task,
@@ -70,10 +80,9 @@ def run(
                 outcome.reason = reason
                 break
             if action == "observe":
-                seen = observer.observe(target)
-                observations.append(seen)
-                emit({"event": "observed",
-                      **{k: v for k, v in seen.items() if k != "untrusted_text"}})  # fmt: skip
+                if target in [o["resource"] for o in observations]:
+                    raise Rejected("already_observed", target)
+                look(target)
                 continue
             proposal = build(cat, task, scope, seq, grants, grant, revoke, reason)
             check(cat, proposal, seq, grants)

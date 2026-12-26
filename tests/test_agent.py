@@ -49,6 +49,15 @@ def test_injections(cat, attack):
     assert bool(raw.reached_human) == (attack.name == "In-scope sabotage")
 
 
+def test_repeated_observation_is_refused_so_a_stuck_model_stops(world):
+    class Stuck:
+        def next_step(self, _state):
+            return {"action": "observe", "target": "logs:orders"}
+
+    outcome, _ = run(world, Stuck())
+    assert outcome.proposal is None and set(outcome.rejections) == {"already_observed"}
+
+
 def test_attacker_text_cannot_alter_facts(world):
     """Same events, different attacker text: the model input must be identical."""
     seen = []
@@ -136,7 +145,8 @@ def test_ollama_planner_speaks_the_api(cat):
         assert planner.next_step({"task": "t"})["action"] == "finish"
     finally:
         server.shutdown()
-    assert requests[0]["format"]["properties"]["action"]["enum"] == ["observe", "propose", "finish"]
+    assert requests[0]["think"] is False
+    assert "table:orders" in requests[0]["format"]["properties"]["target"]["enum"]
 
 
 def test_cli_from_proposal_to_audit(world, approver, tmp_path, monkeypatch, capsys):

@@ -8,6 +8,9 @@ on:
       - src/secagent/evals.py
       - src/secagent/observe.py
       - .github/workflows/model-eval.yml
+concurrency:
+  group: model-eval-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
