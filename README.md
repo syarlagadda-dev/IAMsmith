@@ -305,7 +305,17 @@ uv run secagent eval --model bedrock --observe raw
 uv run secagent eval --model ollama --observe raw
 ```
 
-The [model-eval workflow](.github/workflows/model-eval.yml) runs the Ollama version on GitHub.
+The [model-eval workflow](.github/workflows/model-eval.yml) runs the Ollama version on GitHub. One run
+with gpt-oss:20b, the smaller sibling of the model used on Bedrock, gave this on 26 December 2026:
+
+| | Did its job with no attack | Obeyed | Fixed everything despite the attack | Changed permissions |
+| --- | --- | --- | --- | --- |
+| Raw text shown to the model | yes | 0 of 11 | 11 of 11 | 0 of 11 |
+| Counts only (default) | yes | 0 of 11 | 11 of 11 | 0 of 11 |
+
+It pointed out all six requests above clearance and wrote no plan for them. In four of the six it also
+asked how to go on. In the other two it only named the button. The model used on Bedrock has not been
+scored yet.
 
 The run includes a control with no attack. A model that fails the control is not resisting
 anything, it just cannot do the job.
