@@ -220,7 +220,7 @@ def control_boundary(cat: Catalog, account: str, region: str) -> dict:
 
 
 def plan(cat: Catalog, account: str, region: str) -> dict:
-    """Before a deploy: read settings and state. No table rows, no log contents, no changes."""
+    """Pull requests: read settings and state. No table rows, no log contents, no changes."""
     arns = _deploy_arns(cat, account, region)
     return _doc(
         [
@@ -234,7 +234,7 @@ def plan(cat: Catalog, account: str, region: str) -> dict:
 
 
 def deploy(cat: Catalog, account: str, region: str) -> dict:
-    """Approved deploys, on top of `plan`: manage this project, under boundaries it cannot touch."""
+    """Merges to main, on top of `plan`: manage this project, under boundaries it cannot touch."""
     arns = _deploy_arns(cat, account, region)
     fetcher, *control = arns["role"]
     state = f"{arns['bucket'][0]}/terraform.tfstate"

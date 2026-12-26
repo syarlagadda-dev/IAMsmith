@@ -101,13 +101,14 @@ explicitly, and `payroll` has its own Deny. Nothing the agent or applier can do 
 `main` is the deployed branch. No AWS credentials are stored anywhere.
 
 ```
-pull request (tests, no AWS) -> merge to main -> plan (read-only) -> you approve -> apply
+pull request -> tests and plan (read-only) -> merge to main -> you approve the run -> apply
 ```
 
 GitHub Actions gives each run a signed token that says which repository, branch and environment it
-belongs to. AWS checks it and returns credentials that last an hour. AWS accepts only `main`, so a
-pull request or another branch is refused even if it edits the workflow. The deploy role also needs
-the `production` environment, where GitHub waits for your approval.
+belongs to. AWS checks it and returns credentials that last an hour. The deploy role accepts only
+runs on `main` in the `production` environment, so a pull request or another branch is refused by
+AWS even if it edits the workflow. Pull requests get a separate role that can read this project's
+settings and Terraform state, but not table rows or log contents, and cannot change anything.
 
 **One-time setup**, on an account on the **paid** plan. That plan costs nothing by itself, while
 accounts on the free plan are suspended after six months or when credits run out. Read

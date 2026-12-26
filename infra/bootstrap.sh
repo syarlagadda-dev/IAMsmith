@@ -6,8 +6,8 @@
 #
 # It creates, all named secagent-*:
 #   - trust between AWS and GitHub Actions, so no access key is ever stored
-#   - a read-only "plan" role and a "deploy" role that needs your approval, both usable only
-#     by the main branch of this one repository
+#   - a read-only "plan" role for pull requests, and a "deploy" role for approved runs on main,
+#     both usable only by this one repository
 #   - two permissions boundaries that cap everything the deploy role can build
 #   - a private bucket for Terraform's state
 #   - your approval key, kept in your CloudShell home and locked with your passphrase
@@ -53,20 +53,19 @@ put_policy() { # name, document: create the managed policy or publish a new defa
   aws iam create-policy-version --policy-arn "$arn" --policy-document "$2" --set-as-default >/dev/null
 }
 
-put_role() { # name, which kind of run may use it, policies
+put_role() { # name, who may use it, extra conditions, policies
   local name=$1 policy
   cat >"$WORK/trust.json" <<JSON
 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRoleWithWebIdentity",
 "Principal":{"Federated":"arn:aws:iam::$ACCOUNT:oidc-provider/$ISSUER"},
-"Condition":{"StringEquals":{"$ISSUER:aud":"sts.amazonaws.com","$ISSUER:sub":"$REPO:$2",
-"$ISSUER:ref":"refs/heads/main"}}}]}
+"Condition":{"StringEquals":{"$ISSUER:aud":"sts.amazonaws.com","$ISSUER:sub":"$REPO:$2"$3}}}]}
 JSON
   if aws iam get-role --role-name "$1" >/dev/null 2>&1; then
     aws iam update-assume-role-policy --role-name "$1" --policy-document "file://$WORK/trust.json"
   else
     aws iam create-role --role-name "$1" --assume-role-policy-document "file://$WORK/trust.json" >/dev/null
   fi
-  for policy in "${@:3}"; do
+  for policy in "${@:4}"; do
     aws iam attach-role-policy --role-name "$name" --policy-arn "arn:aws:iam::$ACCOUNT:policy/$policy"
   done
 }
@@ -84,11 +83,12 @@ put_policy secagent-control-boundary "$(fill control-boundary)"
 echo "3/5 Deployment roles"
 put_policy secagent-plan "$(fill plan)"
 put_policy secagent-deploy "$(fill deploy)"
-# AWS accepts only runs on main. Pull requests and other branches are refused, even if they
-# edit the workflow. Deploying also needs the "production" environment, where GitHub waits
-# for your approval.
-put_role secagent-plan ref:refs/heads/main secagent-plan
-put_role secagent-deploy environment:production secagent-plan secagent-deploy
+put_role secagent-plan pull_request "" secagent-plan
+# Both must hold: the job runs in the "production" environment, where GitHub waits for your
+# approval, and it runs on main. A pull request or another branch fails the second test even
+# if it edits the workflow.
+put_role secagent-deploy environment:production \
+  ",\"$ISSUER:ref\":\"refs/heads/main\"" secagent-plan secagent-deploy
 
 echo "4/5 State bucket"
 aws s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1 ||

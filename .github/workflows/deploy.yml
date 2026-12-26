@@ -1,9 +1,9 @@
-# A merge to main shows the Terraform plan, waits for your approval, then applies it.
-# AWS refuses every other branch, so pull requests are checked in ci.yml without AWS.
+# Pull requests show the Terraform plan. Merging to main deploys, once you approve the run.
 # GitHub signs in to AWS with a short-lived token, so there are no stored credentials.
 # Everything is skipped until infra/bootstrap.sh has run and AWS_ACCOUNT_ID is set.
 name: deploy
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
@@ -17,7 +17,10 @@ env:
 
 jobs:
   plan:
-    if: vars.AWS_ACCOUNT_ID != '' && github.ref == 'refs/heads/main'
+    # Pull requests from forks get no token, so they are skipped.
+    if: >-
+      vars.AWS_ACCOUNT_ID != '' && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -37,12 +40,12 @@ jobs:
         with:
           aws-region: us-east-1
           mask-aws-account-id: true
-          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/secagent-${{ github.job }}
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/secagent-${{ github.event_name == 'pull_request' && 'plan' || 'deploy' }}
       - run: terraform -chdir=infra init -input=false "$STATE"
-      - run: terraform -chdir=infra ${{ github.job == 'plan' && 'plan -lock=false' || 'apply -auto-approve' }} -input=false
+      - run: terraform -chdir=infra ${{ github.event_name == 'pull_request' && 'plan -lock=false' || 'apply -auto-approve' }} -input=false
 
   deploy:
-    needs: plan
+    if: vars.AWS_ACCOUNT_ID != '' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
