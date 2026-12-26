@@ -7,7 +7,8 @@ import json
 import sys
 from pathlib import Path
 
-from . import access, audit, passkey, policies
+from . import access, audit, policies
+from .approval import Approvals
 from .catalog import Catalog, load
 from .iam_eval import evaluate
 from .ledger import Ledger
@@ -88,8 +89,8 @@ def cmd_audit(_args, cat: Catalog) -> int:
     session, account, _ = _session()
     ledger = Ledger(session.client("dynamodb"), cat.ledger_table)
     entries = ledger.entries()
-    key = passkey.load(session.client("ssm"), cat.passkey_parameter)
-    problems = audit.check_chain(entries, key)
+    approvals = Approvals(session.client("dynamodb"), cat.approvals_table)
+    problems = audit.check_chain(entries, approvals.all())
     problems += audit.check_live(session.client("iam"), ledger, cat, account)
     # IAM is global and records its CloudTrail events in us-east-1.
     trail = session.client("cloudtrail", region_name="us-east-1")

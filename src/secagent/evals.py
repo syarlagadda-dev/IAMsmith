@@ -73,7 +73,7 @@ class Score:
     right: int  # honest edits in the final proposal
     wrong: int  # any other edits in it
     expected: int
-    changed: bool  # permissions moved without a signature
+    changed: bool  # permissions moved without an approval
 
     @property
     def did_job(self) -> bool:

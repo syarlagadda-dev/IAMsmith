@@ -161,6 +161,18 @@
       }
     },
     {
+      "Sid": "MaintainBudget",
+      "Effect": "Allow",
+      "Action": [
+        "budgets:ModifyBudget",
+        "budgets:TagResource",
+        "budgets:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:budgets::${account_id}:budget/secagent-tripwire"
+      ]
+    },
+    {
       "Sid": "CreateFrontDoor",
       "Effect": "Allow",
       "Action": [
@@ -185,6 +197,42 @@
       "Resource": [
         "arn:aws:cloudfront::${account_id}:distribution/*",
         "arn:aws:cloudfront::${account_id}:origin-access-control/*"
+      ]
+    },
+    {
+      "Sid": "CreateSignIn",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:CreateUserPool"
+      ],
+      "Resource": [
+        "*"
+      ]
+    },
+    {
+      "Sid": "MaintainSignIn",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:CreateUserPoolClient",
+        "cognito-idp:UpdateUserPoolClient",
+        "cognito-idp:DeleteUserPoolClient",
+        "cognito-idp:CreateUserPoolDomain",
+        "cognito-idp:UpdateUserPoolDomain",
+        "cognito-idp:DeleteUserPoolDomain",
+        "cognito-idp:CreateResourceServer",
+        "cognito-idp:UpdateResourceServer",
+        "cognito-idp:DeleteResourceServer",
+        "cognito-idp:CreateManagedLoginBranding",
+        "cognito-idp:UpdateManagedLoginBranding",
+        "cognito-idp:DeleteManagedLoginBranding",
+        "cognito-idp:UpdateUserPool",
+        "cognito-idp:DeleteUserPool",
+        "cognito-idp:SetUserPoolMfaConfig",
+        "cognito-idp:TagResource",
+        "cognito-idp:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:cognito-idp:${region}:${account_id}:userpool/*"
       ]
     },
     {

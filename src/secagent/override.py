@@ -1,8 +1,8 @@
 """Lets the person go above the access chart, one Lambda and one table at a time. No model here.
 
 The agent and the applier cannot do this: AWS refuses them. This function has a role of its own that
-only the page's server may call, and it does nothing without a passkey signature over a statement
-that names the access and says it goes above the chart. A signature for a plan does not work here,
+only the page's server may call, and it does nothing without an approval on record for a statement
+that names the access and says it goes above the chart. An approval of a plan does not work here,
 and one from here does not work on a plan.
 
 The page writes the statement itself after the person confirms, so nothing the agent, a log or a
@@ -18,14 +18,13 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass, fields
 
-from . import access, passkey
+from . import access
+from .approval import EXCEPTION, Approvals
 from .catalog import Catalog, load
 from .ledger import Entry, Ledger
-from .passkey import NotApproved
 from .proposal import TTL_SECONDS, Rejected
 
-DOMAIN = b"secagent-override-v1\n"  # the same in app.js
-SAYS = "I allow this even though it is above the access chart."
+SAYS = "I allow this even though it is above the access chart."  # the same in app.js
 
 
 @dataclass(frozen=True)
@@ -52,17 +51,6 @@ class Override:
         ):
             raise Rejected("malformed", "wrong types")
         return cls(**{**raw, "before": tuple(before)})
-
-
-def verify(text: str, signature: str, key: passkey.Passkey | None) -> Override:
-    """The statement, if the person signed exactly this text as an override."""
-    if key is None:
-        raise Rejected("no_passkey", "no passkey has been set up")
-    try:
-        key.check(signature, DOMAIN + text.encode())
-    except NotApproved as error:
-        raise Rejected("bad_signature", str(error)) from error
-    return Override.from_json(text)
 
 
 def check(cat: Catalog, o: Override, head_seq: int, live: Iterable[str]) -> None:
@@ -92,22 +80,22 @@ def active(entries: Iterable[Entry]) -> set[str]:
     return found
 
 
-def apply(
-    iam, ddb, cat: Catalog, account: str, key: passkey.Passkey | None,
-    text: str, signature: str, settle_seconds: float = 10,
-) -> dict:  # fmt: skip
-    o = verify(text, signature, key)
+def apply(iam, ddb, cat: Catalog, account: str, text: str, settle_seconds: float = 10) -> dict:
+    approvals = Approvals(ddb, cat.approvals_table)
+    approvals.find(EXCEPTION, text)
+    o = Override.from_json(text)
     ledger, live = Ledger(ddb, cat.ledger_table), access.current(iam, cat)
     last = ledger.last()
     if last and last.unfinished:
-        if (last.status, last.proposal, last.signature) != ("overriding", text, signature):
+        if (last.status, last.proposal) != ("overriding", text):
             raise Rejected("unfinished_change", f"entry #{last.seq} must be completed first")
         if o.access not in cat.accesses:
             raise Rejected("unknown_access", o.access[:80])
         opened = last
     else:
         check(cat, o, last.seq if last else 0, live)
-        opened = ledger.append(last, "overriding", text, signature)
+        approval = approvals.find_fresh(EXCEPTION, text)
+        opened = ledger.append(last, "overriding", text, approval.by)
     if o.access not in live:  # or it was already there, and is now allowed to stay
         access.grant(iam, cat, account, o.access)
     deadline = time.monotonic() + settle_seconds
@@ -115,7 +103,7 @@ def apply(
         if time.monotonic() > deadline:
             raise RuntimeError("IAM does not show the exception yet; retry to finish")
         time.sleep(1)
-    entry = ledger.append(opened, "override", text, signature)
+    entry = ledger.append(opened, "override", text, opened.approved_by)
     return {"ok": True, "seq": entry.seq, "access": o.access}
 
 
@@ -126,8 +114,7 @@ def handler(event: dict, _context) -> dict:
     try:
         result = apply(
             boto3.client("iam"), boto3.client("dynamodb"), cat, os.environ["ACCOUNT_ID"],
-            passkey.load(boto3.client("ssm"), cat.passkey_parameter),
-            str(event.get("override", "")), str(event.get("signature", "")),
+            str(event.get("override", "")),
         )  # fmt: skip
     except (Rejected, json.JSONDecodeError) as error:
         result = {"ok": False, "rule": getattr(error, "rule", "malformed"), "detail": str(error)}

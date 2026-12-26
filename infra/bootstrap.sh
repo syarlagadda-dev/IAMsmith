@@ -13,8 +13,7 @@
 #   - a private bucket for Terraform's state
 # Everything is tagged Project=Security-Agent-Project.
 #
-# Your approval passkey comes later. The web page shows one more command to run here, and nothing
-# in the project can run it for you.
+# Your account on the page comes later, with add-user.sh. Nothing in the project can create one.
 #
 # Re-run it after changing catalog.json: the limits change only here.
 set -euo pipefail
@@ -26,6 +25,7 @@ REPO="repo:syarlagadda-dev@226735324/Security-Agent@1512779418"
 ISSUER=token.actions.githubusercontent.com
 
 cd "$(dirname "$0")/bootstrap"
+HERE=$(dirname "$PWD")
 export AWS_DEFAULT_REGION=$REGION AWS_PAGER=""
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 BUCKET="secagent-tfstate-$ACCOUNT"
@@ -129,6 +129,8 @@ https://github.com/syarlagadda-dev/Security-Agent/settings
   2. Secrets and variables > Actions > Variables > New repository variable
        AWS_ACCOUNT_ID = $ACCOUNT      (this switches deployments on, so do it second)
 
-Then run the "deploy" workflow. Its log ends with the address of your page. Open it to create your
-passkey.
+Then run the "deploy" workflow. Its log ends with the address of your page. When it is done, come
+back here and invite yourself:
+
+  bash $HERE/add-user.sh
 TEXT

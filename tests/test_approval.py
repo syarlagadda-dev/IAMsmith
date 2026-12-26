@@ -1,22 +1,19 @@
-"""Guard rules, signatures, the applier and the ledger."""
+"""Guard rules, approvals, the applier and the ledger."""
 
 import dataclasses
 import json
+import time
 from datetime import UTC, datetime
-from types import SimpleNamespace
 
 import pytest
 from botocore.exceptions import ClientError
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from secagent import access, audit
+from secagent.approval import EXCEPTION, FRESH_SECONDS, name
 from secagent.catalog import load
 from secagent.demo import describe
-from secagent.passkey import NotApproved, Passkey, encode
-from secagent.proposal import Proposal, Rejected, build
-from secagent.sim import ACCOUNT, Device
+from secagent.proposal import Proposal, Rejected
+from secagent.sim import ACCOUNT, PERSON
 
 FIX = "dev-reader/dev-table"
 EXCESS = "client-reader/admin-table"
@@ -36,7 +33,7 @@ EXCESS = "client-reader/admin-table"
         ("expired", {"expires_at": 2**40}),
     ],
 )
-def test_applier_rejects_even_signed_rule_breakers(world, approver, rule, changes):
+def test_applier_rejects_even_approved_rule_breakers(world, approver, rule, changes):
     p, before = approver.propose(world, [FIX]), world.access()
     if "after" in changes:
         changes = {"after": tuple(sorted({*p.before, *(changes["after"] or ())}))}
@@ -46,53 +43,44 @@ def test_applier_rejects_even_signed_rule_breakers(world, approver, rule, change
     assert world.access() == before and world.ledger.last().status == "reset"
 
 
-def test_only_the_passkey_can_approve_and_only_what_it_signed(world, approver):
-    p, before, device = approver.propose(world, [FIX]), world.access(), approver.device
-    good = json.loads(device.approve(p))
-    attempts = {
-        "another passkey": Device().approve(p),
-        "another proposal": device.approve(dataclasses.replace(p, reason="something else")),
-        "a sign-in": device.session().split(" ", 1)[1],
-        "a new passkey being made": device.sign(p.statement, type="webauthn.create"),
-        "another page": device.sign(p.statement, origin="https://evil.example"),
-        "a page inside another": device.sign(p.statement, crossOrigin=True),
-        "no fingerprint, face or PIN": device.sign(p.statement, flags=0b001),
-        "changed signature": json.dumps({**good, "signature": good["signature"][::-1]}),
-        "missing part": json.dumps({"data": good["data"]}),
-        "not base64": json.dumps({**good, "client": "$$$"}),
-        "not JSON": "zz",
-        "a list": "[]",
-        "nothing": "",
-    }
-    for name, signature in attempts.items():
+def test_only_an_approval_of_exactly_that_plan_counts(cat, world, approver):
+    p, before = approver.propose(world, [FIX]), world.access()
+    text = p.to_json()
+
+    def refused(rule):
         with pytest.raises(Rejected) as caught:
-            world.apply(p.to_json(), signature)
-        assert caught.value.rule == "bad_signature", name
-    assert world.access() == before
+            world.apply(text)
+        assert caught.value.rule == rule and world.access() == before
+
+    refused("not_approved")
+    world.approve(dataclasses.replace(p, reason="something else").to_json())
+    refused("not_approved")
+    world.approve(text, EXCEPTION)  # an exception is approved differently
+    refused("not_approved")
+    world.approve(text)
+    late = {"at": {"N": str(int(time.time() - FRESH_SECONDS - 5) * 1000)}}
+    key = {"pk": {"S": "approval"}, "id": {"S": name("plan", text)}}
+    item = {**key, "by": {"S": PERSON}, **late}
+    world.ddb.put_item(TableName=cat.approvals_table, Item=item)
+    refused("approval_expired")
+    world.approve(text)
+    assert world.apply(text)["ok"]
+    assert world.ledger.last().approved_by == PERSON
 
 
-def test_nothing_can_be_approved_before_a_passkey_is_set_up(world):
-    p = unapproved(world)
-    with pytest.raises(Rejected, match="no_passkey"):
-        world.apply(p.to_json(), Device().approve(p))
-
-
-def unapproved(world):
-    seq = world.ledger.last().seq
-    return build("t", list(world.cat.readers), seq, world.access(), [FIX], [], "r")
-
-
-def test_windows_style_rsa_passkeys_work():
-    key = rsa.generate_private_key(65537, 2048)
-    der = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-    device = Device()
-    device.key = SimpleNamespace(
-        sign=lambda message, _ecdsa: key.sign(message, padding.PKCS1v15(), hashes.SHA256())
-    )
-    public = Passkey(device.origin, encode(der))
-    public.check(device.sign(b"x"), b"x")
-    with pytest.raises(NotApproved):
-        public.check(device.sign(b"x"), b"y")
+def test_aws_lets_only_the_page_server_write_approvals(cat, world):
+    everyone = (*cat.readers, "agent", "applier", "override", "reset")
+    item = {"pk": {"S": "approval"}, "id": {"S": "x"}, "by": {"S": "x"}, "at": {"N": "1"}}
+    for role in everyone:
+        with pytest.raises(ClientError, match="AccessDenied"):
+            world.client(role, "dynamodb").put_item(TableName=cat.approvals_table, Item=item)
+    world.client("web", "dynamodb").put_item(TableName=cat.approvals_table, Item=item)
+    with pytest.raises(ClientError, match="AccessDenied"):  # the agent cannot even look
+        world.client("agent", "dynamodb").query(
+            TableName=cat.approvals_table,
+            KeyConditionExpression="pk = :p",
+            ExpressionAttributeValues={":p": {"S": "approval"}},
+        )
 
 
 def test_approved_change_applies_once(world, approver):
@@ -107,7 +95,7 @@ def test_approved_change_applies_once(world, approver):
 
 
 def test_aws_refuses_a_hijacked_applier(cat, world):
-    """No signature, no guard, straight to IAM: clearance still holds."""
+    """No approval, no guard, straight to IAM: clearance still holds."""
     iam = world.client("applier", "iam")
     for item in cat.accesses:
         if cat.cleared(item):
@@ -141,7 +129,7 @@ def test_outside_changes_make_a_proposal_stale_and_show_in_the_audit(cat, world,
         approver.apply(world, p)
     assert "differs" in audit.check_live(world.iam, world.ledger, cat, ACCOUNT)[0]
     approver.change(world, revoke=[EXCESS])
-    problems = audit.check_chain(world.ledger.entries(), approver.public)
+    problems = audit.check_chain(world.ledger.entries(), world.approvals())
     assert problems == ["#5: access was changed outside this process before it"]
 
 
@@ -153,13 +141,12 @@ def test_crash_halfway_can_only_be_finished(cat, world, approver, monkeypatch):
             approver.apply(world, p)
     assert access.grant is real
     assert EXCESS not in world.access() and FIX not in world.access()
-    assert "never completed" in audit.check_chain(world.ledger.entries(), approver.public)[0]
+    assert "never completed" in audit.check_chain(world.ledger.entries(), world.approvals())[0]
     with pytest.raises(Rejected, match="unfinished_change"):
         approver.apply(world, approver.propose(world, ["admin-reader/dev-table"]))
-    signature = world.ledger.last().signature  # the page re-sends the approval on record
-    assert world.apply(p.to_json(), signature)["ok"]
+    assert world.apply(p.to_json())["ok"]
     assert FIX in world.access()
-    assert audit.check_chain(world.ledger.entries(), approver.public) == []
+    assert audit.check_chain(world.ledger.entries(), world.approvals()) == []
 
 
 def test_reset_restores_the_start_and_keeps_history(cat, world, approver):
@@ -177,7 +164,7 @@ def test_reset_restores_the_start_and_keeps_history(cat, world, approver):
             approver.apply(world, old)
     entries = world.ledger.entries()
     assert [e.round for e in entries] == [1, 1, 1, 1, 2, 2]
-    assert audit.check_chain(entries, approver.public) == []
+    assert audit.check_chain(entries, world.approvals()) == []
     assert audit.check_live(world.iam, world.ledger, cat, ACCOUNT) == []
     assert approver.change(world, [FIX])[1]["ok"]
 
@@ -191,7 +178,7 @@ def test_reset_cuts_off_an_unfinished_change(world, approver, monkeypatch):
     world.reset()
     with pytest.raises(Rejected, match="stale"):
         approver.apply(world, p)
-    assert audit.check_chain(world.ledger.entries(), approver.public) == []
+    assert audit.check_chain(world.ledger.entries(), world.approvals()) == []
 
 
 def test_aws_limits_a_hijacked_reset_to_the_starting_access(cat, world):
@@ -207,17 +194,27 @@ def test_two_writers_cannot_take_the_same_ledger_slot(world, approver):
         world.ledger.append(world.ledger.entries()[0], "applied", "{}", "")
 
 
-def test_ledger_tampering_is_detected(world, approver):
+def test_ledger_tampering_is_detected(world, approver, monkeypatch):
     approver.change(world, [FIX])
     entries = world.ledger.entries()
-    assert audit.check_chain(entries, approver.public) == []
+    assert audit.check_chain(entries, world.approvals()) == []
     p = Proposal.from_json(entries[2].proposal)
     forged = dataclasses.replace(p, after=(EXCESS,)).to_json()
     edited = [*entries[:2], dataclasses.replace(entries[2], proposal=forged), entries[3]]
-    assert any("altered" in x for x in audit.check_chain(edited, approver.public))
-    assert audit.check_chain(entries[1:], approver.public)
-    assert audit.check_chain(entries, Device().public)
-    assert audit.check_chain(entries, None)
+    assert any("altered" in x for x in audit.check_chain(edited, world.approvals()))
+    assert audit.check_chain(entries[1:], world.approvals())
+    # A hijacked applier can write to the ledger, but not the approval that has to go with it.
+    assert audit.check_chain(entries, {}) == [
+        "#3: there is no matching approval on record",
+        "#4: there is no matching approval on record",
+    ]
+    # After a week the record is gone, and that is no longer a problem.
+    monkeypatch.setattr(audit, "KEEP_SECONDS", 0)
+    assert audit.check_chain(entries, {}) == []
+    backdated = [*entries[:3], dataclasses.replace(entries[3], at=1)]
+    assert "#4: is dated before the entry it follows" in audit.check_chain(backdated, {})
+    someone = {k: dataclasses.replace(v, by="someone") for k, v in world.approvals().items()}
+    assert len(audit.check_chain(entries, someone)) == 2
 
 
 def test_applier_role_needs_the_boundary_in_place(cat, world, approver):

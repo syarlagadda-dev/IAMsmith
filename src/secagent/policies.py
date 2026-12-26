@@ -43,8 +43,9 @@ class Arns:
     def model(self) -> str:
         return f"arn:aws:bedrock:{self.region}::foundation-model/{self.cat.agent_model}"
 
-    def passkey(self) -> str:
-        return f"arn:aws:ssm:{self.region}:{self.account}:parameter{self.cat.passkey_parameter}"
+    def user_pools(self) -> str:
+        """Cognito names user pools at random, so this covers every pool in the account."""
+        return f"arn:aws:cognito-idp:{self.region}:{self.account}:userpool/*"
 
     @property
     def site(self) -> str:
@@ -118,8 +119,8 @@ def reader_boundary(a: Arns) -> dict:
 def agent(a: Arns) -> dict:
     """The agent looks, asks one model, writes its own log, and may call the applier.
 
-    Calling the applier is safe to allow because the applier does nothing without a signature from
-    the person's passkey. The agent cannot change access itself.
+    Calling the applier is safe to allow because the applier acts only on a plan that a person
+    approved, and the agent cannot write approvals. It cannot change access itself either.
     """
     cat = a.cat
     managed = [r for r, level in cat.readers.items() if level <= cat.agent_clearance]
@@ -171,7 +172,7 @@ def applier(a: Arns) -> dict:
             ),
             _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], readers),
             _allow("AppendLedger", ["dynamodb:PutItem", "dynamodb:Query"], [a.table("ledger")]),
-            _allow("ReadPasskey", ["ssm:GetParameter"], [a.passkey()]),
+            _allow("CheckApproval", ["dynamodb:GetItem"], [a.table("approvals")]),
             _allow("WriteOwnLog", LOG_WRITE, [a.logs("applier")]),
         ]
     )
@@ -187,9 +188,9 @@ def control_boundary(a: Arns) -> dict:
 def override(a: Arns) -> dict:
     """May attach any table's read policy to any of the Lambdas, which is the point of it.
 
-    AWS cannot check the person's signature, so if this function's code were hijacked it could give
+    AWS cannot check the person's approval, so if this function's code were hijacked it could give
     the Lambdas read access to all three tables. It could not revoke, touch any other role or
-    policy, or forge the signature that its ledger entry needs, so the audit would show it.
+    policy, or write the approval that its ledger entry needs, so the audit would show it.
     """
     cat = a.cat
     readers = [a.role(r) for r in cat.readers]
@@ -200,7 +201,7 @@ def override(a: Arns) -> dict:
                    ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in cat.tables]}),
             _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], readers),
             _allow("AppendLedger", ["dynamodb:PutItem", "dynamodb:Query"], [a.table("ledger")]),
-            _allow("ReadPasskey", ["ssm:GetParameter"], [a.passkey()]),
+            _allow("CheckApproval", ["dynamodb:GetItem"], [a.table("approvals")]),
             _allow("WriteOwnLog", LOG_WRITE, [a.logs("override")]),
         ]
     )  # fmt: skip
@@ -250,10 +251,11 @@ def reset(a: Arns) -> dict:
 
 
 def web(a: Arns) -> dict:
-    """The page's server: look, run the Lambdas, and talk to the agent. It changes nothing.
+    """The page's server: look, run the Lambdas, talk to the agent, and record approvals.
 
-    It cannot reach the applier. An approval goes to the agent, which passes it on. It may call the
-    override function, which does nothing without a passkey signature of its own kind.
+    No other role can write an approval. This one cannot change access or reach the applier, so an
+    approved plan still goes through the agent and the applier. It may call the override function,
+    which acts only on an approved exception.
     """
     cat = a.cat
     readers = [a.role(r) for r in cat.readers]
@@ -264,7 +266,8 @@ def web(a: Arns) -> dict:
             _allow("ReadLogs", ["logs:FilterLogEvents"],
                    [a.logs(n) for n in (*cat.readers, "agent")]),
             _allow("ReadLedger", ["dynamodb:Query"], [a.table("ledger")]),
-            _allow("ReadPasskey", ["ssm:GetParameter"], [a.passkey()]),
+            _allow("RecordApprovals", ["dynamodb:PutItem", "dynamodb:Query"],
+                   [a.table("approvals")]),
             _allow("RunReaders", ["lambda:InvokeFunction"], [a.function(r) for r in cat.readers]),
             _allow("PassOnOverride", ["lambda:InvokeFunction"], [a.function("override")]),
             _allow("TalkToAgent", ["bedrock-agentcore:InvokeAgentRuntime"], [a.runtime()]),
@@ -295,7 +298,7 @@ def _deployed(a: Arns) -> dict[str, list[str]]:
     groups = [a.logs(n) for n in (*lambdas, "agent")]
     return {
         "Roles": [a.role(n) for n in (*lambdas, "agent")],
-        "Tables": [a.table(t) for t in (*cat.tables, "ledger")],
+        "Tables": [a.table(t) for t in (*cat.tables, "ledger", "approvals")],
         "Logs": [*(arn for g in groups for arn in (g, g[:-2])), a.runtime_logs()],
         "Functions": [a.function(n) for n in lambdas],
         "Budget": [f"arn:aws:budgets::{a.account}:budget/{cat.prefix}-tripwire"],
@@ -332,6 +335,13 @@ def plan(a: Arns) -> dict:
                    ["cloudfront:GetDistribution", "cloudfront:GetOriginAccessControl",
                     "cloudfront:ListTagsForResource"],
                    _front_door(a)),
+            _allow("ReadSignIn",
+                   ["cognito-idp:DescribeUserPool", "cognito-idp:GetUserPoolMfaConfig",
+                    "cognito-idp:DescribeUserPoolClient", "cognito-idp:DescribeResourceServer",
+                    "cognito-idp:DescribeManagedLoginBranding*",
+                    "cognito-idp:ListTagsForResource"],
+                   [a.user_pools()]),
+            _allow("FindSignInPage", ["cognito-idp:DescribeUserPoolDomain"], ["*"]),
             _allow("ReadGroup", ["resource-groups:Get*"], [_group(a)]),
             _allow("ReadState", ["s3:GetObject"], [f"{arns['State'][0]}/terraform.tfstate"]),
         ]
@@ -371,7 +381,8 @@ def deploy(a: Arns) -> dict:
                    StringEquals=lambda_only),
             _allow("MaintainTables",
                    ["dynamodb:CreateTable", "dynamodb:UpdateTable", "dynamodb:DeleteTable",
-                    "dynamodb:TagResource", "dynamodb:UntagResource"],
+                    "dynamodb:TagResource", "dynamodb:UntagResource",
+                    "dynamodb:UpdateTimeToLive"],
                    arns["Tables"]),
             _allow("MaintainLogGroups",
                    ["logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy",
@@ -382,9 +393,6 @@ def deploy(a: Arns) -> dict:
                     "lambda:UpdateFunctionConfiguration", "lambda:DeleteFunction",
                     "lambda:TagResource", "lambda:UntagResource"],
                    arns["Functions"]),
-            _allow("MaintainBudget",
-                   ["budgets:ModifyBudget", "budgets:TagResource", "budgets:UntagResource"],
-                   arns["Budget"]),
             _allow("WriteState", ["s3:PutObject"], [state, f"{state}.tflock"]),
             _allow("ReleaseLock", ["s3:GetObject", "s3:DeleteObject"], [f"{state}.tflock"]),
         ]
@@ -394,7 +402,8 @@ def deploy(a: Arns) -> dict:
 def deploy_page(a: Arns) -> dict:
     """The rest of the deploy role, split off because IAM limits a policy's size.
 
-    Covers the reset and override functions, the page and its server, and the agent on AgentCore.
+    Covers the reset and override functions, the page with its server and sign-in, the agent on
+    AgentCore, and the budget.
     """
     cat, web = a.cat, a.function("web")
     identities = f"arn:aws:bedrock-agentcore:{a.region}:{a.account}:workload-identity-directory"
@@ -438,6 +447,9 @@ def deploy_page(a: Arns) -> dict:
                    [f"{identities}/default", identity]),
             _allow("PassAgentRole", ["iam:PassRole"], [a.role("agent")],
                    StringEquals=agentcore_only),
+            _allow("MaintainBudget",
+                   ["budgets:ModifyBudget", "budgets:TagResource", "budgets:UntagResource"],
+                   _deployed(a)["Budget"]),
             _allow("CreateFrontDoor",
                    ["cloudfront:CreateDistribution", "cloudfront:CreateOriginAccessControl"],
                    ["*"]),
@@ -447,6 +459,17 @@ def deploy_page(a: Arns) -> dict:
                     "cloudfront:UpdateOriginAccessControl",
                     "cloudfront:DeleteOriginAccessControl"],
                    _front_door(a)),
+            # The pool and its sign-in page, but not the people in it: no right to add a user, set a
+            # password or list who is there.
+            _allow("CreateSignIn", ["cognito-idp:CreateUserPool"], ["*"]),
+            _allow("MaintainSignIn",
+                   [f"cognito-idp:{verb}{what}" for what in
+                    ("UserPoolClient", "UserPoolDomain", "ResourceServer", "ManagedLoginBranding")
+                    for verb in ("Create", "Update", "Delete")]
+                   + ["cognito-idp:UpdateUserPool", "cognito-idp:DeleteUserPool",
+                      "cognito-idp:SetUserPoolMfaConfig", "cognito-idp:TagResource",
+                      "cognito-idp:UntagResource"],
+                   [a.user_pools()]),
             _allow("CreateGroup", ["resource-groups:CreateGroup"], ["*"]),
             _allow("MaintainGroup",
                    ["resource-groups:UpdateGroup", "resource-groups:UpdateGroupQuery",

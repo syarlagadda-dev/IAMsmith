@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import json
+import time
 
 from . import access, override
+from .approval import EXCEPTION, FRESH_SECONDS, KEEP_SECONDS, PLAN, Approval, name
 from .catalog import Catalog
 from .ledger import GENESIS, Entry, Ledger
-from .passkey import Passkey
-from .proposal import Proposal, Rejected, verify
+from .proposal import Proposal, Rejected
 
 FINISHES = {("intent", "applied"), ("resetting", "reset"), ("overriding", "override")}
 
 
-def check_chain(entries: list[Entry], key: Passkey | None) -> list[str]:
-    """Problems found by re-deriving every hash, signature and transition."""
-    problems, prev_hash, done_seq, current_round = [], GENESIS, 0, 0
+def check_chain(entries: list[Entry], approvals: dict[str, Approval]) -> list[str]:
+    """Problems found by re-deriving every hash and transition, and matching every approval."""
+    problems, prev_hash, prev_at, done_seq, current_round = [], GENESIS, 0, 0, 0
+    # Older approvals have been cleaned up, so only recent ones can still be compared.
+    compared_since = (time.time() - KEEP_SECONDS + FRESH_SECONDS) * 1000
     known: list | None = None  # access after the last reset or approved change
     pending: Entry | None = None
     for position, e in enumerate(entries, start=1):
@@ -23,7 +26,9 @@ def check_chain(entries: list[Entry], key: Passkey | None) -> list[str]:
             problems.append(f"#{e.seq}: chain is broken")
         if e.hash != e.digest():
             problems.append(f"#{e.seq}: entry was altered")
-        prev_hash = e.hash
+        if e.at < prev_at:
+            problems.append(f"#{e.seq}: is dated before the entry it follows")
+        prev_hash, prev_at = e.hash, e.at
         current_round += e.status == "resetting"
         if e.round != current_round:
             problems.append(f"#{e.seq}: is in the wrong round")
@@ -32,14 +37,15 @@ def check_chain(entries: list[Entry], key: Passkey | None) -> list[str]:
             continue
         if e.status != "reset":
             try:
-                if e.status in ("overriding", "override"):
-                    p = override.verify(e.proposal, e.signature, key)
-                else:
-                    p = Proposal.from_json(e.proposal)
-                    verify(p, e.signature, key)
+                exception = e.status in ("overriding", "override")
+                p = (override.Override if exception else Proposal).from_json(e.proposal)
             except (Rejected, json.JSONDecodeError) as error:
                 problems.append(f"#{e.seq}: {error}")
                 continue
+            approval = approvals.get(name(EXCEPTION if exception else PLAN, e.proposal))
+            missing = not approval and e.at > compared_since
+            if missing or (approval and approval.by != e.approved_by):
+                problems.append(f"#{e.seq}: there is no matching approval on record")
         if e.status in ("intent", "overriding") and pending is None:
             if p.base_seq != done_seq:
                 problems.append(f"#{e.seq}: does not follow from the previous entry")

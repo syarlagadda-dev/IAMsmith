@@ -107,7 +107,7 @@ class RuleModel:
 
     def reply(self, system: str, messages: list[dict], tools: list[dict]) -> list[dict]:
         asked, done = self._turn(messages)
-        if "approved this plan with my passkey" in asked:
+        if "approved this plan. Apply it" in asked:
             return self._after_approval(done)
         if "look_up_access" not in done:
             return [self._call(messages, "look_up_access")]

@@ -258,10 +258,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             if cleared_policies(r)
         ]
     )
-    reads_passkey = z3.And(
-        _is(ACTION, "ssm:getparameter"),
-        _is(RESOURCE, f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/{cat.prefix}/passkey"),
-    )
+    checks_approval = z3.And(_is(ACTION, "dynamodb:getitem"), _tables(cat, "approvals"))
     applier_spec = z3.Or(
         z3.And(_is(ACTION, attach), within_clearance, role_boundary == reader_boundary),
         z3.And(
@@ -271,7 +268,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             role_boundary == reader_boundary,
         ),
         sees_access,
-        reads_passkey,
+        checks_approval,
         z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
         _writes_log(f"/aws/lambda/{cat.prefix}-applier"),
     )
@@ -286,7 +283,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             _logs(*reader_logs.values(), own_log),
         ),
         z3.And(_is(ACTION, "dynamodb:query"), _tables(cat, "ledger")),
-        reads_passkey,
+        z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "approvals")),
         z3.And(_is(ACTION, "lambda:invokefunction"), functions(*readers, "override")),
         z3.And(
             _is(ACTION, "bedrock-agentcore:invokeagentruntime"),
@@ -329,7 +326,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             role_boundary == reader_boundary,
         ),
         sees_access,
-        reads_passkey,
+        checks_approval,
         z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
         _writes_log(f"/aws/lambda/{cat.prefix}-override"),
     )
@@ -364,6 +361,15 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             "applier or read a table",
             z3.And(z3.Or(hostile_web, effective([docs["web"]])), z3.Not(web_spec)),
         ),
+        never(
+            "Approvals: no Lambda, nor the agent, applier, override or reset, can write one under "
+            "any policy, however hostile",
+            z3.And(
+                z3.Or(effective([ANY_POLICY], boundary), control, hostile_override, hostile_reset),
+                _tables(cat, "approvals"),
+                z3.Not(_is(ACTION, "dynamodb:getitem")),
+            ),
+        ),
     ]
 
     # The deployment roles. Their limits must hold even if a hostile change is merged.
@@ -374,7 +380,8 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         z3.Concat(
             z3.Union(*[z3.Re(f"{s}:") for s in
                        ("iam", "dynamodb", "logs", "lambda", "budgets", "ssm", "s3",
-                        "cloudfront", "resource-groups", "bedrock-agentcore")]),
+                        "cloudfront", "resource-groups", "bedrock-agentcore",
+                        "cognito-idp")]),
             z3.Union(*[z3.Re(verb) for verb in ("get", "list", "describe", "view")]),
             z3.Star(z3.AllChar(z3.ReSort(z3.StringSort()))),
         ),
@@ -431,7 +438,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             ),
         ),
         never_any(
-            "Deploy and plan: cannot read or write table rows, read logs, replace your passkey, "
+            "Deploy and plan: cannot read or write table rows, read logs, write an approval, "
             "talk to the agent, call any function but reset, or open any but the page's server",
             deployer,
             z3.Or(
@@ -440,6 +447,23 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
                 z3.And(
                     _is(ACTION, "lambda:addpermission", "lambda:createfunctionurlconfig"),
                     z3.Not(functions("web")),
+                ),
+            ),
+        ),
+        never_any(
+            "Deploy and plan: cannot add a user to the page's sign-in, change one, or see who is "
+            "there",
+            deployer,
+            z3.Or(
+                z3.PrefixOf(z3.StringVal("cognito-idp:admin"), ACTION),
+                _is(
+                    ACTION,
+                    "cognito-idp:listusers",
+                    "cognito-idp:listusersingroup",
+                    "cognito-idp:createuserimportjob",
+                    "cognito-idp:startuserimportjob",
+                    "cognito-idp:createidentityprovider",
+                    "cognito-idp:updateidentityprovider",
                 ),
             ),
         ),

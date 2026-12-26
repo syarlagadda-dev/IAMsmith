@@ -5,7 +5,7 @@ catalog. Results are facts by default: counts and known names, no text that stra
 
 Two tools reach beyond looking. `propose_change` only writes a proposal down, after the same rules
 the applier uses. `apply_approved_change` takes no arguments: it passes on the exact change the
-person signed, and the applier checks that signature itself.
+person approved, and the applier looks up that approval itself.
 """
 
 from __future__ import annotations
@@ -76,16 +76,16 @@ class Toolbox:
     def __init__(
         self, observer: Observer, iam, ledger: Ledger, cat: Catalog, scope: list[str],
         task: str, emit: Callable[[dict], None],
-        applier: Callable[[dict], dict] | None = None, approval: dict | None = None,
+        applier: Callable[[str], dict] | None = None, approved: str | None = None,
     ):  # fmt: skip
         self.observer, self.iam, self.ledger, self.cat = observer, iam, ledger, cat
         self.scope, self.task, self.emit = scope, task, emit
-        self.applier, self.approval = applier, approval
+        self.applier, self.approved = applier, approved
         self.plans: list[Proposal] = []  # every plan of this round, oldest first
         self.proposal: Proposal | None = None  # the newest one written during this message
         self.asks_first = False  # in a chat, a conflict with the chart goes back to the person
         self.conflict = False
-        self.sent = False  # whether the approval has gone to the applier
+        self.sent = False  # whether the approved plan has gone to the applier
 
     def call(self, name: str, arguments: object) -> dict:
         """Run one tool. Anything wrong with the call goes back to the model as an error."""
@@ -211,10 +211,10 @@ class Toolbox:
         return {"plan": number, "grant": p.added, "revoke": p.removed, **after}
 
     def apply_approved_change(self) -> dict:
-        if not self.approval or not self.applier:
+        if not self.approved or not self.applier:
             raise Rejected("no_approval", "the person has not approved anything just now")
         self.sent = True
-        approval, self.approval = self.approval, None
-        result = self.applier(approval)
+        plan, self.approved = self.approved, None
+        result = self.applier(plan)
         self.emit({"event": "applied", **result})
         return result

@@ -5,10 +5,10 @@ assumption that the AI will eventually be tricked.
 
 Three Lambdas each try to read three DynamoDB tables. Some start with too much access, some with
 too little. The agent picks its own tools to find out which permissions are wrong, tests a fix, and
-proposes a plan. You refine the plan with it in a chat, then press **Build** and confirm with your
-face, fingerprint or PIN. The agent has exactly that plan applied and checks the result.
+proposes a plan. You sign in, refine the plan with it in a chat, then press **Build**. The agent has
+exactly that plan applied and checks the result.
 
-The agent never holds the power to change access. It can only pass on what you signed, and the
+The agent never holds the power to change access. It can only ask for what you approved, and the
 limits on the whole system are proved with a solver, not just tested. If you ask for more than the
 access chart allows, it says so and asks. Only you can allow the exception.
 
@@ -26,13 +26,17 @@ A refused read is often correct here, so the agent has to tell a missing permiss
         |  parsed to counts
         v
       AGENT <--- 1. plan, refined in chat ---> YOU
-      picks its  <--- 2. Build: passkey signature over that exact plan
-      own tools
+      picks its                                                |
+      own tools                                                |  2. Build: the page's server
+        |                                                      |     puts your approval of that
+        |  3. calls it as a tool, with the plan                |     exact plan on record
+        v                                                      v
+      APPLIER <--- 4. is there an approval for this plan? --- APPROVALS
+      no AI, checks everything again                          the agent cannot read or write these
         |
-        |  3. calls it as a tool, with your signature
+        |  5. attaches or detaches one read policy
         v
-      APPLIER ----> attaches or detaches one read policy ----> AWS allows it only
-      no AI, checks everything again                           within clearance
+      AWS allows it only within clearance
 ```
 
 | Tool | What the agent gets |
@@ -43,7 +47,7 @@ A refused read is often correct here, so the agent has to tell a missing permiss
 | `flag_conflict` | shows you that a request goes above clearance, and asks |
 | `test_change` | whether the rules would accept a change, and what would still be wrong |
 | `propose_change` | writes a numbered plan for you, if the rules accept it |
-| `apply_approved_change` | takes no input, and sends your signed approval to the applier |
+| `apply_approved_change` | takes no input, and sends the plan you approved to the applier |
 
 ![The web page: who can read what, a chat with the agent, and a plan with its Build button](docs/page.png)
 
@@ -60,6 +64,8 @@ uv run secagent page                 # the web page and chat, on http://localhos
 uv run pytest                        # needs Google Chrome for the page's tests
 ```
 
+On your own machine the page has a stand-in for the sign-in, which accepts any email and password.
+
 Here a rule-based stand-in drives the same tools, so it needs no AI and its answers in the chat are
 basic. For a real model on your own machine, install [Ollama](https://ollama.com), run
 `ollama pull gpt-oss:20b`, and add `--model ollama` to `page` or `eval`.
@@ -72,8 +78,8 @@ basic. For a real model on your own machine, install [Ollama](https://ollama.com
 | Checked tools | The model picks tools and arguments freely, but every argument is checked against the catalog and nothing it writes is run as code. It gets 15 steps per message. | the model is hijacked |
 | Guard | Rejects grants above clearance, changes to Lambdas outside your task, and stale requests. | the model is hijacked |
 | No power of its own | The agent's role cannot change access. The most it can do is call the applier. | the agent's whole process is hijacked |
-| Your passkey | A signature over the exact change, made on your device after a fingerprint, face or PIN check. Works once, expires in an hour. | the agent's whole process is hijacked |
-| Applier | Separate Lambda and role with no AI. Checks the signature and every rule again. | the agent's whole process is hijacked |
+| Your approval | A record of the exact plan you pressed Build on. Only the page's server can write one, for someone who is signed in. It works once, and only for 10 minutes. | the agent's whole process is hijacked |
+| Applier | Separate Lambda and role with no AI. Looks up the approval and checks every rule again. | the agent's whole process is hijacked |
 | IAM conditions | AWS lets the applier attach a table's policy only to Lambdas cleared for it. | the applier is hijacked too |
 
 **Clearance** lives in [`catalog.json`](src/secagent/catalog.json) and is cumulative: admin covers
@@ -85,8 +91,8 @@ group, so one cannot speak for another.
 
 **Observability.** Every message, tool call and result goes to the agent's own CloudWatch log group,
 and the page shows them in order. Every change is written to
-a hash-chained ledger along with your signature. The page re-checks the ledger and compares it with
-the live roles each time it loads. `secagent audit` does the same and also lists changes in CloudTrail that came from neither the applier nor a reset.
+a hash-chained ledger along with who approved it. The page re-checks the ledger, and compares it with
+the approvals and the live roles, each time it loads. `secagent audit` does the same and also lists changes in CloudTrail that came from neither the applier nor a reset.
 
 ## The web page
 
@@ -95,20 +101,22 @@ used, every plan with its own Build button, the logs and the history. CloudFront
 private bucket, with a small Lambda behind `/api/`.
 
 **Talking never changes access.** There is no mode in which the agent may act freely. Each Build is
-one signature for one plan, used up when that plan is applied. A plan can hold several fixes. Earlier
+one approval of one plan, used up when that plan is applied. A plan can hold several fixes. Earlier
 plans stay buildable until access changes. After that, the page offers to redo them as a new plan that
-you check and sign.
+you check and approve.
 
-**The server cannot approve anything.** Signing in and approving both use a passkey whose private
-half never leaves your device. The applier checks the signature itself. A hijacked server could run
-the Lambdas, write to the agent in your name and show you wrong logs. AWS stops it from doing more.
+**Signing in is the front door.** [Amazon Cognito](infra/signin.tf) checks the email and password, and
+the page never sees the password. The server checks every request for a token from this user pool, made
+for this page and not expired. Anyone who gets in is trusted to make the decisions, so only invited
+people do.
 
-**What you see is what you sign.** The page draws the plan from the exact text your passkey signs, and
-not from what the agent says about it. A newer plan cannot slip in after you press Build. It uses
-a copy of the catalog that ships with the page.
+**What you see is what you approve.** The page draws the plan from the exact text it sends when you
+press Build, and not from what the agent says about it. A newer plan cannot slip in. It uses a copy of
+the catalog that ships with the page.
 
-**AWS trusts your passkey only because you say so.** The page shows a command with the public half,
-and you run it in CloudShell. No role in the project can write that setting, the pipeline included.
+**The server is trusted, within limits.** It writes the approvals, so if its code were hijacked it could
+approve things in your name. [What AWS would still stop](#if-the-pages-server-were-hijacked) is listed
+below.
 
 Text from logs, rows and the model is shown as plain text, never as HTML.
 
@@ -116,65 +124,85 @@ Text from logs, rows and the model is shown as plain text, never as HTML.
 
 ```mermaid
 flowchart TD
-    A["1. The user opens the page and <b>signs in</b> with their passkey"] --> B["2. They talk to the agent"]
+    A["1. The user opens the page and <b>signs in</b> with email and password, through Amazon Cognito"] --> B["2. They talk to the agent"]
     B <--> C["The agent looks at this project's access and logs, and nothing else"]
     B --> D["3. The agent writes a plan"]
     D -->|"change it"| B
-    D -->|"happy with it"| E["4. The user presses <b>Build</b> and signs that plan with face, fingerprint or PIN"]
-    E --> F["5. The agent carries the plan and signature to the applier"]
-    F --> G{"6. The applier checks: trusted key? this exact plan? under an hour old? nothing changed since? within the access chart?"}
+    D -->|"happy with it"| E["4. The user presses <b>Build</b>"]
+    E --> S["5. The page's server checks the sign-in and records the approval: a hash of this exact plan, who, and when"]
+    S --> R[("Approvals. The agent cannot read or write them")]
+    S -->|"tells it which plan was approved"| F["6. The agent sends that plan to the applier"]
+    F --> G{"7. The applier hashes the plan it was sent. Is that hash approved? within 10 minutes? nothing changed since? within the access chart?"}
+    R -.->|"looked up by the applier"| G
     G -->|"any no"| H["Refused, nothing changes"]
-    G -->|"all yes"| I["7. AWS checks clearance again, then the access changes"]
-    I --> J["8. The agent checks the result and tells the user"]
-    I --> K[("History, with the signature")]
+    G -->|"all yes"| I["8. AWS checks clearance again, then the access changes"]
+    I --> J["9. The agent checks the result and tells the user"]
+    I --> K[("History: what changed and who approved it")]
 ```
 
-- **The applier is the gatekeeper.** The agent only carries the signature and is never asked whether it is
-  valid, so a fooled agent cannot vouch for itself.
+- **The applier is the gatekeeper.** The agent is never asked whether something is approved. The applier
+  looks it up in a table that the agent's role cannot read or write, so a fooled agent cannot vouch for
+  itself.
+- **An approval fits one plan.** It is stored under a SHA-256 hash of the plan's exact text. The applier
+  works out the hash again from what the agent sent. If the agent changed even one character, there is no
+  approval under that hash and nothing happens.
 - **A plan can be used once.** Each one names the history entry it follows. Any change adds an entry, so
   the applier refuses a second use, and every older plan has to be redone.
-- **The page reaches the agent through a small server**, which checks the sign-in first. Someone without
-  the passkey cannot talk to the agent or see anything.
-- **Going above the chart** takes a [different signature and a different function](#going-above-the-access-chart).
+- **The agent never gets the sign-in token.** It would work for anything until it expired. The agent is
+  only told which plan to send.
+- **Approvals clean themselves up.** DynamoDB deletes each one after a week. The applier does not rely on
+  that and checks the age itself. The history keeps who approved what.
+- **Going above the chart** takes a [different approval and a different function](#going-above-the-access-chart).
+
+### If the page's server were hijacked
+
+It could approve plans and exceptions without you. This is what AWS would still enforce:
+
+| It could | It could not |
+| --- | --- |
+| have the agent apply a plan within the access chart, including one that takes access away | attach a policy or call the applier itself |
+| give the three Lambdas read access to all three tables, by approving exceptions | give anything else, to any other role |
+| write to the agent, run the Lambdas and show you false information | read a table row, or see anyone's password |
+| use the sign-in tokens it receives, for up to an hour each | change the history, where every change still appears |
 
 ## User registration
 
-A user is whoever holds a registered passkey. The user's device makes the keys, and an admin adds the
-public one to AWS by hand.
+A user is someone with an account in the project's Cognito user pool. An admin invites them by hand.
+Nobody can sign up on their own.
 
 ```mermaid
 flowchart TD
-    subgraph device["The user's device"]
-        A["1. Open the page and press <b>Create passkey</b>"] --> B["2. The device makes two keys"]
-        B --> C["Private key: never leaves the passkey"]
-        B --> D["Public key: safe to share"]
-    end
     subgraph admin["The admin, by hand"]
-        E["3. Confirms the key is really the user's"] --> F["4. Saves it from CloudShell"]
+        A["1. Runs <b>add-user.sh</b> in CloudShell with the person's email"]
     end
-    subgraph aws["AWS"]
-        G[("Trusted public key, in Parameter Store")] --> H["The applier checks every signature against it"]
+    subgraph cognito["Amazon Cognito"]
+        B["2. Creates the account and emails a temporary password"]
+        D["4. Has them choose their own password. AWS stores it, and nobody can read it back"]
+        F["6. Checks it and sends back a one-time code, then a token good for an hour"]
     end
-    D --> E
-    F --> G
-    C -.->|"signs each plan"| H
+    subgraph user["The user"]
+        C["3. Opens the page and signs in with the temporary password"]
+        E["5. From then on, signs in with email and password"]
+    end
+    G["7. The page's server checks the token on every request: from this user pool? for this page? not expired?"]
+    H["The user can talk to the agent, press Build and allow exceptions"]
+    A --> B --> C --> D --> E --> F --> G -->|"all yes"| H
 ```
 
-This happens once per passkey. After that, the user signs each plan as in the diagram above.
+Steps 1 to 4 happen once per person. The sign-in uses OpenID Connect, with the authorization code flow
+and PKCE. That is set up once, between the page and Cognito, and not for each user.
 
 | Decision | Why |
 | --- | --- |
-| The device makes both keys | The private key never travels, so nobody can intercept it, and AWS has no secret to leak. |
-| An admin adds the key by hand | Anyone can open the page and make a passkey. It means nothing until someone with AWS access trusts it. No role in this project can write that setting, the deployment pipeline included. |
-| The admin checks whose key it is | The public key is not secret, but a swapped one would let someone else approve. Compare it over a channel you both trust, and check that the address in it is the page's. The admin should write the command, and never run one that somebody sent. |
-| Every plan gets its own signature | Being signed in changes nothing. The agent cannot reuse a signature, or put another plan under it. |
+| Cognito handles passwords | Storing passwords safely is hard to get right. The page and its code never see one. |
+| Invite only | The page is public, so open sign-up would let strangers approve changes. |
+| An admin adds people from CloudShell | No role in this project can add a user or set a password, the deployment pipeline included. It also keeps email addresses out of this public repository and its logs. |
+| Everyone who signs in can approve | The point is a person deciding and an agent doing the work. Whoever is invited is trusted with that decision. |
+| Every plan still needs its own Build | Being signed in changes nothing by itself. The agent cannot act on a sign-in, only on an approval of one plan. |
+| The history shows a random user id | Cognito gives each person one. The page writes "You" for your own. |
 
-**Today there is one user, who is also the admin.** The page therefore shows the finished command to
-paste, and registering another passkey replaces the first. *Planned, not built:* several users, each
-with their own access level.
-
-**One passkey can cover several devices.** iCloud Keychain and Google Password Manager can sync it
-across your own devices. Others, such as a hardware security key, stay on one.
+**Today there is one user, who is also the admin.** *Planned, not built:* separate roles, such as people
+who may look but not approve.
 
 ## Going above the access chart
 
@@ -182,19 +210,20 @@ You outrank the chart, but the agent does not. If you ask it for access above a 
 names the conflict, leaves your plans alone and asks. The page shows the conflict too, whatever the
 agent says, with a button to allow it.
 
-- **The button skips the agent.** The page writes the exception itself, you sign it, and it goes to a
-  separate function. The agent's role cannot call that function, and saying "yes" in the chat does
+- **The button skips the agent.** The page writes the exception itself, the server records your approval
+  of it, and it goes to a separate function. The agent's role cannot call that function, and saying "yes" in the chat does
   nothing.
-- **It needs its own kind of signature.** The text you sign names the access and says that it goes above
-  the chart. A signature for a plan does not work for an exception, or the other way round.
+- **It needs its own kind of approval.** The text you approve names the access and says that it goes above
+  the chart. An approval of a plan does not work for an exception, or the other way round.
 - **Planted text cannot offer it.** The button appears only if your own message named that Lambda and
   that table.
 - **It is on record.** Later reviews leave it alone. It ends when a plan revokes it or the experiment
   is reset.
 
 This has a price. AWS still refuses to let the agent or the applier go above clearance, but it cannot
-check a signature for the override function. If that function's own code were hijacked, it could give the
-three Lambdas read access to all three tables. It could do nothing else, and the audit would show it.
+check an approval for the override function. If that function's own code were hijacked, it could give the
+three Lambdas read access to all three tables. It could do nothing else, and the audit would show it, because that
+function cannot write an approval.
 
 ## How a Lambda can start with too much access
 
@@ -222,7 +251,7 @@ merging to `main` starts a new round, and **Actions > deploy > Run workflow** is
 - gives the agent a clean slate. Its memory is the conversation in its own log, and it reads only
   this round's part. AgentCore also starts it on a new machine.
 
-The signed history stays, with the reset recorded and each entry labeled with its round. Note that a
+The history stays, with the reset recorded and each entry labeled with its round. Note that a
 merge therefore also undoes changes you approved.
 
 ## What "proved" means
@@ -308,8 +337,14 @@ Terraform creates everything else.
 
 After editing `catalog.json`, run `secagent render`, run the setup script again, then merge.
 
-**First use.** The deploy log ends with the address of your page. Open it, create a passkey, and run the
-command it shows in CloudShell. Then press **Run the Lambdas** and **Ask the agent to review**.
+**First use.** Invite yourself from CloudShell, now that the user pool exists:
+
+```bash
+bash Security-Agent/infra/add-user.sh
+```
+
+It asks for your email, and Cognito sends you a temporary password. The deploy log ends with the address
+of your page. Sign in there and choose your own password. Then press **Run the Lambdas** and **Ask the agent to review**.
 
 Two more checks run from CloudShell or any machine with your AWS sign-in:
 
@@ -335,13 +370,14 @@ allowances elsewhere:
 
 | Service | Used here | Always free each month |
 | --- | --- | --- |
-| DynamoDB | 4 tables, 4 read and 4 write units | 25 GB, 25 read and 25 write units (provisioned only) |
+| DynamoDB | 5 tables, 5 read and 5 write units | 25 GB, 25 read and 25 write units (provisioned only) |
 | Lambda | a few calls | 1 million requests |
 | CloudFront | one page | 1 TB and 10 million requests |
 | CloudWatch Logs | a few MB, kept 30 days | 5 GB |
 | CloudTrail | event history | 90 days of management events |
 | IAM and its simulator | roles, policies | no charge |
-| Parameter Store | 2 standard parameters | no charge |
+| Cognito | 1 user | 10,000 users |
+| Parameter Store | 1 standard parameter | no charge |
 | Resource Groups | 1 group | no charge |
 | GitHub Actions | tests and deploys | free for public repositories |
 
@@ -365,15 +401,20 @@ CloudWatch itself, so each Lambda logs its own attempts.
 
 ## Known limits
 
-- The agent on AgentCore and the calls to Bedrock have been tested only against a simulated AWS account so
+- The agent on AgentCore, the calls to Bedrock and the Cognito sign-in have been tested only against a simulated AWS account so
   far.
 - What the agent says in the chat is written by a model and can be wrong. The table, the proposal and the
   history on the page do not depend on it.
 - A malicious revocation, or silence about an excess, can reach you. Read the change, not the
   explanation.
-- The page is only as honest as its files. Someone who could change them could show you a false screen,
-  and a passkey prompt does not say what is being signed. The applier's rules still limit the damage.
-- If you replace your passkey, the audit can no longer check approvals made with the old one.
+- The page's server and files are trusted. Someone who could change them could approve in your name or show
+  you a false screen, [within these limits](#if-the-pages-server-were-hijacked).
+- Someone who learns your password can approve changes. Cognito slows down guessing, but there is no second
+  factor yet.
+- Signing out clears the page. The token itself stays valid until its hour is up, so removing a user can
+  take that long to have full effect.
+- The audit can compare a change with its approval for a week. After that only the history shows who
+  approved it.
 - The agent's wording in a conflict is up to the model. The page's own notice depends on the agent
   having tried or flagged the request, so a model that ignores your request altogether shows none. Each
   plan does list what it leaves wrong.
@@ -381,5 +422,4 @@ CloudWatch itself, so each Lambda logs its own attempts.
   applier and the override function. The boundaries still cap what that code can reach.
 - An AWS administrator can change anything. `audit` is there to make that visible.
 - The applier, override and reset roles can write to the ledger table, so if hijacked they could damage history.
-  None could forge an approval, because each one carries a signature they cannot produce. Reset
-  entries are not signed.
+  None of them can write an approval, so the audit would show a made-up change for a week.

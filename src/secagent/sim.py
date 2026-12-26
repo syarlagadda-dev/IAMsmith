@@ -6,7 +6,7 @@ oversteps its role fails here the way it would there. Needs the dev dependencies
 
 from __future__ import annotations
 
-import hashlib
+import functools
 import json
 import os
 import time
@@ -15,21 +15,22 @@ from contextlib import AbstractContextManager
 import boto3
 from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from moto import mock_aws
 
-from . import access, agent, applier, override, passkey, policies, reader, reset
+from . import access, agent, applier, override, policies, reader, reset
+from .approval import PLAN, Approvals
 from .catalog import Catalog
 from .iam_eval import ALLOWED, evaluate
 from .ledger import Ledger
 from .models import RuleModel
-from .passkey import encode
-from .proposal import Proposal, Rejected
+from .proposal import Rejected
+from .signin import SignIn, encode
 from .tools import Toolbox
-from .web import LOGIN, Web
+from .web import Web
 
 ACCOUNT, REGION = "123456789012", "us-east-1"
+PERSON = "11111111-2222-3333-4444-555555555555"  # the one invited user, as Cognito names people
 # A real model can be scored against the simulated account, so calls to it go through.
 MOCK = {"core": {"passthrough": {"urls": [r"https://bedrock-runtime\..*"], "services": []}}}
 
@@ -44,35 +45,33 @@ def write_log(logs, group: str, message: str) -> None:
     logs.put_log_events(logGroupName=group, logStreamName=stream, logEvents=[event])
 
 
-class Device:
-    """A phone or laptop with a passkey, in software."""
+class UserPool:
+    """Stands in for the Cognito user pool: issues the same kind of token, in software."""
 
-    def __init__(self, origin: str = "https://page.example"):
-        self.origin, self.key = origin, ec.generate_private_key(ec.SECP256R1())
-        der = self.key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-        self.public = passkey.Passkey(origin, encode(der))
+    issuer = f"https://cognito-idp.{REGION}.amazonaws.com/{REGION}_simulated"
 
-    def sign(self, statement: bytes, flags: int = 0b101, **client) -> str:
+    def __init__(self):
+        self.key = rsa.generate_private_key(65537, 2048)
+
+    def keys(self, _issuer: str = "") -> dict:
+        numbers = self.key.public_key().public_numbers()
+        e, n = (encode(x.to_bytes(-(-x.bit_length() // 8))) for x in (numbers.e, numbers.n))
+        return {"keys": [{"kid": "1", "kty": "RSA", "alg": "RS256", "use": "sig", "e": e, "n": n}]}
+
+    def token(self, scope: str, header: dict | None = None, **claims) -> str:
         said = {
-            "type": "webauthn.get",
-            "challenge": encode(hashlib.sha256(statement).digest()),
-            "origin": self.origin,
-            **client,
-        }
-        host = self.origin.split("//")[1].split(":")[0]
-        data = hashlib.sha256(host.encode()).digest() + bytes([flags]) + bytes(4)
-        text = json.dumps(said).encode()
-        message = data + hashlib.sha256(text).digest()
-        signature = self.key.sign(message, ec.ECDSA(hashes.SHA256()))
-        parts = {"data": data, "client": text, "signature": signature}
-        return json.dumps({k: encode(v) for k, v in parts.items()})
+            "iss": self.issuer, "token_use": "access", "scope": f"openid {scope}", "sub": PERSON,
+            "client_id": "page", "exp": int(time.time()) + 3600, **claims,
+        }  # fmt: skip
+        head = {"alg": "RS256", "kid": "1", **(header or {})}
+        text = ".".join(encode(json.dumps(part).encode()) for part in (head, said))
+        signature = self.key.sign(text.encode(), padding.PKCS1v15(), hashes.SHA256())
+        return f"{text}.{encode(signature)}"
 
-    def approve(self, p: Proposal) -> str:
-        return self.sign(p.statement)
 
-    def session(self, at: int | None = None) -> str:
-        now = str(int(time.time() * 1000) if at is None else at)
-        return f"{now} {self.sign(LOGIN + now.encode())}"
+@functools.cache
+def user_pool() -> UserPool:
+    return UserPool()
 
 
 class World(AbstractContextManager):
@@ -87,7 +86,6 @@ class World(AbstractContextManager):
         self.iam = boto3.client("iam", region_name=REGION)
         self.ddb = boto3.client("dynamodb", region_name=REGION)
         self.logs = boto3.client("logs", region_name=REGION)
-        self.ssm = boto3.client("ssm", region_name=REGION)
         self._deploy()
         self.ledger = Ledger(self.ddb, self.cat.ledger_table)
         return self
@@ -120,6 +118,7 @@ class World(AbstractContextManager):
         for table in cat.tables:
             self._table(cat.table_name(table), [("id", "S", "HASH")])
         self._table(cat.ledger_table, [("pk", "S", "HASH"), ("seq", "N", "RANGE")])
+        self._table(cat.approvals_table, [("pk", "S", "HASH"), ("id", "S", "RANGE")])
         self.reset()
 
     def _table(self, name: str, keys: list[tuple[str, str, str]]) -> None:
@@ -154,8 +153,6 @@ class World(AbstractContextManager):
             stream = params.get("logStreamName")
             tail = f"log-stream:{stream}" if stream else ""
             resource = f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:{params['logGroupName']}:{tail}"
-        elif service == "ssm":
-            resource = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter{params['Name']}"
         elif service == "bedrock-agentcore":
             resource = policies.Arns(self.cat, ACCOUNT, REGION).runtime("x1")
         elif service == "lambda":
@@ -206,20 +203,18 @@ class World(AbstractContextManager):
         for name in self.cat.readers:
             self.run_reader(name)
 
-    def trust(self, device: Device) -> None:
-        """What the person does from CloudShell after creating a passkey."""
-        value = json.dumps({"origin": device.public.origin, "key": device.public.key})
-        self.set_passkey(value)
+    def approve(self, text: str, kind: str = PLAN) -> None:
+        """What the page's server does when a signed-in person presses the button."""
+        table = self.cat.approvals_table
+        Approvals(self.client("web", "dynamodb"), table).record(kind, text, PERSON)
 
-    def set_passkey(self, value: str) -> None:
-        name = self.cat.passkey_parameter
-        self.ssm.put_parameter(Name=name, Value=value, Type="String", Overwrite=True)
+    def approvals(self) -> dict:
+        return Approvals(self.ddb, self.cat.approvals_table).all()
 
-    def apply(self, proposal_json: str, signature: str) -> dict:
-        key = passkey.load(self.client("applier", "ssm"), self.cat.passkey_parameter)
+    def apply(self, proposal_json: str) -> dict:
         return applier.apply(
             self.client("applier", "iam"), self.client("applier", "dynamodb"), self.cat,
-            ACCOUNT, key, proposal_json, signature, settle_seconds=0,
+            ACCOUNT, proposal_json, settle_seconds=0,
         )  # fmt: skip
 
     def _calls(self, caller: str, action: str, **params) -> None:
@@ -228,20 +223,19 @@ class World(AbstractContextManager):
         if decision != ALLOWED:
             raise PermissionError(f"{caller}: {action}: {decision}")
 
-    def _applier(self, approval: dict) -> dict:
+    def _applier(self, plan: str) -> dict:
         """The applier's Lambda, called with the agent's role."""
         self._calls("agent", "lambda:InvokeFunction", FunctionName=self.cat.role("applier"))
         try:
-            return self.apply(str(approval["proposal"]), str(approval["signature"]))
+            return self.apply(plan)
         except (Rejected, json.JSONDecodeError) as error:
             rule = getattr(error, "rule", "malformed")
             return {"ok": False, "rule": rule, "detail": str(error)}
 
-    def override(self, text: str, signature: str) -> dict:
-        key = passkey.load(self.client("override", "ssm"), self.cat.passkey_parameter)
+    def override(self, text: str) -> dict:
         return override.apply(
             self.client("override", "iam"), self.client("override", "dynamodb"), self.cat,
-            ACCOUNT, key, text, signature, settle_seconds=0,
+            ACCOUNT, text, settle_seconds=0,
         )  # fmt: skip
 
     def ask(
@@ -261,6 +255,10 @@ class World(AbstractContextManager):
             emit, self._applier, mode, scope,
         )  # fmt: skip
 
+    def session(self) -> str:
+        """What the page holds after signing in."""
+        return user_pool().token(self.cat.page_scope)
+
     def web(self) -> Web:
         def run_reader(name: str, key: str) -> None:
             self._calls("web", "lambda:InvokeFunction", FunctionName=self.cat.role(name))
@@ -271,16 +269,17 @@ class World(AbstractContextManager):
             self.ask(request, self.model)
             return {"ok": True}
 
-        def send_override(signed: dict) -> dict:
+        def send_override(statement: dict) -> dict:
             self._calls("web", "lambda:InvokeFunction", FunctionName=self.cat.role("override"))
             try:
-                return self.override(signed["override"], signed["signature"])
+                return self.override(statement["override"])
             except (Rejected, json.JSONDecodeError) as error:
                 rule = getattr(error, "rule", "malformed")
                 return {"ok": False, "rule": rule, "detail": str(error)}
 
-        clients = (self.client("web", s) for s in ("iam", "dynamodb", "logs", "ssm"))
-        return Web(self.cat, ACCOUNT, *clients, run_reader, ask_agent, send_override)
+        clients = (self.client("web", s) for s in ("iam", "dynamodb", "logs"))
+        sign_in = SignIn(UserPool.issuer, self.cat.page_scope, user_pool().keys)
+        return Web(self.cat, ACCOUNT, sign_in, *clients, run_reader, ask_agent, send_override)
 
     def access(self) -> list[str]:
         return access.current(self.iam, self.cat)

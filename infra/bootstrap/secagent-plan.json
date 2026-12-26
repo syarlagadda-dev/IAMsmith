@@ -36,7 +36,8 @@
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-client-table",
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-dev-table",
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-admin-table",
-        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger"
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-approvals"
       ]
     },
     {
@@ -164,6 +165,31 @@
       "Resource": [
         "arn:aws:cloudfront::${account_id}:distribution/*",
         "arn:aws:cloudfront::${account_id}:origin-access-control/*"
+      ]
+    },
+    {
+      "Sid": "ReadSignIn",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:DescribeUserPool",
+        "cognito-idp:GetUserPoolMfaConfig",
+        "cognito-idp:DescribeUserPoolClient",
+        "cognito-idp:DescribeResourceServer",
+        "cognito-idp:DescribeManagedLoginBranding*",
+        "cognito-idp:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:cognito-idp:${region}:${account_id}:userpool/*"
+      ]
+    },
+    {
+      "Sid": "FindSignInPage",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:DescribeUserPoolDomain"
+      ],
+      "Resource": [
+        "*"
       ]
     },
     {

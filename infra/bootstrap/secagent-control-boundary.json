@@ -201,13 +201,13 @@
       ]
     },
     {
-      "Sid": "ReadPasskey14",
+      "Sid": "CheckApproval14",
       "Effect": "Allow",
       "Action": [
-        "ssm:GetParameter"
+        "dynamodb:GetItem"
       ],
       "Resource": [
-        "arn:aws:ssm:${region}:${account_id}:parameter/secagent/passkey"
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-approvals"
       ]
     },
     {

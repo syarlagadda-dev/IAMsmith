@@ -123,13 +123,15 @@
         "dynamodb:UpdateTable",
         "dynamodb:DeleteTable",
         "dynamodb:TagResource",
-        "dynamodb:UntagResource"
+        "dynamodb:UntagResource",
+        "dynamodb:UpdateTimeToLive"
       ],
       "Resource": [
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-client-table",
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-dev-table",
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-admin-table",
-        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger"
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-approvals"
       ]
     },
     {
@@ -181,18 +183,6 @@
         "arn:aws:lambda:${region}:${account_id}:function:secagent-override",
         "arn:aws:lambda:${region}:${account_id}:function:secagent-reset",
         "arn:aws:lambda:${region}:${account_id}:function:secagent-web"
-      ]
-    },
-    {
-      "Sid": "MaintainBudget",
-      "Effect": "Allow",
-      "Action": [
-        "budgets:ModifyBudget",
-        "budgets:TagResource",
-        "budgets:UntagResource"
-      ],
-      "Resource": [
-        "arn:aws:budgets::${account_id}:budget/secagent-tripwire"
       ]
     },
     {

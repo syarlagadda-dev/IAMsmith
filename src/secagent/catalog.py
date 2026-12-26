@@ -64,6 +64,15 @@ class Catalog:
         return f"/{self.prefix}/agent" if name == "agent" else f"/aws/lambda/{self.role(name)}"
 
     @property
+    def page_scope(self) -> str:
+        """What a sign-in token must carry. Only the page's app client in Cognito may ask for it."""
+        return f"{self.prefix}/page"
+
+    @property
+    def approvals_table(self) -> str:
+        return self.table_name("approvals")
+
+    @property
     def runtime(self) -> str:
         """The agent's name on AgentCore, which allows no dashes and adds a random ending."""
         return f"{self.prefix.replace('-', '_')}_agent"
@@ -98,11 +107,6 @@ class Catalog:
     @property
     def web_boundary(self) -> str:
         return f"{self.prefix}-web-boundary"
-
-    @property
-    def passkey_parameter(self) -> str:
-        """The public half of your passkey. Only you can write it, from CloudShell."""
-        return f"/{self.prefix}/passkey"
 
     @property
     def ledger_table(self) -> str:

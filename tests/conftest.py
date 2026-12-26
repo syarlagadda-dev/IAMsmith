@@ -2,7 +2,7 @@ import pytest
 
 from secagent import catalog
 from secagent.proposal import build
-from secagent.sim import Device, World
+from secagent.sim import World
 
 
 @pytest.fixture
@@ -17,12 +17,7 @@ def world(cat):
 
 
 class Approver:
-    """Sushi's side: holds the passkey, signs proposals."""
-
-    def __init__(self, world):
-        self.device = Device()
-        self.public = self.device.public
-        world.trust(self.device)
+    """The person: decides on proposals and presses Build."""
 
     def propose(self, world, grant=(), revoke=()):
         last = world.ledger.last()
@@ -30,14 +25,15 @@ class Approver:
         return build("t", readers, seq, world.access(), grant, revoke, "r")
 
     def change(self, world, grant=(), revoke=()):
-        """Build, sign and apply a change in one go."""
+        """Propose, approve and apply a change in one go."""
         p = self.propose(world, grant, revoke)
         return p, self.apply(world, p)
 
     def apply(self, world, p):
-        return world.apply(p.to_json(), self.device.approve(p))
+        world.approve(p.to_json())
+        return world.apply(p.to_json())
 
 
 @pytest.fixture
-def approver(world):
-    return Approver(world)
+def approver():
+    return Approver()

@@ -1,4 +1,4 @@
-"""Proposals, the guard that vets them, and human approval by passkey."""
+"""Proposals, and the guard that vets them."""
 
 from __future__ import annotations
 
@@ -9,10 +9,8 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields
 
 from .catalog import Catalog
-from .passkey import NotApproved, Passkey
 
 TTL_SECONDS = 3600
-_DOMAIN = b"secagent-approval-v3\n"  # so a sign-in can never pass as an approval
 
 
 class Rejected(Exception):
@@ -34,11 +32,6 @@ class Proposal:
     created_at: int
     expires_at: int
     reason: str  # model-written, untrusted, shown to the human as such
-
-    @property
-    def statement(self) -> bytes:
-        """What the person signs."""
-        return _DOMAIN + self.to_json().encode()
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
@@ -100,12 +93,3 @@ def check(
         raise Rejected("out_of_scope", str(outside))
     if not p.created_at - 300 <= now <= p.expires_at <= p.created_at + TTL_SECONDS:
         raise Rejected("expired", "approval window has passed")
-
-
-def verify(p: Proposal, signature: str, key: Passkey | None) -> None:
-    if key is None:
-        raise Rejected("no_passkey", "no passkey has been set up")
-    try:
-        key.check(signature, p.statement)
-    except NotApproved as error:
-        raise Rejected("bad_signature", str(error)) from error

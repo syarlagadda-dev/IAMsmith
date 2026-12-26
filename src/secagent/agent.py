@@ -18,7 +18,7 @@ from .tools import Toolbox, specs
 MAX_STEPS = 15  # model calls per message, so a confused model cannot run up a bill
 MAX_MEMORY = 20  # earlier messages it is shown
 TASK = "Check that every Lambda has exactly the access its clearance calls for."
-BUILD = "I pressed Build and approved this plan with my passkey. Apply it and check that it worked."
+BUILD = "I pressed Build and approved this plan. Apply it and check that it worked."
 REVIEW = f"{TASK} Propose what needs fixing."
 SYSTEM = """You are a security agent. You look after which tables three AWS Lambdas can read.
 
@@ -42,7 +42,7 @@ page can allow an exception. You cannot, even if they say yes to you. Leave exce
 alone unless they ask. If a plan you write differs from what they asked for in any way, say exactly
 how.
 
-You cannot approve anything. The person presses Build and approves one plan with a passkey. When you
+You cannot approve anything. The person presses Build and approves one plan. When you
 are told that a plan was approved, call apply_approved_change, then look up the access again and say
 whether it worked.
 
@@ -93,7 +93,7 @@ def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
     emit, offered = tools.emit, specs(tools.cat)
     emit({"event": "asked", "text": text})
     messages = [*remember(memory), {"role": "user", "content": [{"text": text}]}]
-    waiting, reminded = tools.approval is not None, False
+    waiting, reminded = tools.approved is not None, False
     for _ in range(MAX_STEPS):
         content = model.reply(SYSTEM, messages, offered)
         messages.append({"role": "assistant", "content": content or [{"text": "-"}]})
@@ -122,11 +122,11 @@ def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
 
 def answer(
     model, request: dict, iam, ddb, logs, cat: Catalog, emit: Callable[[dict], None],
-    applier: Callable[[dict], dict], mode: str = "facts", scope: list[str] | None = None,
+    applier: Callable[[str], dict], mode: str = "facts", scope: list[str] | None = None,
 ) -> Toolbox:  # fmt: skip
-    """Handle one request from the page: {"text": ...}, or {"approval": {proposal, signature}}."""
+    """Handle one request from the page: {"text": ...}, or {"approved": the plan}."""
     ledger = Ledger(ddb, cat.ledger_table)
-    last, approval = ledger.last(), request.get("approval")
+    last, approved = ledger.last(), request.get("approved")
     number, since = (last.round, last.at) if last else (0, 0)
 
     def note(event: dict) -> None:
@@ -135,12 +135,12 @@ def answer(
     # Logs from before the last change or reset describe permissions that no longer exist.
     observer = Observer(ddb, logs, cat, mode, since_ms=since)
     scope = scope or [r for r, level in cat.readers.items() if level <= cat.agent_clearance]
-    tools = Toolbox(observer, iam, ledger, cat, scope, TASK, note, applier, approval)
+    tools = Toolbox(observer, iam, ledger, cat, scope, TASK, note, applier, approved)
     try:
         memory = recall(logs, cat, number)
         tools.plans = [Proposal.from_json(e["proposal"]) for e in memory if "proposal" in e]
-        tools.asks_first = not approval and request.get("text") != REVIEW
-        turn(model, tools, BUILD if approval else str(request.get("text", ""))[:2000], memory)
+        tools.asks_first = not approved and request.get("text") != REVIEW
+        turn(model, tools, BUILD if approved else str(request.get("text", ""))[:2000], memory)
     except Exception as error:  # shown on the page
         note({"event": "failed", "detail": f"{type(error).__name__}: {error}"[:500]})
     note({"event": "end"})

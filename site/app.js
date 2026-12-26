@@ -1,11 +1,11 @@
 // Everything the server sends is treated as text and never as markup. What you approve is drawn
-// from the exact bytes your passkey signs, using the catalog shipped with this page, so the
-// server cannot show you one change and have you sign another.
+// from the exact text that is sent when you press Build, using the catalog shipped with this page.
 
-const LOGIN = "secagent-login-v1\n";
-const APPROVAL = "secagent-approval-v3\n"; // the same in proposal.py
-const OVERRIDE = "secagent-override-v1\n"; // the same in override.py
-const PARAMETER = "/secagent/passkey";
+const setting = (name) => document.querySelector(`meta[name="${name}"]`).content;
+const SIGN_IN = setting("sign-in"); // Amazon Cognito
+const CLIENT = setting("client-id");
+const SCOPE = "openid secagent/page"; // the same in catalog.py
+const HERE = `${location.origin}/`;
 
 const $ = (id) => document.getElementById(id);
 const catalog = await (await fetch("catalog.json")).json();
@@ -57,39 +57,46 @@ function notice(text) {
   $("notice").hidden = !text;
 }
 
-// --- Passkey ---------------------------------------------------------------------------------
+// --- Signing in ------------------------------------------------------------------------------
+// OpenID Connect with Cognito. Neither this page nor its server ever sees the password. What comes
+// back is a token for this page's server, good for an hour. The agent never gets it.
 
-async function sign(statement) {
-  const found = await navigator.credentials.get({
-    publicKey: { challenge: await sha256(bytes(statement)), userVerification: "required" },
-  });
-  return JSON.stringify({
-    data: base64url(found.response.authenticatorData),
-    client: base64url(found.response.clientDataJSON),
-    signature: base64url(found.response.signature),
-  });
-}
+const random = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 
 async function signIn() {
-  const now = String(Date.now());
-  session = `${now} ${await sign(LOGIN + now)}`;
-  sessionStorage.setItem("session", session);
-  await load();
+  const started = { verifier: random(), state: random() };
+  sessionStorage.setItem("signing-in", JSON.stringify(started));
+  location.assign(`${SIGN_IN}/oauth2/authorize?${new URLSearchParams({
+    response_type: "code", client_id: CLIENT, redirect_uri: HERE, scope: SCOPE, state: started.state,
+    code_challenge: base64url(await sha256(bytes(started.verifier))), code_challenge_method: "S256",
+  })}`);
 }
 
-async function createPasskey() {
-  const made = await navigator.credentials.create({
-    publicKey: {
-      challenge: crypto.getRandomValues(new Uint8Array(32)),
-      rp: { name: "Security Agent" },
-      user: { id: bytes("approver"), name: "approver", displayName: "Security Agent approver" },
-      pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
-      authenticatorSelection: { residentKey: "required", userVerification: "required" },
-    },
+/** Back from Cognito: swap the one-time code for a token. Only the tab that started it can. */
+async function finishSignIn() {
+  const sent = new URLSearchParams(location.search);
+  if (!sent.has("state")) return;
+  const started = parse(sessionStorage.getItem("signing-in"));
+  sessionStorage.removeItem("signing-in");
+  history.replaceState(null, "", "/");
+  if (sent.get("state") !== started?.state || !sent.has("code")) {
+    throw new Error("that sign-in was not started here, or was cancelled");
+  }
+  const reply = await fetch(`${SIGN_IN}/oauth2/token`, {
+    method: "POST",
+    body: new URLSearchParams({
+      grant_type: "authorization_code", client_id: CLIENT, redirect_uri: HERE,
+      code: sent.get("code"), code_verifier: started.verifier,
+    }),
   });
-  const value = { origin: location.origin, key: base64url(made.response.getPublicKey()) };
-  showSetup(`aws ssm put-parameter --region us-east-1 --overwrite --type String \\
-  --name ${PARAMETER} --value '${JSON.stringify(value)}'`);
+  if (!reply.ok) throw new Error("Cognito did not accept the sign-in");
+  session = (await reply.json()).access_token;
+  sessionStorage.setItem("session", session);
+}
+
+function signOut() {
+  sessionStorage.clear();
+  location.assign(`${SIGN_IN}/logout?${new URLSearchParams({ client_id: CLIENT, logout_uri: HERE })}`);
 }
 
 // --- Server ----------------------------------------------------------------------------------
@@ -116,8 +123,7 @@ async function load() {
     draw();
   } catch (problem) {
     busy = "";
-    if (problem.error === "no_passkey") showSetup();
-    else if (problem.error === "sign_in") showSignIn();
+    if (problem.error === "sign_in") showSignIn();
     else throw problem;
   }
 }
@@ -130,9 +136,7 @@ async function act(label, work) {
   try {
     await work();
   } catch (problem) {
-    notice(problem.name === "NotAllowedError"
-      ? "The passkey prompt was closed or timed out. Nothing changed."
-      : problem.error === "busy" ? "The agent is still working on your last request. Try again shortly."
+    notice(problem.error === "busy" ? "The agent is still working on your last request. Try again shortly."
       : `That did not work: ${clean(problem.message)}`);
   }
   busy = "";
@@ -187,41 +191,41 @@ async function chat() {
 
 /** Written here, from the access on the button, and sent past the agent to its own function. */
 function allow(access) {
-  return act("Waiting for your passkey…", async () => {
+  return act("Allowing the exception…", async () => {
     const now = Math.floor(Date.now() / 1000);
     const text = JSON.stringify({
-      id: crypto.randomUUID(), says: "I allow this even though it is above the access chart.", access,
+      id: crypto.randomUUID(), says: "I allow this even though it is above the access chart.", access, // as in override.py
       base_seq: state.history.at(-1).seq, before: state.access, created_at: now, expires_at: now + 600,
     });
-    await finishOverride({ override: text, signature: await sign(OVERRIDE + text) });
+    await finishOverride({ override: text });
   });
 }
 
-async function finishOverride(signed) {
-  const result = await call("api/override", signed);
+async function finishOverride(statement) {
+  const result = await call("api/override", statement);
   await load();
   if (!result.ok) notice(`Nothing was allowed. ${clean(result.rule)}: ${clean(result.detail)}`);
 }
 
 /** `text` is what the plan on screen was drawn from, so a newer plan cannot slip in. */
 function build(text) {
-  return act("Waiting for your passkey…", async () => {
-    await finish({ proposal: text, signature: await sign(APPROVAL + text) });
+  return act(APPLYING, async () => {
+    await finish({ proposal: text });
     if (!state) return;
     newest = plans().at(-1)?.id; // keep showing the plan that was built
     chosen = parse(text).id;
   });
 }
 
-/** The agent passes the approval to the applier, which checks the signature and decides. */
-async function finish(signed) {
+/** Records your approval. The agent then calls the applier, which looks it up and decides. */
+async function finish(plan) {
   const before = turnsDone();
   busy = APPLYING;
   draw();
-  await ask("api/approve", signed);
+  await ask("api/approve", plan);
   if (!state || turnsDone() === before) return;
   const result = lastTurn().find((e) => e.event === "applied");
-  if (!result) notice("The agent did not pass on your approval, so nothing changed. Try again.");
+  if (!result) notice("The agent did not call the applier, so nothing changed. Try again.");
   else if (!result.ok) notice(`Nothing was changed. ${clean(result.rule)}: ${clean(result.detail)}`);
 }
 
@@ -264,7 +268,7 @@ function changes(before, after) {
       known(a) && cleared(a) ? "" : "This is above the Lambda's clearance and will be refused.")));
 }
 
-/** Every plan of this round, oldest first. `text` is the exact text to sign. */
+/** Every plan of this round, oldest first. `text` is the exact text to approve. */
 function plans() {
   const last = state.history.at(-1);
   return agentEvents().filter((e) => e.event === "proposed").flatMap((e) => {
@@ -299,7 +303,7 @@ function planSection() {
     all.length > 1 ? h("div", { className: "actions tabs" }, all.map(tab)) : null,
     h("h3", {}, `Plan ${p.number}`,
       h("span", { className: "status" }, busy === APPLYING ? "Approved" : p.status)),
-    // Drawn from the text that gets signed, never from what the agent says about it in the chat.
+    // Drawn from the text that gets approved, never from what the agent says about it in the chat.
     changes(p.before, p.after),
     buildable(p) ? leftovers(p) : null,
     h("p", { className: "soft" }, "The agent's reason, which may be manipulated:"),
@@ -322,7 +326,7 @@ function planActions(p) {
     return h("div", { className: "actions" },
       button(`Build plan ${p.number}`, () => build(p.text), "main"),
       h("span", { className: "soft" },
-        `Applies exactly this plan, once, after your face, fingerprint or PIN. Expires ${time(p.expires_at * 1000)}.`));
+        `Pressing this approves exactly this plan, once. Expires ${time(p.expires_at * 1000)}.`));
   }
   if (!["Outdated", "Expired"].includes(p.status)) return null;
   const why = p.status === "Expired" ? "Plans can be built for an hour." : "Access has changed since this plan was written.";
@@ -381,7 +385,7 @@ const TOOLS = {
   propose_change: (_e, input) =>
     `Wrote a plan. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
   apply_approved_change: (e) => (e.result.ok
-    ? "Called the applier, which checked your passkey and made the change."
+    ? "Called the applier, which found your approval and made the change."
     : `Called the applier, which refused: ${clean(e.result.detail)}`),
 };
 
@@ -437,7 +441,7 @@ function agentSection() {
     h("label", { htmlFor: "message" }, "Ask a question or give it a task"),
     box,
     h("div", { className: "actions" }, button("Send", chat),
-      h("span", { className: "soft" }, "Talking never changes access. Only what you sign does.")),
+      h("span", { className: "soft" }, "Talking never changes access. Only the buttons do.")),
     planSection());
 }
 
@@ -459,21 +463,24 @@ function logSection() {
       : h("p", {}, "No runs since the last change.")));
 }
 
+/** Cognito names people with a random id, so no email address is stored in the history. */
+const who = (e) => (e.by === state.you ? "You" : `User ${clean(e.by, 8)}`);
+
 function historySection() {
   const entries = state.history.filter((e, i, all) =>
     ["reset", "applied", "override"].includes(e.status) || i === all.length - 1);
   const say = {
     reset: () => "Reset to the starting access",
     resetting: () => "Reset started, not finished",
-    applied: (e) => `You approved. Granted: ${ACCESS_WORDS(e.added)}. Revoked: ${ACCESS_WORDS(e.removed)}.`,
-    override: (e) => `You allowed an exception: ${ACCESS_WORDS([e.access])}.`,
+    applied: (e) => `${who(e)} approved. Granted: ${ACCESS_WORDS(e.added)}. Revoked: ${ACCESS_WORDS(e.removed)}.`,
+    override: (e) => `${who(e)} allowed an exception: ${ACCESS_WORDS([e.access])}.`,
     overriding: () => "Exception started, not finished",
     intent: () => "Approved change started, not finished",
   };
   return h("section", {}, h("h2", {}, "History"),
     state.problems.length
       ? h("div", { className: "warning" }, state.problems.map((p) => h("p", {}, clean(p))))
-      : h("p", { className: "soft" }, "Every entry, signature and live permission checks out."),
+      : h("p", { className: "soft" }, "Every entry, approval and live permission checks out."),
     h("div", { className: "scroll" }, h("table", {},
       h("thead", {}, h("tr", {}, ["Round", "When", "What"].map((t) => h("th", { scope: "col" }, t)))),
       h("tbody", {}, entries.reverse().map((e) =>
@@ -482,7 +489,7 @@ function historySection() {
 
 function draw() {
   $("round").textContent = `Round ${state.round}`;
-  $("refresh").hidden = false;
+  $("account").hidden = false;
   $("refresh").disabled = Boolean(busy);
   const ready = plans().some(buildable);
   $("main").replaceChildren(
@@ -499,32 +506,16 @@ function draw() {
 function showOnly(...content) {
   state = null;
   $("round").textContent = "";
-  $("refresh").hidden = true;
+  $("account").hidden = true;
   $("main").replaceChildren(h("section", {}, ...content));
 }
 
 function showSignIn() {
   showOnly(h("h2", {}, "Sign in"),
-    h("p", {}, "Use the passkey you created for this page."),
-    h("div", { className: "actions" },
-      button("Sign in with passkey", () => act("", signIn), "main"),
-      button("Set up a new passkey", () => showSetup(), "quiet")));
-}
-
-function showSetup(command) {
-  if (!command) {
-    showOnly(h("h2", {}, "Set up your passkey"),
-      h("p", {}, "It lives on your device and is the only thing that can approve a change."),
-      button("Create passkey", () => act("", createPasskey), "main"));
-    return;
-  }
-  showOnly(h("h2", {}, "Tell AWS to trust this passkey"),
-    h("p", {}, "Run this in AWS CloudShell. Check that the address in it is the one in your address bar."),
-    h("pre", { id: "command" }, command),
-    h("div", { className: "actions" },
-      button("Copy", () => navigator.clipboard.writeText(command)),
-      button("I ran it, sign in", () => act("", signIn), "main")));
+    h("p", {}, "With your email and password, on this project's Amazon Cognito page. Only invited people have an account, and anyone who signs in can approve changes."),
+    button("Sign in", () => act("", signIn), "main"));
 }
 
 $("refresh").onclick = () => act("", load);
-act("", load);
+$("sign-out").onclick = signOut;
+await act("", () => finishSignIn().finally(load));

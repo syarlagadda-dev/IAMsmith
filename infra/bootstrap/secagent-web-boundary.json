@@ -39,13 +39,14 @@
       ]
     },
     {
-      "Sid": "ReadPasskey",
+      "Sid": "RecordApprovals",
       "Effect": "Allow",
       "Action": [
-        "ssm:GetParameter"
+        "dynamodb:PutItem",
+        "dynamodb:Query"
       ],
       "Resource": [
-        "arn:aws:ssm:${region}:${account_id}:parameter/secagent/passkey"
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-approvals"
       ]
     },
     {

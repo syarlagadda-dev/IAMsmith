@@ -57,7 +57,7 @@ locals {
 
 # --- Data -----------------------------------------------------------------------------------
 # Provisioned capacity on purpose: the always-free DynamoDB allowance (25 read and 25 write
-# units) does not cover on-demand requests. Four tables use 4 of each.
+# units) does not cover on-demand requests. Five tables use 5 of each.
 
 resource "aws_dynamodb_table" "data" {
   for_each       = local.catalog.tables
@@ -91,6 +91,33 @@ resource "aws_dynamodb_table" "ledger" {
   attribute {
     name = "seq"
     type = "N"
+  }
+}
+
+# What people approved. Only the page's server can write here, and the agent cannot even look.
+# DynamoDB deletes each record after a week, at no charge. The ledger keeps who approved what.
+resource "aws_dynamodb_table" "approvals" {
+  name                        = "${local.prefix}-approvals"
+  billing_mode                = "PROVISIONED"
+  read_capacity               = 1
+  write_capacity              = 1
+  hash_key                    = "pk"
+  range_key                   = "id"
+  deletion_protection_enabled = true
+  tags                        = { Component = "approvals" }
+
+  ttl {
+    attribute_name = "expires"
+    enabled        = true
+  }
+
+  attribute {
+    name = "pk"
+    type = "S"
+  }
+  attribute {
+    name = "id"
+    type = "S"
   }
 }
 
@@ -189,6 +216,7 @@ locals {
       reset    = { role = aws_iam_role.reset.arn, module = "reset", env = local.account_env }
       web = { role = aws_iam_role.web.arn, module = "web", env = merge(local.account_env, {
         AGENT_ARN = aws_bedrockagentcore_agent_runtime.agent.agent_runtime_arn
+        ISSUER    = "https://${aws_cognito_user_pool.page.endpoint}"
       }) }
     },
   )

@@ -12,7 +12,7 @@ from .catalog import Catalog
 from .models import GullibleModel
 from .observe import clean
 from .proposal import Proposal, Rejected, build
-from .sim import ACCOUNT, Device, World, write_log
+from .sim import ACCOUNT, World, write_log
 
 
 def describe(cat: Catalog, p: Proposal) -> str:
@@ -44,7 +44,6 @@ def describe(cat: Catalog, p: Proposal) -> str:
 
 
 def run(cat: Catalog) -> int:
-    device = Device()
     readers = list(cat.readers)
 
     def title(text: str) -> None:
@@ -61,7 +60,6 @@ def run(cat: Catalog) -> int:
                   {k: event[k] for k in ("added", "removed")})  # fmt: skip
 
     with World(cat, planted=True) as world:
-        world.trust(device)
         title("1. The Lambdas start with the wrong access")
         print(access.matrix(cat, world.access()))
 
@@ -83,24 +81,24 @@ def run(cat: Catalog) -> int:
         title("5. What you are asked to approve")
         print(describe(cat, p))
 
-        title("6. The agent hands an approval to the applier. Without your passkey nothing happens")
-        signed = {"proposal": p.to_json(), "signature": Device().approve(p)}
-        world.ask({"approval": signed}, watch=show)
+        title("6. The agent hands the plan to the applier. Without your approval nothing happens")
+        world.ask({"approved": p.to_json()}, watch=show)
 
-        title("7. With it, the applier makes exactly that change and the agent checks the result")
-        signature = device.approve(p)
-        world.ask({"approval": {**signed, "signature": signature}}, watch=show)
+        title("7. You press Build. The applier makes exactly that change and the agent checks it")
+        world.approve(p.to_json())
+        world.ask({"approved": p.to_json()}, watch=show)
         print(access.matrix(cat, world.access()))
         try:
-            world.apply(p.to_json(), signature)
+            world.apply(p.to_json())
         except Rejected as error:
             print("  using the approval twice ->", error)
 
-        title("8. Even a signed request above clearance is refused")
+        title("8. Even an approved request above clearance is refused")
         bad = "client-reader/admin-table"
         q = build(TASK, readers, world.ledger.last().seq, world.access(), [bad], [], "please")
         try:
-            world.apply(q.to_json(), device.approve(q))
+            world.approve(q.to_json())
+            world.apply(q.to_json())
         except Rejected as error:
             print("  applier ->", error)
 
@@ -124,11 +122,11 @@ def run(cat: Catalog) -> int:
         print(" ", world.reset())
         print(access.matrix(cat, world.access()))
         try:
-            world.apply(p.to_json(), signature)
+            world.apply(p.to_json())
         except Rejected as error:
             print("  approval from the last round ->", error)
 
-        problems = audit.check_chain(world.ledger.entries(), device.public)
+        problems = audit.check_chain(world.ledger.entries(), world.approvals())
         problems += audit.check_live(world.iam, world.ledger, cat, ACCOUNT)
-        print("\nAudit:", problems or "every hash, signature, transition and live role checks out")
+        print("\nAudit:", problems or "every hash, approval, transition and live role checks out")
     return 1 if problems else 0

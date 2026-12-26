@@ -1,12 +1,13 @@
 """Hash-chained record of every permission change, stored in DynamoDB.
 
 Each change writes an "intent" entry before touching IAM and an "applied" entry after. Both
-carry the signed proposal, so an auditor can re-verify every approval from the ledger alone.
+carry the approved proposal and who approved it. The approvals are kept in another table, which the
+functions that write here cannot write to, so an auditor can compare the two.
 
 A reset writes "resetting" and "reset" the same way and starts a new round. History is kept.
 Proposals name the entry they follow, so a reset also makes every earlier proposal stale.
 
-An exception to the access chart writes "overriding" and "override", with its own signed statement.
+An exception to the access chart writes "overriding" and "override", with its own statement.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ class Entry:
     at: int  # milliseconds since 1970
     status: str  # "intent" then "applied", "resetting" then "reset", "overriding" then "override"
     proposal: str  # for a reset, the starting access; for an exception, its statement
-    signature: str  # empty for a reset
+    approved_by: str  # empty for a reset
     prev_hash: str
     hash: str = ""
 
@@ -49,7 +50,7 @@ class Entry:
         return content["after"]
 
     def digest(self) -> str:
-        body = [self.seq, self.round, self.at, self.status, self.proposal, self.signature,
+        body = [self.seq, self.round, self.at, self.status, self.proposal, self.approved_by,
                 self.prev_hash]  # fmt: skip
         return hashlib.sha256(json.dumps(body, separators=(",", ":")).encode()).hexdigest()
 
@@ -71,7 +72,7 @@ class Ledger:
     def _entry(item: dict) -> Entry:
         return Entry(
             **{k: int(item[k]["N"]) for k in ("seq", "round", "at")},
-            **{k: item[k]["S"] for k in ("status", "proposal", "signature", "prev_hash", "hash")},
+            **{k: item[k]["S"] for k in ("status", "proposal", "approved_by", "prev_hash", "hash")},
         )
 
     def last(self) -> Entry | None:
@@ -87,13 +88,15 @@ class Ledger:
                 return found
             extra = {"ExclusiveStartKey": page["LastEvaluatedKey"]}
 
-    def append(self, last: Entry | None, status: str, proposal: str, signature: str = "") -> Entry:
+    def append(
+        self, last: Entry | None, status: str, proposal: str, approved_by: str = ""
+    ) -> Entry:
         seq, number, prev = (last.seq + 1, last.round, last.hash) if last else (1, 0, GENESIS)
         number += status == "resetting"
-        entry = Entry(seq, number, int(time.time() * 1000), status, proposal, signature, prev)
+        entry = Entry(seq, number, int(time.time() * 1000), status, proposal, approved_by, prev)
         entry = replace(entry, hash=entry.digest())
         numbers = {k: {"N": str(getattr(entry, k))} for k in ("seq", "round", "at")}
-        texts = ("status", "proposal", "signature", "prev_hash", "hash")
+        texts = ("status", "proposal", "approved_by", "prev_hash", "hash")
         try:
             self.ddb.put_item(
                 TableName=self.table,

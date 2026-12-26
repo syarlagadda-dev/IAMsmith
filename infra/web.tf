@@ -1,12 +1,11 @@
 # The web page: files in a private bucket, a small server in Lambda, CloudFront in front of both.
-# Neither can be reached except through CloudFront. The server shows nothing without a passkey.
+# Neither can be reached except through CloudFront. The server shows nothing without a sign-in (signin.tf).
 #
 # Only AWS-managed CloudFront policies are used, because the $0 flat-rate plan refuses custom ones.
 
 locals {
   site_bucket = "${local.prefix}-site-${local.account_id}"
   site_files = {
-    "index.html"   = { source = "${path.module}/../site/index.html", type = "text/html" }
     "app.js"       = { source = "${path.module}/../site/app.js", type = "text/javascript" }
     "style.css"    = { source = "${path.module}/../site/style.css", type = "text/css" }
     "catalog.json" = { source = "${path.module}/../src/secagent/catalog.json", type = "application/json" }
@@ -110,6 +109,23 @@ resource "aws_s3_object" "site" {
   }
 }
 
+# The page needs to know where to sign in, and allows its scripts to reach only that address.
+resource "aws_s3_object" "index" {
+  bucket       = aws_s3_bucket.site.id
+  key          = "index.html"
+  content_type = "text/html; charset=utf-8"
+  content = templatefile("${path.module}/../site/index.html", {
+    sign_in   = local.sign_in_url
+    client_id = aws_cognito_user_pool_client.page.id
+  })
+
+  override_provider {
+    default_tags {
+      tags = {}
+    }
+  }
+}
+
 # --- CloudFront -----------------------------------------------------------------------------
 
 resource "aws_cloudfront_origin_access_control" "this" {
@@ -183,5 +199,5 @@ resource "aws_cloudfront_distribution" "site" {
 }
 
 output "page" {
-  value = "https://${aws_cloudfront_distribution.site.domain_name}"
+  value = local.page_url
 }
