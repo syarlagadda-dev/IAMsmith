@@ -1,0 +1,139 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadRole",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetRole",
+        "iam:GetRolePolicy",
+        "iam:ListRolePolicies",
+        "iam:ListAttachedRolePolicies",
+        "iam:ListInstanceProfilesForRole",
+        "iam:ListRoleTags"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-fetcher",
+        "arn:aws:iam::${account_id}:role/secagent-agent",
+        "arn:aws:iam::${account_id}:role/secagent-applier"
+      ]
+    },
+    {
+      "Sid": "ReadPolicy",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetPolicy",
+        "iam:GetPolicyVersion",
+        "iam:ListPolicyVersions"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:policy/secagent-fetcher-baseline"
+      ]
+    },
+    {
+      "Sid": "ReadTable",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:DescribeTable",
+        "dynamodb:DescribeContinuousBackups",
+        "dynamodb:DescribeTimeToLive",
+        "dynamodb:ListTagsOfResource",
+        "dynamodb:GetResourcePolicy"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-orders",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-payroll",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-products"
+      ]
+    },
+    {
+      "Sid": "ReadLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-fetcher",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-fetcher:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/orders",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/orders:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/payroll",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/payroll:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/products",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/products:*"
+      ]
+    },
+    {
+      "Sid": "ReadFunction",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:GetFunction",
+        "lambda:GetFunctionConfiguration",
+        "lambda:GetFunctionCodeSigningConfig",
+        "lambda:ListVersionsByFunction",
+        "lambda:ListTags",
+        "lambda:GetPolicy"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-fetcher",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-applier"
+      ]
+    },
+    {
+      "Sid": "ReadBudget",
+      "Effect": "Allow",
+      "Action": [
+        "budgets:ViewBudget",
+        "budgets:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:budgets::${account_id}:budget/secagent-tripwire"
+      ]
+    },
+    {
+      "Sid": "ListLogGroups",
+      "Effect": "Allow",
+      "Action": [
+        "logs:DescribeLogGroups"
+      ],
+      "Resource": [
+        "*"
+      ]
+    },
+    {
+      "Sid": "ReadSetup",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetParameter"
+      ],
+      "Resource": [
+        "arn:aws:ssm:${region}:${account_id}:parameter/secagent/*"
+      ]
+    },
+    {
+      "Sid": "FindState",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::secagent-tfstate-${account_id}"
+      ]
+    },
+    {
+      "Sid": "ReadState",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::secagent-tfstate-${account_id}/terraform.tfstate"
+      ]
+    }
+  ]
+}

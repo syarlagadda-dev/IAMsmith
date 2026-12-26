@@ -85,6 +85,19 @@ def effective(identity: list[dict], boundary: dict | None = None) -> z3.BoolRef:
     return z3.And(allowed, z3.Not(_effect(identity + limits, "Deny")))
 
 
+def never_any(name: str, docs: list[dict], claim: z3.BoolRef) -> Result:
+    """`never` for everything `docs` allow, one Allow statement at a time.
+
+    An allowed request matches at least one Allow, so checking each is equivalent and faster.
+    """
+    denied = _effect(docs, "Deny")
+    for statement in (s for d in docs for s in d["Statement"] if s["Effect"] == "Allow"):
+        result = never(name, z3.And(_applies(statement), z3.Not(denied), claim))
+        if not result.holds:
+            return result
+    return Result(name, True)
+
+
 def never(name: str, claim: z3.BoolRef) -> Result:
     """Holds if no request satisfies `claim`. An undecided solver counts as failure."""
     solver = z3.Solver()
@@ -154,6 +167,9 @@ def prove_all(cat: Catalog, docs: dict[str, dict] | None = None) -> list[Result]
         "baseline": policies.fetcher_baseline(cat, *where),
         "agent": policies.agent(cat, *where),
         "applier": policies.applier(cat, *where),
+        "control": policies.control_boundary(cat, *where),
+        "plan": policies.plan(cat, *where),
+        "deploy": policies.deploy(cat, *where),
         **(docs or {}),
     }
     levels = {rid: r.level for rid, r in cat.resources.items()}
@@ -252,5 +268,72 @@ def prove_all(cat: Catalog, docs: dict[str, dict] | None = None) -> list[Result]
                 z3.Not(condition_var("StringEquals", "iam:PermissionsBoundary", boundary_arn)),
             ),
         ),
+    ]
+
+    # The deployment roles. Their limits must hold even if a hostile change is merged.
+    deployer = [docs["plan"], docs["deploy"]]  # the deploy role has both policies
+    iam_arn = f"arn:aws:iam::{ACCOUNT}"
+    roles = [f"{iam_arn}:role/{cat.prefix}-{r}" for r in ("fetcher", "agent", "applier")]
+    baseline = f"{iam_arn}:policy/{cat.prefix}-fetcher-baseline"
+    control_arn = f"{iam_arn}:policy/{cat.prefix}-control-boundary"
+    read_only = z3.InRe(
+        ACTION,
+        z3.Concat(
+            z3.Union(*[z3.Re(f"{s}:") for s in
+                       ("iam", "dynamodb", "logs", "lambda", "budgets", "ssm", "s3")]),
+            z3.Union(*[z3.Re(verb) for verb in ("get", "list", "describe", "view")]),
+            z3.Star(z3.AllChar(z3.ReSort(z3.StringSort()))),
+        ),
+    )  # fmt: skip
+    contents = _is(
+        ACTION, "dynamodb:getitem", "dynamodb:batchgetitem", "dynamodb:query", "dynamodb:scan",
+        "dynamodb:putitem", "dynamodb:updateitem", "dynamodb:deleteitem", "logs:filterlogevents",
+        "logs:getlogevents", "logs:startquery", "lambda:invokefunction",
+    )  # fmt: skip
+    grants_access = _is(
+        ACTION, "iam:createrole", "iam:putrolepolicy", "iam:attachrolepolicy",
+        "iam:putrolepermissionsboundary",
+    )  # fmt: skip
+
+    def under(arn: str) -> z3.BoolRef:
+        return condition_var("StringEquals", "iam:PermissionsBoundary", arn)
+
+    results += [
+        never(
+            "Agent and applier: no policy, however hostile, can exceed what the two need",
+            z3.And(
+                effective([ANY_POLICY], docs["control"]), z3.Not(z3.Or(agent_spec, applier_spec))
+            ),
+        ),
+        never_any(
+            "Deploy: can change IAM only on this project's three roles and one policy, "
+            "never the boundaries or itself",
+            deployer,
+            z3.And(
+                z3.PrefixOf(z3.StringVal("iam:"), ACTION),
+                z3.Not(read_only),
+                z3.Not(_is(RESOURCE, *roles, baseline)),
+            ),
+        ),
+        never_any(
+            "Deploy: cannot give a role access unless that role is under its own boundary",
+            deployer,
+            z3.And(
+                grants_access,
+                z3.Not(z3.And(_is(RESOURCE, roles[0]), under(boundary_arn))),
+                z3.Not(z3.And(_is(RESOURCE, *roles[1:]), under(control_arn))),
+            ),
+        ),
+        never_any(
+            "Deploy: cannot remove a permissions boundary",
+            deployer,
+            _is(ACTION, "iam:deleterolepermissionsboundary"),
+        ),
+        never_any(
+            "Deploy and plan: cannot read or write table rows, read logs or call functions",
+            deployer,
+            contents,
+        ),
+        never_any("Plan: cannot change anything", [docs["plan"]], z3.Not(read_only)),
     ]
     return results

@@ -1,5 +1,11 @@
 terraform {
   required_version = ">= 1.9"
+  backend "s3" {
+    # The bucket is named after the account, so it is passed in: -backend-config="bucket=..."
+    key          = "terraform.tfstate"
+    region       = "us-east-1"
+    use_lockfile = true
+  }
   required_providers {
     aws     = { source = "hashicorp/aws", version = "~> 6.0" }
     archive = { source = "hashicorp/archive", version = "~> 2.7" }
@@ -12,11 +18,26 @@ provider "aws" {
 
 data "aws_caller_identity" "current" {}
 
+# Stored by bootstrap.sh, so neither has to live in this public repository.
+data "aws_ssm_parameter" "approver_public_key" {
+  name = "/${local.prefix}/approver-public-key"
+}
+
+data "aws_ssm_parameter" "alert_email" {
+  name = "/${local.prefix}/alert-email"
+}
+
 locals {
   account_id = data.aws_caller_identity.current.account_id
   catalog    = jsondecode(file("${path.module}/../src/secagent/catalog.json"))
   prefix     = local.catalog.prefix
   vars       = { account_id = local.account_id, region = var.region }
+
+  # Created by bootstrap.sh. The deploy role can use these but not edit them.
+  boundary = {
+    for b in ["fetcher", "control"] :
+    b => "arn:aws:iam::${local.account_id}:policy/${local.prefix}-${b}-boundary"
+  }
 
   # Rendered by `secagent render` from the same code the proofs run on.
   policy = {
@@ -89,19 +110,16 @@ data "aws_iam_policy_document" "lambda_trust" {
   }
 }
 
+# Anyone in this account whose own permissions include sts:AssumeRole on this role.
+# AWS does not let the root user assume roles.
 data "aws_iam_policy_document" "operator_trust" {
   statement {
     actions = ["sts:AssumeRole"]
     principals {
       type        = "AWS"
-      identifiers = [var.operator_arn]
+      identifiers = ["arn:aws:iam::${local.account_id}:root"]
     }
   }
-}
-
-resource "aws_iam_policy" "boundary" {
-  name   = "${local.prefix}-fetcher-boundary"
-  policy = local.policy["fetcher_boundary"]
 }
 
 resource "aws_iam_policy" "fetcher_baseline" {
@@ -113,7 +131,7 @@ resource "aws_iam_policy" "fetcher_baseline" {
 resource "aws_iam_role" "fetcher" {
   name                 = "${local.prefix}-fetcher"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
-  permissions_boundary = aws_iam_policy.boundary.arn
+  permissions_boundary = local.boundary.fetcher
 }
 
 resource "aws_iam_role_policy_attachment" "fetcher_baseline" {
@@ -122,8 +140,9 @@ resource "aws_iam_role_policy_attachment" "fetcher_baseline" {
 }
 
 resource "aws_iam_role" "agent" {
-  name               = "${local.prefix}-agent"
-  assume_role_policy = data.aws_iam_policy_document.operator_trust.json
+  name                 = "${local.prefix}-agent"
+  assume_role_policy   = data.aws_iam_policy_document.operator_trust.json
+  permissions_boundary = local.boundary.control
 }
 
 resource "aws_iam_role_policy" "agent" {
@@ -133,8 +152,9 @@ resource "aws_iam_role_policy" "agent" {
 }
 
 resource "aws_iam_role" "applier" {
-  name               = "${local.prefix}-applier"
-  assume_role_policy = data.aws_iam_policy_document.lambda_trust.json
+  name                 = "${local.prefix}-applier"
+  assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
+  permissions_boundary = local.boundary.control
 }
 
 resource "aws_iam_role_policy" "applier" {
@@ -156,7 +176,7 @@ resource "aws_lambda_function" "this" {
     fetcher = { role = aws_iam_role.fetcher.arn, env = {} }
     applier = {
       role = aws_iam_role.applier.arn
-      env  = { ACCOUNT_ID = local.account_id, APPROVER_PUBLIC_KEY = var.approver_public_key }
+      env  = { ACCOUNT_ID = local.account_id, APPROVER_PUBLIC_KEY = data.aws_ssm_parameter.approver_public_key.value }
     }
   }
   function_name    = "${local.prefix}-${each.key}"
@@ -192,6 +212,6 @@ resource "aws_budgets_budget" "tripwire" {
     threshold                  = 1
     threshold_type             = "PERCENTAGE"
     notification_type          = "ACTUAL"
-    subscriber_email_addresses = [var.alert_email]
+    subscriber_email_addresses = [data.aws_ssm_parameter.alert_email.value]
   }
 }

@@ -1,0 +1,185 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "BuildFetcherRole",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:PutRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:PutRolePermissionsBoundary"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-fetcher"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-fetcher-boundary"
+        }
+      }
+    },
+    {
+      "Sid": "BuildControlRoles",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:PutRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:PutRolePermissionsBoundary"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-agent",
+        "arn:aws:iam::${account_id}:role/secagent-applier"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-control-boundary"
+        }
+      }
+    },
+    {
+      "Sid": "MaintainRoles",
+      "Effect": "Allow",
+      "Action": [
+        "iam:DeleteRole",
+        "iam:DeleteRolePolicy",
+        "iam:DetachRolePolicy",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:UpdateRole",
+        "iam:TagRole",
+        "iam:UntagRole"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-fetcher",
+        "arn:aws:iam::${account_id}:role/secagent-agent",
+        "arn:aws:iam::${account_id}:role/secagent-applier"
+      ]
+    },
+    {
+      "Sid": "MaintainBaselinePolicy",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreatePolicy",
+        "iam:DeletePolicy",
+        "iam:CreatePolicyVersion",
+        "iam:DeletePolicyVersion",
+        "iam:TagPolicy",
+        "iam:UntagPolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:policy/secagent-fetcher-baseline"
+      ]
+    },
+    {
+      "Sid": "PassRolesToLambda",
+      "Effect": "Allow",
+      "Action": [
+        "iam:PassRole"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-fetcher",
+        "arn:aws:iam::${account_id}:role/secagent-applier"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "lambda.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "MaintainTables",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:CreateTable",
+        "dynamodb:UpdateTable",
+        "dynamodb:DeleteTable",
+        "dynamodb:TagResource",
+        "dynamodb:UntagResource",
+        "dynamodb:PutResourcePolicy",
+        "dynamodb:DeleteResourcePolicy"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-orders",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-payroll",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-products"
+      ]
+    },
+    {
+      "Sid": "MaintainLogGroups",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:DeleteLogGroup",
+        "logs:PutRetentionPolicy",
+        "logs:TagResource",
+        "logs:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-fetcher",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-fetcher:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/orders",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/orders:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/payroll",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/payroll:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/products",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/products:*"
+      ]
+    },
+    {
+      "Sid": "MaintainFunctions",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:CreateFunction",
+        "lambda:UpdateFunctionCode",
+        "lambda:UpdateFunctionConfiguration",
+        "lambda:DeleteFunction",
+        "lambda:TagResource",
+        "lambda:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-fetcher",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-applier"
+      ]
+    },
+    {
+      "Sid": "MaintainBudget",
+      "Effect": "Allow",
+      "Action": [
+        "budgets:ModifyBudget",
+        "budgets:TagResource",
+        "budgets:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:budgets::${account_id}:budget/secagent-tripwire"
+      ]
+    },
+    {
+      "Sid": "WriteState",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::secagent-tfstate-${account_id}/terraform.tfstate",
+        "arn:aws:s3:::secagent-tfstate-${account_id}/terraform.tfstate.tflock"
+      ]
+    },
+    {
+      "Sid": "ReleaseLock",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:DeleteObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::secagent-tfstate-${account_id}/terraform.tfstate.tflock"
+      ]
+    }
+  ]
+}

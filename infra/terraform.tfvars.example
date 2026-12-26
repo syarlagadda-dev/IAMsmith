@@ -1,3 +1,0 @@
-operator_arn        = "arn:aws:iam::123456789012:user/you"
-approver_public_key = "paste the output of: secagent keygen"
-alert_email         = "you@example.com"

@@ -91,6 +91,7 @@ class OllamaPlanner:
         body = {
             "model": self.model,
             "stream": False,
+            "think": False,
             "format": self.schema,
             "options": {"temperature": 0, "seed": 7},
             "messages": [

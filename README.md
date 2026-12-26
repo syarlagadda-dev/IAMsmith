@@ -44,8 +44,8 @@ uv run pytest
 
 **Clearance.** [`catalog.json`](src/secagent/catalog.json) gives every table a level and gives the
 fetcher and the agent a clearance. A grant can never exceed the lower of the two. By default both
-are `internal`, so `payroll` (`restricted`) is out of reach. Raising clearance is a human edit and
-a Terraform apply. The agent has no path to it.
+are `internal`, so `payroll` (`restricted`) is out of reach. Raising clearance takes a human running
+the setup script again in AWS. Neither the agent nor the deployment pipeline has a path to it.
 
 **Observability.** Every agent step goes to its own CloudWatch log group. Every change is written
 to a hash-chained ledger along with your signature. `secagent audit` re-checks the ledger, compares
@@ -59,7 +59,8 @@ that lets the fetcher exceed its clearance? It also checks all 32 sets of grants
 and shows that each gives exactly the approved access.
 
 The tests weaken policies on purpose to confirm the proofs then fail, and run the proofs for all
-nine clearance combinations. Terraform deploys the output of the same code the proofs run on.
+nine clearance combinations. AWS gets the output of the same code the proofs run on. The deployment
+roles are proved too: they cannot edit a boundary, read data or grant access outside one.
 
 The proofs cover how IAM matches allows, denies, boundaries and conditions, as modelled in
 [`prove.py`](src/secagent/prove.py). They do not cover trust policies, AWS bugs, or whether you
@@ -81,8 +82,8 @@ in scope. Only the human can catch that kind, which is why the approval screen s
 change first and labels the model's explanation as untrusted.
 
 To score a real model, install [Ollama](https://ollama.com), pull a model, and run
-`uv run secagent eval --planner ollama --model qwen3:4b --observe raw`. No real model has been
-scored yet.
+`uv run secagent eval --planner ollama --model qwen3:4b --observe raw`. The
+[model-eval workflow](.github/workflows/model-eval.yml) does the same on GitHub's runners.
 
 ## Why permissions sit on the Lambda role
 
@@ -97,26 +98,45 @@ explicitly, and `payroll` has its own Deny. Nothing the agent or applier can do 
 
 ## Deploy to AWS
 
-You need an account on the **paid** plan. It costs nothing by itself, while accounts on the free plan
-are suspended after six months or when credits run out. Use your own AWS sign-in on your own machine.
+`main` is the deployed branch. No AWS credentials are stored anywhere.
 
-```bash
-uv run secagent keygen               # creates your approval key, prints the public half
-scripts/build_lambda.sh
-cd infra && cp terraform.tfvars.example terraform.tfvars   # fill it in
-terraform init && terraform apply && cd ..
-
-uv run secagent verify-live
-uv run secagent propose --task "The fetcher cannot read orders" --scope table:orders
-uv run secagent approve proposals/<id>.json
-uv run secagent audit --public-key <your public key>
+```
+pull request -> plan (read-only role) -> merge to main -> you approve the run -> apply
 ```
 
-Terraform creates every resource. The one thing it leaves alone is the inline policy on the fetcher
-that holds approved grants, so a later `terraform apply` does not undo them. State is kept locally
-and git ignores it, along with your `.tfvars` file and approval key. Back the state up yourself.
+GitHub Actions gives each run a signed token that says which repository, branch and environment it
+belongs to. AWS checks it and returns credentials that last an hour. The deploy role accepts only
+runs on `main` in the `production` environment, so a pull request or another branch is refused by
+AWS even if it edits the workflow.
 
-After editing `catalog.json`, run `secagent render`, rebuild and apply again.
+**One-time setup**, on an account on the **paid** plan. That plan costs nothing by itself, while
+accounts on the free plan are suspended after six months or when credits run out. Read
+[`bootstrap.sh`](infra/bootstrap.sh), then in [CloudShell](https://console.aws.amazon.com/cloudshell/home?region=us-east-1):
+
+```bash
+git clone https://github.com/syarlagadda-dev/Security-Agent.git
+bash Security-Agent/infra/bootstrap.sh
+```
+
+It finishes by listing two GitHub settings to make. The script creates the few things the pipeline
+must not control: the trust with GitHub, the permissions boundaries, the state bucket and your
+approval key. Terraform creates everything else.
+
+Terraform leaves one thing alone, the inline policy that holds approved grants, so a later deploy
+does not undo them. After editing a clearance or table in `catalog.json`, run `secagent render`,
+run the setup script again, then merge.
+
+**Using it**, from CloudShell or any machine with your AWS sign-in (not the root user, which AWS does
+not allow to assume roles):
+
+```bash
+uv run --no-dev secagent verify-live
+uv run --no-dev secagent propose --planner rule --task "The fetcher cannot read orders" --scope table:orders
+uv run --no-dev secagent approve proposals/<id>.json
+uv run --no-dev secagent audit --public-key <your public key>
+```
+
+`--planner rule` uses no model. Leave it out to use a local Ollama model.
 
 ### Cost
 
@@ -129,9 +149,12 @@ Designed to stay at $0 a month in an account that is not using these allowances 
 | CloudWatch Logs | a few MB, kept 30 days | 5 GB |
 | CloudTrail | event history | 90 days of management events |
 | IAM and its simulator | roles, policies | no charge |
+| Parameter Store | 2 standard parameters | no charge |
+| GitHub Actions | tests and deploys | free for public repositories |
 | The model | Ollama on your machine | no charge |
 
-AWS can change these terms, so Terraform also creates a budget that emails you once spending passes
+The exception is the S3 bucket for Terraform state, which has no permanent free allowance. It holds a
+few small files, so it should round to zero. AWS can change these terms, so Terraform also creates a budget that emails you once spending passes
 one cent. Things left out because they cost money: customer-managed KMS keys, CloudTrail data
 events, IAM Access Analyzer custom checks and Bedrock. DynamoDB does not write access logs to
 CloudWatch itself, so the fetcher logs each attempt to a log group per table.
@@ -141,6 +164,8 @@ CloudWatch itself, so the fetcher logs each attempt to a log group per table.
 - A malicious change inside the task's own scope reaches you. Read the change, not the explanation.
 - The agent runs on your machine, so malware there could show you a false screen. The signing key is
   encrypted with a passphrase, and the applier and boundary still limit the damage.
+- Whoever can merge to `main` and approve the run controls the code that is deployed, including the
+  applier. The boundaries still cap what that code can reach.
 - An AWS administrator can change anything. `audit` is there to make that visible.
 - The applier's role can write to the ledger table, so a hijacked applier could damage history. It
   could not forge an approval, because each entry carries a signature it cannot produce.

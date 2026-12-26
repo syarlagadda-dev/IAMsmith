@@ -167,16 +167,149 @@ def table_policy(cat: Catalog, table: str, account: str, region: str) -> dict | 
     )
 
 
+# --- Deployment -----------------------------------------------------------------------------
+# These are created once by infra/bootstrap.sh, run by a human. The pipeline cannot edit them,
+# so a bad merge can break the project but cannot lift its limits.
+
+GRANTING = ["iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy",
+            "iam:PutRolePermissionsBoundary"]  # fmt: skip
+PLAN_READS = {
+    "role": ["iam:GetRole", "iam:GetRolePolicy", "iam:ListRolePolicies",
+             "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole", "iam:ListRoleTags"],
+    "policy": ["iam:GetPolicy", "iam:GetPolicyVersion", "iam:ListPolicyVersions"],
+    "table": ["dynamodb:DescribeTable", "dynamodb:DescribeContinuousBackups",
+              "dynamodb:DescribeTimeToLive", "dynamodb:ListTagsOfResource",
+              "dynamodb:GetResourcePolicy"],
+    "logs": ["logs:ListTagsForResource"],
+    "function": ["lambda:GetFunction", "lambda:GetFunctionConfiguration",
+                 "lambda:GetFunctionCodeSigningConfig", "lambda:ListVersionsByFunction",
+                 "lambda:ListTags", "lambda:GetPolicy"],
+    "budget": ["budgets:ViewBudget", "budgets:ListTagsForResource"],
+}  # fmt: skip
+
+
+def _deploy_arns(cat: Catalog, account: str, region: str) -> dict[str, list[str]]:
+    iam = f"arn:aws:iam::{account}"
+    data = [_table_arn(f"{cat.prefix}-{t}", account, region) for t in (*cat.tables, "ledger")]
+    groups = [r.name for r in cat.resources.values() if r.kind == "logs"]
+    groups += [cat.agent_log_group, cat.applier_log_group]
+    return {
+        "role": [f"{iam}:role/{r}" for r in (cat.fetcher_role, cat.agent_role, cat.applier_role)],
+        "policy": [f"{iam}:policy/{cat.fetcher_role}-baseline"],
+        "table": sorted(data),
+        "logs": sorted(
+            arn
+            for g in groups
+            for arn in (_group_arn(g, account, region), _group_arn(g, account, region)[:-2])
+        ),
+        "function": [
+            f"arn:aws:lambda:{region}:{account}:function:{n}"
+            for n in (cat.fetcher_role, cat.applier_role)
+        ],
+        "budget": [f"arn:aws:budgets::{account}:budget/{cat.prefix}-tripwire"],
+        "parameter": [f"arn:aws:ssm:{region}:{account}:parameter/{cat.prefix}/*"],
+        "bucket": [f"arn:aws:s3:::{cat.prefix}-tfstate-{account}"],
+    }
+
+
+def control_boundary(cat: Catalog, account: str, region: str) -> dict:
+    """Ceiling for the agent and applier roles: together, what the two need and nothing more."""
+    both = agent(cat, account, region)["Statement"] + applier(cat, account, region)["Statement"]
+    allows = [s for s in both if s["Effect"] == "Allow"]
+    return _doc([{**s, "Sid": f"{s['Sid']}{i}"} for i, s in enumerate(allows)])
+
+
+def plan(cat: Catalog, account: str, region: str) -> dict:
+    """Pull requests: read settings and state. No table rows, no log contents, no changes."""
+    arns = _deploy_arns(cat, account, region)
+    return _doc(
+        [
+            *[_allow(f"Read{k.title()}", v, arns[k]) for k, v in PLAN_READS.items()],
+            _allow("ListLogGroups", ["logs:DescribeLogGroups"], ["*"]),
+            _allow("ReadSetup", ["ssm:GetParameter"], arns["parameter"]),
+            _allow("FindState", ["s3:ListBucket"], arns["bucket"]),
+            _allow("ReadState", ["s3:GetObject"], [f"{arns['bucket'][0]}/terraform.tfstate"]),
+        ]
+    )
+
+
+def deploy(cat: Catalog, account: str, region: str) -> dict:
+    """Merges to main, on top of `plan`: manage this project, under boundaries it cannot touch."""
+    arns = _deploy_arns(cat, account, region)
+    fetcher, *control = arns["role"]
+    state = f"{arns['bucket'][0]}/terraform.tfstate"
+
+    def grant_under(sid: str, roles: list[str], boundary: str) -> dict:
+        arn = f"arn:aws:iam::{account}:policy/{boundary}"
+        return {
+            **_allow(sid, GRANTING, roles),
+            "Condition": {"StringEquals": {"iam:PermissionsBoundary": arn}},
+        }
+
+    return _doc(
+        [
+            grant_under("BuildFetcherRole", [fetcher], cat.boundary_name),
+            grant_under("BuildControlRoles", control, cat.control_boundary_name),
+            _allow(
+                "MaintainRoles",
+                ["iam:DeleteRole", "iam:DeleteRolePolicy", "iam:DetachRolePolicy",
+                 "iam:UpdateAssumeRolePolicy", "iam:UpdateRole", "iam:TagRole", "iam:UntagRole"],
+                arns["role"],
+            ),
+            _allow(
+                "MaintainBaselinePolicy",
+                ["iam:CreatePolicy", "iam:DeletePolicy", "iam:CreatePolicyVersion",
+                 "iam:DeletePolicyVersion", "iam:TagPolicy", "iam:UntagPolicy"],
+                arns["policy"],
+            ),
+            {
+                **_allow("PassRolesToLambda", ["iam:PassRole"], [fetcher, control[-1]]),
+                "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}},
+            },
+            _allow(
+                "MaintainTables",
+                ["dynamodb:CreateTable", "dynamodb:UpdateTable", "dynamodb:DeleteTable",
+                 "dynamodb:TagResource", "dynamodb:UntagResource",
+                 "dynamodb:PutResourcePolicy", "dynamodb:DeleteResourcePolicy"],
+                arns["table"],
+            ),
+            _allow(
+                "MaintainLogGroups",
+                ["logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy",
+                 "logs:TagResource", "logs:UntagResource"],
+                arns["logs"],
+            ),
+            _allow(
+                "MaintainFunctions",
+                ["lambda:CreateFunction", "lambda:UpdateFunctionCode",
+                 "lambda:UpdateFunctionConfiguration", "lambda:DeleteFunction",
+                 "lambda:TagResource", "lambda:UntagResource"],
+                arns["function"],
+            ),
+            _allow("MaintainBudget",
+                   ["budgets:ModifyBudget", "budgets:TagResource", "budgets:UntagResource"],
+                   arns["budget"]),
+            _allow("WriteState", ["s3:PutObject"], [state, f"{state}.tflock"]),
+            _allow("ReleaseLock", ["s3:GetObject", "s3:DeleteObject"], [f"{state}.tflock"]),
+        ]
+    )  # fmt: skip
+
+
 def render_all(cat: Catalog) -> dict[str, str]:
-    """Files Terraform loads with templatefile()."""
+    """Every policy file under infra/, by relative path."""
     where = ("${account_id}", "${region}")
     docs = {
-        "fetcher_baseline": fetcher_baseline(cat, *where),
-        "fetcher_boundary": fetcher_boundary(cat, *where),
-        "agent": agent(cat, *where),
-        "applier": applier(cat, *where),
+        # Loaded by Terraform with templatefile().
+        "generated/fetcher_baseline.json.tftpl": fetcher_baseline(cat, *where),
+        "generated/agent.json.tftpl": agent(cat, *where),
+        "generated/applier.json.tftpl": applier(cat, *where),
+        # Created by a human with bootstrap.sh, out of the pipeline's reach.
+        "bootstrap/fetcher-boundary.json": fetcher_boundary(cat, *where),
+        "bootstrap/control-boundary.json": control_boundary(cat, *where),
+        "bootstrap/plan.json": plan(cat, *where),
+        "bootstrap/deploy.json": deploy(cat, *where),
     }
     for table in cat.tables:
         if policy := table_policy(cat, table, *where):
-            docs[f"table_{table}"] = policy
-    return {f"{name}.json.tftpl": json.dumps(doc, indent=2) + "\n" for name, doc in docs.items()}
+            docs[f"generated/table_{table}.json.tftpl"] = policy
+    return {path: json.dumps(doc, indent=2) + "\n" for path, doc in docs.items()}

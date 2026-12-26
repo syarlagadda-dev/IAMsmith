@@ -1,7 +1,7 @@
 """The human-owned source of truth: what exists, how sensitive it is, who is cleared for it.
 
 Nothing the agent does can change this file's effect. A clearance change means editing
-catalog.json, re-running `secagent render` and applying Terraform.
+catalog.json, running `secagent render` and re-running infra/bootstrap.sh by hand.
 """
 
 from __future__ import annotations
@@ -66,6 +66,10 @@ class Catalog:
     @property
     def boundary_name(self) -> str:
         return f"{self.prefix}-fetcher-boundary"
+
+    @property
+    def control_boundary_name(self) -> str:
+        return f"{self.prefix}-control-boundary"
 
     @property
     def ledger_table(self) -> str:

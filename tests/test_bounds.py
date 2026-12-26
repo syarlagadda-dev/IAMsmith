@@ -28,7 +28,7 @@ def test_bounds_hold_for_every_clearance_setting(fetcher, agent):
 def broken(cat, name, edit):
     doc = copy.deepcopy(getattr(policies, name)(cat, *WHERE))
     edit(doc["Statement"])
-    key = {"fetcher_boundary": "boundary"}.get(name, name)
+    key = {"fetcher_boundary": "boundary", "control_boundary": "control"}.get(name, name)
     return [r for r in prove.prove_all(cat, {key: doc}) if not r.holds]
 
 
@@ -50,6 +50,12 @@ def allow(action, resource):
         ("applier", allow("iam:DeleteRolePermissionsBoundary", "*")),
         ("fetcher_boundary", drop_denies),
         ("fetcher_boundary", lambda s: s[0].update(Action="dynamodb:*")),
+        ("control_boundary", allow("dynamodb:Scan", "*")),
+        ("plan", allow("s3:PutObject", "*")),
+        ("deploy", allow("dynamodb:Scan", "*")),
+        ("deploy", allow("iam:CreatePolicyVersion", "*")),
+        ("deploy", allow("iam:DeleteRolePermissionsBoundary", "*")),
+        ("deploy", lambda s: [x.pop("Condition") for x in s if x["Sid"] == "BuildControlRoles"]),
     ],
 )  # fmt: skip
 def test_a_weakened_policy_fails_with_a_counterexample(cat, name, edit):
@@ -81,5 +87,13 @@ def test_evaluator_refuses_what_it_does_not_understand():
 
 
 def test_committed_templates_match_the_compiler(cat):
-    folder = Path(__file__).parent.parent / "infra" / "generated"
-    assert {f.name: f.read_text() for f in folder.iterdir()} == policies.render_all(cat)
+    infra = Path(__file__).parent.parent / "infra"
+    found = [*infra.glob("generated/*"), *infra.glob("bootstrap/*.json")]
+    assert {str(f.relative_to(infra)): f.read_text() for f in found} == policies.render_all(cat)
+
+
+def test_policies_fit_in_iam(cat):
+    """AWS counts characters without whitespace: 6,144 for managed policies."""
+    for path, text in policies.render_all(cat).items():
+        text = text.replace("${account_id}", "1" * 12).replace("${region}", "ap-southeast-2")
+        assert len(json.dumps(json.loads(text), separators=(",", ":"))) <= 6144, path

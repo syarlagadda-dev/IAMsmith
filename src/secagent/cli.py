@@ -23,7 +23,7 @@ from .planner import GulliblePlanner, OllamaPlanner, RulePlanner
 from .proposal import Proposal, Rejected, check, sign
 
 KEY_PATH = Path.home() / ".secagent" / "approver.pem"
-GENERATED = Path("infra/generated")
+INFRA = Path("infra")
 
 
 def public_hex(key: Ed25519PrivateKey) -> str:
@@ -80,14 +80,14 @@ def _planner(args, cat: Catalog):
 
 
 def cmd_render(_args, cat: Catalog) -> int:
-    GENERATED.mkdir(parents=True, exist_ok=True)
     wanted = policies.render_all(cat)
-    for stale in GENERATED.glob("*.json.tftpl"):
-        if stale.name not in wanted:
+    for stale in [*INFRA.glob("generated/*.json.tftpl"), *INFRA.glob("bootstrap/*.json")]:
+        if str(stale.relative_to(INFRA)) not in wanted:
             stale.unlink()
     for name, text in wanted.items():
-        (GENERATED / name).write_text(text)
-    print(f"Wrote {len(wanted)} policy templates to {GENERATED}/")
+        (INFRA / name).parent.mkdir(parents=True, exist_ok=True)
+        (INFRA / name).write_text(text)
+    print(f"Wrote {len(wanted)} policy files under {INFRA}/")
     return 0
 
 
@@ -213,7 +213,7 @@ def cmd_verify_live(_args, cat: Catalog) -> int:
     fetcher_docs = [policies.fetcher_baseline(cat, *where), *([grant_doc] if grant_doc else [])]
     roles = {
         cat.fetcher_role: (fetcher_docs, policies.fetcher_boundary(cat, *where)),
-        cat.agent_role: ([policies.agent(cat, *where)], None),
+        cat.agent_role: ([policies.agent(cat, *where)], policies.control_boundary(cat, *where)),
     }
     log_actions = ["logs:FilterLogEvents", "logs:PutLogEvents", "logs:DeleteLogGroup"]
     table_actions = [f"dynamodb:{a}" for a in ("GetItem", "Query", "Scan", "PutItem")]
@@ -254,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
     add("prove", cmd_prove, "prove the permission bounds with Z3")
     planner_options(add("eval", cmd_eval, "plant injections and score them locally"),
                     ["gullible", "rule", "ollama"])  # fmt: skip
-    add("render", cmd_render, "write policy templates for Terraform")
+    add("render", cmd_render, "write the policy files under infra/")
     add("keygen", cmd_keygen, "create your approval key")
     propose = add("propose", cmd_propose, "run the agent against AWS")
     planner_options(propose, ["ollama", "rule"])

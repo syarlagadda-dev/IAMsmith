@@ -53,11 +53,14 @@ class World(AbstractContextManager):
             return created["Policy"]["Arn"]
 
         boundary = managed(cat.boundary_name, policies.fetcher_boundary(cat, *where))
+        control = managed(cat.control_boundary_name, policies.control_boundary(cat, *where))
         for role, suffix, document, extra in (
             (cat.fetcher_role, "baseline", policies.fetcher_baseline(cat, *where),
              {"PermissionsBoundary": boundary}),
-            (cat.agent_role, "policy", policies.agent(cat, *where), {}),
-            (cat.applier_role, "policy", policies.applier(cat, *where), {}),
+            (cat.agent_role, "policy", policies.agent(cat, *where),
+             {"PermissionsBoundary": control}),
+            (cat.applier_role, "policy", policies.applier(cat, *where),
+             {"PermissionsBoundary": control}),
         ):  # fmt: skip
             self.iam.create_role(RoleName=role, AssumeRolePolicyDocument="{}", **extra)
             self.iam.attach_role_policy(
