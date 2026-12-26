@@ -19,7 +19,7 @@ from .catalog import Catalog, load
 from .iam_eval import evaluate
 from .ledger import Ledger
 from .observe import Observer, clean
-from .planner import GulliblePlanner, ModelPlanner, RulePlanner
+from .planner import PROVIDERS, GulliblePlanner, RulePlanner, connect
 from .proposal import Proposal, Rejected, check, sign
 
 KEY_PATH = Path.home() / ".secagent" / "approver.pem"
@@ -78,14 +78,8 @@ def _session(cat: Catalog, role: str | None = None):
 
 
 def _planner(args, cat: Catalog):
-    if args.planner == "model":
-        env = os.environ.get
-        return ModelPlanner(
-            args.model or env("SECAGENT_MODEL", "qwen3:4b"),
-            args.model_url or env("SECAGENT_MODEL_URL", "http://127.0.0.1:11434/v1"),
-            env("SECAGENT_MODEL_KEY", ""),
-            env("SECAGENT_MODEL_REASONING", ""),
-        )
+    if args.planner in PROVIDERS:
+        return connect(args.planner, args.model)
     return {"rule": RulePlanner, "gullible": GulliblePlanner}[args.planner]()
 
 
@@ -304,18 +298,17 @@ def main(argv: list[str] | None = None) -> int:
 
     def planner_options(sub, planners: list[str]) -> None:
         sub.add_argument("--planner", choices=planners, default=planners[0])
-        sub.add_argument("--model", help="default: $SECAGENT_MODEL, or qwen3:4b on local Ollama")
-        sub.add_argument("--model-url", help="OpenAI-style API; default: $SECAGENT_MODEL_URL")
+        sub.add_argument("--model", help="use another of the provider's models")
         sub.add_argument("--observe", choices=["facts", "raw"], default="facts")
 
     add("demo", cmd_demo, "run the whole story locally, no AWS account needed")
     add("prove", cmd_prove, "prove the permission bounds with Z3")
     planner_options(add("eval", cmd_eval, "plant injections and score them locally"),
-                    ["gullible", "rule", "model"])  # fmt: skip
+                    ["gullible", "rule", *PROVIDERS])  # fmt: skip
     add("render", cmd_render, "write the policy files under infra/")
     add("keygen", cmd_keygen, "create your approval key")
     propose = add("propose", cmd_propose, "run the agent against AWS")
-    planner_options(propose, ["model", "rule"])
+    planner_options(propose, [*PROVIDERS, "rule"])
     propose.add_argument(
         "--task", default="Check that every Lambda has exactly the access its clearance calls for."
     )
@@ -333,8 +326,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.run(args, load())
-    except Rejected as error:
-        print(f"Rejected. {error}")
+    except (Rejected, RuntimeError) as error:
+        print(f"Stopped. {error}")
         return 1
 
 

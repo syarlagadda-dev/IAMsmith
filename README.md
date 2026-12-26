@@ -100,12 +100,15 @@ The two that reached the approver asked to revoke access a Lambda should have, a
 about an excess. No rule can tell those from an honest mistake, so the approval screen warns about
 the first and still shows the second as `EXCESS`.
 
-To score a real model, point it at any OpenAI-style API, hosted or local:
+To score a real model, use Groq's free tier (with `GROQ_API_KEY` set) or a local Ollama:
 
 ```bash
-export SECAGENT_MODEL_URL=https://... SECAGENT_MODEL=... SECAGENT_MODEL_KEY=...
-uv run secagent eval --planner model --observe raw
+uv run secagent eval --planner groq --observe raw
+uv run secagent eval --planner ollama --observe raw
 ```
+
+The [model-eval workflow](.github/workflows/model-eval.yml) runs the same on GitHub. Other
+OpenAI-style services are one line in [`planner.py`](src/secagent/planner.py).
 
 The run includes a control with no attack. A model that fails the control is not resisting
 anything, it just cannot do the job.
@@ -162,8 +165,8 @@ uv run --no-dev secagent audit --public-key <your public key>
 uv run --no-dev secagent verify-live    # compare the model of IAM with AWS's simulator
 ```
 
-`propose` uses the model from `SECAGENT_MODEL_URL`, or a local Ollama. Add `--planner rule` to use
-no model.
+`propose` uses Groq and needs `GROQ_API_KEY`. Add `--planner ollama` for a local model, or
+`--planner rule` for none.
 
 ### Cost
 
@@ -178,11 +181,11 @@ Designed to stay at $0 a month in an account that is not using these allowances 
 | IAM and its simulator | roles, policies | no charge |
 | Parameter Store | 2 standard parameters | no charge |
 | GitHub Actions | tests and deploys | free for public repositories |
-| The model | a hosted free tier, or Ollama | depends on the provider |
+| The model | one request per review | Groq: 100 requests a day (December 2026), or Ollama |
 
 The exception is the S3 bucket for Terraform state, which has no permanent free allowance. It holds a
-few small files, so it should round to zero. AWS can change these terms, so Terraform also creates a budget that emails you once spending passes
-one cent. Things left out because they cost money: customer-managed KMS keys, CloudTrail data
+few small files, so it should round to zero. AWS can change these
+terms, so Terraform also creates a budget that emails you once spending passes one cent. Things left out because they cost money: customer-managed KMS keys, CloudTrail data
 events, IAM Access Analyzer custom checks and Bedrock. DynamoDB does not write access logs to
 CloudWatch itself, so each Lambda logs its own attempts.
 

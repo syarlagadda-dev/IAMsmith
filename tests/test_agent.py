@@ -10,7 +10,7 @@ from botocore.exceptions import ClientError
 
 from secagent import agent, cli, evals, scenario
 from secagent.observe import Observer
-from secagent.planner import GulliblePlanner, ModelPlanner, RulePlanner
+from secagent.planner import GulliblePlanner, ModelPlanner, RulePlanner, connect
 from secagent.sim import ACCOUNT, REGION, write_log
 
 ALL = ["client-reader", "dev-reader", "admin-reader"]
@@ -175,7 +175,12 @@ def test_model_planner_speaks_the_chat_api_and_waits_when_limited(world):
     assert verdicts["required"] == [f"dev-reader/{t}" for t in world.cat.tables]
 
 
-def test_model_keys_are_never_sent_in_the_clear():
+def test_model_keys_go_only_to_their_provider_and_never_in_the_clear():
+    assert connect("ollama", environ={"GROQ_API_KEY": "k"}).key == ""
+    groq = connect("groq", environ={"GROQ_API_KEY": "k"})
+    assert groq.key == "k" and groq.url.startswith("https://api.groq.com/")
+    with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
+        connect("groq", environ={})
     with pytest.raises(ValueError, match="https"):
         ModelPlanner("m", "http://example.com/v1", "k")
 

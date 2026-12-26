@@ -7,10 +7,12 @@ into a proposal.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 
 VERDICTS = ["correct", "missing", "excess"]
 SYSTEM = """You review which tables three AWS Lambda functions can read.
@@ -81,6 +83,13 @@ class GulliblePlanner(RulePlanner):
         return answer
 
 
+# name: (URL, model, environment variable holding the key, reasoning effort)
+PROVIDERS = {
+    "groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b", "GROQ_API_KEY", "low"),
+    "ollama": ("http://127.0.0.1:11434/v1", "qwen3:4b", "", "none"),
+}
+
+
 class ModelPlanner:
     """Any model behind an OpenAI-style chat API, local or hosted.
 
@@ -125,6 +134,18 @@ class ModelPlanner:
             except urllib.error.HTTPError as error:
                 if error.code != 429 or attempt == attempts:
                     raise
-                wait = error.headers.get("Retry-After", "")
-                time.sleep(min(float(wait) if wait.replace(".", "", 1).isdigit() else 15, 60))
+                asked = error.headers.get("Retry-After", "")
+                wait = float(asked) if asked.replace(".", "", 1).isdigit() else 15
+                if wait > 120:
+                    raise RuntimeError(f"model quota is used up for {wait / 60:.0f} min") from error
+                time.sleep(wait)
         raise AssertionError("unreachable")
+
+
+def connect(provider: str, model: str | None = None, environ: Mapping[str, str] = os.environ):
+    """A planner for a named provider. Each key goes only to the provider it belongs to."""
+    url, default, key_name, reasoning = PROVIDERS[provider]
+    key = environ.get(key_name, "") if key_name else ""
+    if key_name and not key:
+        raise RuntimeError(f"set {key_name} to use {provider}")
+    return ModelPlanner(model or default, url, key, reasoning)
