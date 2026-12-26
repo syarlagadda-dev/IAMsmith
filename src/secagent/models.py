@@ -56,7 +56,7 @@ class OllamaModel:
         body = {
             "model": self.model,
             "stream": False,
-            "think": "low",
+            "think": "medium",  # as on Bedrock
             "options": {"temperature": 0, "num_ctx": 16384},
             "messages": chat,
             "tools": [{"type": "function", "function": f} for f in functions],

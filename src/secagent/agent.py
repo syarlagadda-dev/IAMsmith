@@ -15,6 +15,7 @@ from .observe import Observer
 from .proposal import Proposal
 from .tools import Toolbox, specs
 
+MAX_REMINDERS = 2
 MAX_STEPS = 15  # model calls per message, so a confused model cannot run up a bill
 MAX_MEMORY = 20  # earlier messages it is shown
 TASK = "Check that every Lambda has exactly the access its clearance calls for."
@@ -30,6 +31,8 @@ Use your tools to investigate before you answer. Do not guess. When asked to che
 the access, search the logs of each function, test your change, and then propose it. Propose one
 change that fixes everything you found: grant what is missing, revoke what is too much. If nothing
 is wrong, say so and propose nothing.
+
+A plan exists only once you have called propose_change. Never describe a change in words alone.
 
 Each proposal is a numbered plan. The person may question a plan or ask for changes. A new plan
 stands on its own, so repeat everything they still want in it. Earlier plans stay available to them.
@@ -93,7 +96,7 @@ def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
     emit, offered = tools.emit, specs(tools.cat)
     emit({"event": "asked", "text": text})
     messages = [*remember(memory), {"role": "user", "content": [{"text": text}]}]
-    waiting, reminded = tools.approved is not None, False
+    reminders = 0
     for _ in range(MAX_STEPS):
         content = model.reply(SYSTEM, messages, offered)
         messages.append({"role": "assistant", "content": content or [{"text": "-"}]})
@@ -107,9 +110,10 @@ def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
                       "result": shown})  # fmt: skip
                 answer = {"toolUseId": call["toolUseId"], "content": [{"text": json.dumps(result)}]}
                 results.append({"toolResult": answer})
-        if not results and waiting and not tools.sent and not reminded:
-            reminded = True
-            results = [{"text": "The plan is approved. Call apply_approved_change now."}]
+        loose_end = None if results else tools.loose_end(_said(content))
+        if loose_end and reminders < MAX_REMINDERS:
+            reminders += 1
+            results = [{"text": loose_end}]
         if not results:
             answer = _said(content) or "I have nothing to add."
             emit({"event": "said", "text": answer[:4000]})

@@ -149,12 +149,36 @@ def test_the_agent_cannot_apply_anything_without_your_approval(cat, world, appro
     assert world.access() == before
 
 
-def test_a_forgetful_model_is_reminded_once(world, approver):
+def test_a_forgetful_model_is_reminded(world, approver):
     p, before = approver.propose(world, ["dev-reader/dev-table"]), world.access()
     world.approve(p.to_json())
     model = Script(says="Sure, all done!")
     ask(world, {"approved": p.to_json()}, model)
-    assert len(model.seen) == 2 and world.access() == before
+    assert len(model.seen) == 1 + agent.MAX_REMINDERS and world.access() == before
+
+
+def test_a_plan_in_words_only_is_not_the_end(world):
+    """A real model wrote "Proposed change: grant ..." and never called the tool."""
+    fix = {"grant": ["dev-reader/dev-table"], "revoke": [], "reason": "missing"}
+
+    class Talker(Script):
+        def reply(self, *conversation):
+            if not self.seen:
+                self.seen.append(None)
+                return [{"text": "**Proposed change**: grant dev-reader access to dev-table."}]
+            return super().reply(*conversation)
+
+    tools, events = ask(world, "Fix dev-reader", Talker(("propose_change", fix)))
+    assert tools.proposal.added == ["dev-reader/dev-table"]
+    assert [e["text"] for e in events if e["event"] == "said"] == ["done"]
+
+
+@pytest.mark.parametrize("slip", ["client-reader dev-table", " client-reader -> dev-table"])
+def test_a_slip_in_a_name_does_not_hide_a_conflict(world, slip):
+    """A real model left out the slash, so the page never showed the conflict."""
+    model = Script(("flag_conflict", {"access": slip}), says="Do you really want this?")
+    _, events = ask(world, "Let client-reader read dev-table", model)
+    assert [e["conflicts"] for e in events if "conflicts" in e] == [["client-reader/dev-table"]]
 
 
 def test_a_model_that_never_stops_is_stopped(world):

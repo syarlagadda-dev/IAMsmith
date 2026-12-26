@@ -10,6 +10,7 @@ person approved, and the applier looks up that approval itself.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 
@@ -68,6 +69,19 @@ ASK_FIRST = (
 )
 
 
+WORDS_ONLY = (
+    "You have not written a plan or flagged a conflict in this turn, so the person sees no plan and "
+    "no button. If you meant to propose a change, call propose_change now. If their request is above "
+    "a Lambda's clearance, call flag_conflict now. If you meant neither, give your answer again."
+)
+MEANS_CHANGE = re.compile(r"\b(grant|revok|propos|flag|exception)", re.IGNORECASE)
+
+
+def _tidy(name: object) -> object:
+    """Models write "dev-reader dev-table" or "dev-reader -> dev-table" and mean the slash."""
+    return re.sub(r"\s*(?:/|->|→|:|\s)\s*", "/", name.strip()) if isinstance(name, str) else name
+
+
 class ToolError(Exception):
     """Told to the model, so it can correct itself."""
 
@@ -95,6 +109,10 @@ class Toolbox:
                 raise ToolError("no such tool")
             if not isinstance(arguments, dict) or not all(isinstance(k, str) for k in arguments):
                 raise ToolError("arguments must be an object")
+            for key in {"access", "grant", "revoke"} & set(arguments):
+                value = arguments[key]
+                tidied = [_tidy(v) for v in value] if isinstance(value, list) else _tidy(value)
+                arguments = {**arguments, key: tidied}
             try:
                 return tools[name](**arguments)
             except TypeError as error:
@@ -113,6 +131,13 @@ class Toolbox:
             )
         except ToolError as error:
             return {"error": str(error)}
+
+    def loose_end(self, said: str) -> str | None:
+        """What to tell a model that is about to stop having only talked about doing something."""
+        if self.approved is not None:
+            return "The plan is approved. Call apply_approved_change now."
+        done = self.proposal or self.sent or (self.asks_first and self.conflict)
+        return WORDS_ONLY if not done and MEANS_CHANGE.search(said) else None
 
     def _explain(self, name: str) -> dict:
         reader, table = name.split("/")
@@ -135,13 +160,14 @@ class Toolbox:
                 }
                 for number, p in enumerate(self.plans, 1)
             ],
-            "rule": "a Lambda should read a table exactly when its clearance >= the table's level, "
+            "rule": "a Lambda should read a table exactly when it is cleared, "
             "except where the person has allowed an exception, which is right as it is",
             "access": [
                 {
                     "access": f"{reader}/{table}",
                     "clearance": min(cat.readers[reader], cat.agent_clearance),
                     "level": level,
+                    "cleared": cat.cleared(f"{reader}/{table}"),
                     "can_read": f"{reader}/{table}" in granted,
                     "exception": f"{reader}/{table}" in exceptions,
                 }
