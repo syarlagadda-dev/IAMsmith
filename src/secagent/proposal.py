@@ -1,4 +1,4 @@
-"""Proposals, the guard that vets them, and human approval by Ed25519 signature."""
+"""Proposals, the guard that vets them, and human approval by passkey."""
 
 from __future__ import annotations
 
@@ -8,13 +8,11 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-
 from .catalog import Catalog
+from .passkey import NotApproved, Passkey
 
 TTL_SECONDS = 3600
-_DOMAIN = b"secagent-approval-v2\n"
+_DOMAIN = b"secagent-approval-v3\n"  # so a sign-in can never pass as an approval
 
 
 class Rejected(Exception):
@@ -36,6 +34,11 @@ class Proposal:
     created_at: int
     expires_at: int
     reason: str  # model-written, untrusted, shown to the human as such
+
+    @property
+    def statement(self) -> bytes:
+        """What the person signs."""
+        return _DOMAIN + self.to_json().encode()
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
@@ -99,13 +102,10 @@ def check(
         raise Rejected("expired", "approval window has passed")
 
 
-def sign(p: Proposal, key: Ed25519PrivateKey) -> str:
-    return key.sign(_DOMAIN + p.to_json().encode()).hex()
-
-
-def verify(p: Proposal, signature: str, public_key_hex: str) -> None:
+def verify(p: Proposal, signature: str, key: Passkey | None) -> None:
+    if key is None:
+        raise Rejected("no_passkey", "no passkey has been set up")
     try:
-        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
-        key.verify(bytes.fromhex(signature), _DOMAIN + p.to_json().encode())
-    except (InvalidSignature, ValueError, TypeError) as error:
-        raise Rejected("bad_signature", "not approved by the configured key") from error
+        key.check(signature, p.statement)
+    except NotApproved as error:
+        raise Rejected("bad_signature", str(error)) from error

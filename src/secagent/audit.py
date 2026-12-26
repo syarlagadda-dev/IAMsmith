@@ -7,12 +7,13 @@ import json
 from . import access
 from .catalog import Catalog
 from .ledger import GENESIS, Entry, Ledger
+from .passkey import Passkey
 from .proposal import Proposal, Rejected, verify
 
 FINISHES = {("intent", "applied"), ("resetting", "reset")}
 
 
-def check_chain(entries: list[Entry], public_key: str) -> list[str]:
+def check_chain(entries: list[Entry], key: Passkey | None) -> list[str]:
     """Problems found by re-deriving every hash, signature and transition."""
     problems, prev_hash, done_seq, current_round = [], GENESIS, 0, 0
     known: list | None = None  # access after the last reset or approved change
@@ -32,7 +33,7 @@ def check_chain(entries: list[Entry], public_key: str) -> list[str]:
         if e.status != "reset":
             try:
                 p = Proposal.from_json(e.proposal)
-                verify(p, e.signature, public_key)
+                verify(p, e.signature, key)
             except (Rejected, json.JSONDecodeError) as error:
                 problems.append(f"#{e.seq}: {error}")
                 continue

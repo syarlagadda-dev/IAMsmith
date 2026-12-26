@@ -1,10 +1,8 @@
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from secagent import catalog
-from secagent.cli import public_hex
-from secagent.proposal import build, sign
-from secagent.sim import World
+from secagent.proposal import build
+from secagent.sim import Device, World
 
 
 @pytest.fixture
@@ -19,11 +17,12 @@ def world(cat):
 
 
 class Approver:
-    """Sushi's side: holds the key, signs proposals."""
+    """Sushi's side: holds the passkey, signs proposals."""
 
-    def __init__(self):
-        self.key = Ed25519PrivateKey.generate()
-        self.public = public_hex(self.key)
+    def __init__(self, world):
+        self.device = Device()
+        self.public = self.device.public
+        world.trust(self.device)
 
     def propose(self, world, grant=(), revoke=()):
         last = world.ledger.last()
@@ -36,9 +35,9 @@ class Approver:
         return p, self.apply(world, p)
 
     def apply(self, world, p):
-        return world.apply(self.public, p.to_json(), sign(p, self.key))
+        return world.apply(p.to_json(), self.device.approve(p))
 
 
 @pytest.fixture
-def approver():
-    return Approver()
+def approver(world):
+    return Approver(world)

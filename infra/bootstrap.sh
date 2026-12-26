@@ -11,7 +11,10 @@
 #   - one "may read this table" policy per table, and permissions boundaries that cap everything
 #     the deploy role can build. Nothing in the project can edit these.
 #   - a private bucket for Terraform's state
-#   - your approval key, kept in your CloudShell home and locked with your passphrase
+# Everything is tagged Project=Security-Agent-Project.
+#
+# Your approval passkey comes later. The web page shows one more command to run here, and nothing
+# in the project can run it for you.
 #
 # Re-run it after changing catalog.json: the limits change only here.
 set -euo pipefail
@@ -26,6 +29,7 @@ cd "$(dirname "$0")/bootstrap"
 export AWS_DEFAULT_REGION=$REGION AWS_PAGER=""
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 BUCKET="secagent-tfstate-$ACCOUNT"
+TAG=(Key=Project,Value=Security-Agent-Project Key=Component,Value=setup) # the same tag as in main.tf
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -43,7 +47,7 @@ fill() { # Put the real account and region into a policy file.
 put_policy() { # name, document: create the managed policy or publish a new default version.
   local arn="arn:aws:iam::$ACCOUNT:policy/$1" old
   if ! aws iam get-policy --policy-arn "$arn" >/dev/null 2>&1; then
-    aws iam create-policy --policy-name "$1" --policy-document "$2" >/dev/null
+    aws iam create-policy --policy-name "$1" --policy-document "$2" --tags "${TAG[@]}" >/dev/null
     return
   fi
   # IAM keeps at most five versions, so drop the ones not in use.
@@ -64,7 +68,8 @@ JSON
   if aws iam get-role --role-name "$1" >/dev/null 2>&1; then
     aws iam update-assume-role-policy --role-name "$1" --policy-document "file://$WORK/trust.json"
   else
-    aws iam create-role --role-name "$1" --assume-role-policy-document "file://$WORK/trust.json" >/dev/null
+    aws iam create-role --role-name "$1" --assume-role-policy-document "file://$WORK/trust.json" \
+      --tags "${TAG[@]}" >/dev/null
   fi
   for policy in "${@:4}"; do
     aws iam attach-role-policy --role-name "$name" --policy-arn "arn:aws:iam::$ACCOUNT:policy/$policy"
@@ -75,7 +80,7 @@ echo "1/5 Trusting GitHub Actions"
 aws iam get-open-id-connect-provider \
   --open-id-connect-provider-arn "arn:aws:iam::$ACCOUNT:oidc-provider/$ISSUER" >/dev/null 2>&1 ||
   aws iam create-open-id-connect-provider --url "https://$ISSUER" \
-    --client-id-list sts.amazonaws.com >/dev/null
+    --client-id-list sts.amazonaws.com --tags "${TAG[@]}" >/dev/null
 
 echo "2/5 Policies and permissions boundaries"
 for file in *.json; do
@@ -88,7 +93,7 @@ put_role secagent-plan pull_request "" secagent-plan
 # approval, and it runs on main. A pull request or another branch fails the second test even
 # if it edits the workflow.
 put_role secagent-deploy environment:production \
-  ",\"$ISSUER:ref\":\"refs/heads/main\"" secagent-plan secagent-deploy
+  ",\"$ISSUER:ref\":\"refs/heads/main\"" secagent-plan secagent-deploy secagent-deploy-page
 
 echo "4/5 State bucket"
 aws s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1 ||
@@ -96,30 +101,20 @@ aws s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1 ||
 aws s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
   BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
 aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled
+aws s3api put-bucket-tagging --bucket "$BUCKET" --tagging "TagSet=[{Key=Project,Value=Security-Agent-Project},{Key=Component,Value=setup}]"
 aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" --lifecycle-configuration \
   '{"Rules":[{"ID":"trim-old-state","Status":"Enabled","Filter":{},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}' >/dev/null
 
-echo "5/5 Your approval key and alert address"
-KEY="$HOME/.secagent/approver.pem"
-if [[ ! -f $KEY ]]; then
-  mkdir -p "$HOME/.secagent" && chmod 700 "$HOME/.secagent"
-  echo "Choose a passphrase. You will type it each time you approve a change."
-  (umask 077 && openssl genpkey -algorithm ed25519 -aes-256-cbc -out "$KEY.new")
-  mv "$KEY.new" "$KEY"
-fi
-echo "Enter the passphrase to read the public half of the key."
-PUBLIC=$(openssl pkey -in "$KEY" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
-[[ $PUBLIC =~ ^[0-9a-f]{64}$ ]] || { echo "Could not read the approval key."; exit 1; }
-aws ssm put-parameter --overwrite --type String --name /secagent/approver-public-key \
-  --value "$PUBLIC" >/dev/null
+echo "5/5 Alert address"
 if ! aws ssm get-parameter --name /secagent/alert-email >/dev/null 2>&1; then
   read -rp "Email for the one-cent cost alert: " EMAIL
-  aws ssm put-parameter --type String --name /secagent/alert-email --value "$EMAIL" >/dev/null
+  aws ssm put-parameter --type String --name /secagent/alert-email --value "$EMAIL" \
+    --tags "${TAG[@]}" >/dev/null
 fi
 
 cat <<TEXT
 
-Done. Two things left, both in GitHub under
+Done. Next, two settings in GitHub under
 https://github.com/syarlagadda-dev/Security-Agent/settings
 
   1. Environments > New environment > "production"
@@ -128,7 +123,6 @@ https://github.com/syarlagadda-dev/Security-Agent/settings
   2. Secrets and variables > Actions > Variables > New repository variable
        AWS_ACCOUNT_ID = $ACCOUNT      (this switches deployments on, so do it second)
 
-CloudShell deletes its home folder after 120 days without use. Download a backup of
-  $KEY
-from the Actions menu, or run this script again later to make a new key.
+Then run the "deploy" workflow. Its log ends with the address of your page. Open it to create your
+passkey.
 TEXT

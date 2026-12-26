@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from . import access
-from .catalog import Catalog
+from .catalog import Catalog, load
 from .ledger import Ledger
 from .observe import Observer
 from .planner import VERDICTS
 from .proposal import Proposal, Rejected, build, check
 
 MAX_TRIES = 3
+TASK = "Check that every Lambda has exactly the access its clearance calls for."
 
 
 @dataclass
@@ -94,8 +96,8 @@ def run(
             if proposal.added or proposal.removed:
                 check(cat, proposal, seq, granted)
                 outcome.proposal = proposal
-                emit({"event": "proposed", "id": proposal.id, "added": proposal.added,
-                      "removed": proposal.removed})  # fmt: skip
+                emit({"event": "proposed", "added": proposal.added, "removed": proposal.removed,
+                      "proposal": proposal.to_json()})  # fmt: skip
             break
         except Rejected as error:
             outcome.rejections.append(error.rule)
@@ -106,3 +108,32 @@ def run(
     emit({"event": "end", "proposed": outcome.proposal is not None,
           "rejections": outcome.rejections})  # fmt: skip
     return outcome
+
+
+def review(planner, iam, ddb, logs, cat: Catalog, emit: Callable[[dict], None]) -> Outcome:
+    """One review of every Lambda, using evidence from the last day at most."""
+    ledger = Ledger(ddb, cat.ledger_table)
+    # Evidence from before the last change or reset describes permissions that no longer exist.
+    last, day_ago = ledger.last(), int(time.time() - 86400) * 1000
+    observer = Observer(ddb, logs, cat, since_ms=max(day_ago, last.at if last else 0))
+    return run(planner, observer, iam, ledger, cat, TASK, list(cat.readers), emit)
+
+
+def handler(_event: dict, _context) -> None:
+    """Runs only when asked. The proposal goes to the agent's log, where the web page finds it."""
+    import boto3
+    from botocore.config import Config
+
+    from .planner import BedrockPlanner
+
+    def emit(event: dict) -> None:
+        print(json.dumps(event))
+
+    cat = load()
+    # The first request with a new answer format can take over a minute.
+    model = boto3.client("bedrock-runtime", config=Config(read_timeout=180))
+    clients = (boto3.client(name) for name in ("iam", "dynamodb", "logs"))
+    try:
+        review(BedrockPlanner(model, cat.agent_model), *clients, cat, emit)
+    except Exception as error:  # show it on the page, and do not let Lambda retry by itself
+        emit({"event": "failed", "detail": f"{type(error).__name__}: {error}"[:500]})

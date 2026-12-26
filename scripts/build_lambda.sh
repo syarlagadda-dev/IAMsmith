@@ -9,4 +9,4 @@ uv pip install --quiet --target build/lambda --python-version 3.13 \
 cp -R src/secagent build/lambda/
 rm -rf build/lambda/bin build/lambda/secagent/__pycache__
 # Not needed in Lambda, and they import development-only packages.
-rm -f build/lambda/secagent/{sim,evals,demo,prove,cli}.py
+rm -f build/lambda/secagent/{sim,evals,demo,prove,cli,local}.py

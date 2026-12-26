@@ -64,7 +64,7 @@
         "logs:PutLogEvents"
       ],
       "Resource": [
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-agent:*"
       ]
     },
     {
@@ -80,9 +80,9 @@
         "arn:aws:iam::${account_id}:role/secagent-client-reader",
         "arn:aws:iam::${account_id}:role/secagent-dev-reader",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-agent:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*"
       ]
     }
   ]

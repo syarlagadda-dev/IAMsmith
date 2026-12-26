@@ -43,6 +43,13 @@ class Arns:
     def model(self) -> str:
         return f"arn:aws:bedrock:{self.region}::foundation-model/{self.cat.agent_model}"
 
+    def passkey(self) -> str:
+        return f"arn:aws:ssm:{self.region}:{self.account}:parameter{self.cat.passkey_parameter}"
+
+    @property
+    def site(self) -> str:
+        return f"arn:aws:s3:::{self.cat.prefix}-site-{self.account}"
+
     def function(self, name: str) -> str:
         return f"arn:aws:lambda:{self.region}:{self.account}:function:{self.cat.role(name)}"
 
@@ -144,6 +151,7 @@ def applier(a: Arns) -> dict:
             ),
             _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], readers),
             _allow("AppendLedger", ["dynamodb:PutItem", "dynamodb:Query"], [a.table("ledger")]),
+            _allow("ReadPasskey", ["ssm:GetParameter"], [a.passkey()]),
             _allow("WriteOwnLog", LOG_WRITE, [a.logs("applier")]),
         ]
     )
@@ -199,6 +207,28 @@ def reset(a: Arns) -> dict:
     )
 
 
+def web(a: Arns) -> dict:
+    """The page's server: look, and start this project's functions. It changes nothing itself.
+
+    It may call the applier because the applier does nothing without a passkey signature.
+    """
+    cat = a.cat
+    readers = [a.role(r) for r in cat.readers]
+    looks = ["iam:ListAttachedRolePolicies", "iam:ListRolePolicies", "iam:GetRole"]
+    starts = [a.function(n) for n in (*cat.readers, "agent", "applier")]
+    return _doc(
+        [
+            _allow("SeeAccess", looks, readers),
+            _allow("ReadLogs", ["logs:FilterLogEvents"],
+                   [a.logs(n) for n in (*cat.readers, "agent")]),
+            _allow("ReadLedger", ["dynamodb:Query"], [a.table("ledger")]),
+            _allow("ReadPasskey", ["ssm:GetParameter"], [a.passkey()]),
+            _allow("Start", ["lambda:InvokeFunction"], starts),
+            _allow("WriteOwnLog", LOG_WRITE, [a.logs("web")]),
+        ]
+    )  # fmt: skip
+
+
 # --- Deployment -----------------------------------------------------------------------------
 
 PLAN_READS = {
@@ -210,23 +240,33 @@ PLAN_READS = {
     "Logs": ["logs:ListTagsForResource"],
     "Functions": ["lambda:GetFunction", "lambda:GetFunctionConfiguration",
                   "lambda:GetFunctionCodeSigningConfig", "lambda:ListVersionsByFunction",
-                  "lambda:ListTags", "lambda:GetPolicy"],
+                  "lambda:ListTags", "lambda:GetPolicy", "lambda:GetFunctionUrlConfig"],
     "Budget": ["budgets:ViewBudget", "budgets:ListTagsForResource"],
 }  # fmt: skip
 
 
 def _deployed(a: Arns) -> dict[str, list[str]]:
     cat = a.cat
-    lambdas = [*cat.readers, "applier", "reset"]
-    groups = [a.logs(n) for n in (*lambdas, "agent")]
+    lambdas = [*cat.readers, "agent", "applier", "reset", "web"]
+    groups = [a.logs(n) for n in lambdas]
     return {
-        "Roles": [a.role(n) for n in (*lambdas, "agent")],
+        "Roles": [a.role(n) for n in lambdas],
         "Tables": [a.table(t) for t in (*cat.tables, "ledger")],
         "Logs": [arn for g in groups for arn in (g, g[:-2])],
         "Functions": [a.function(n) for n in lambdas],
         "Budget": [f"arn:aws:budgets::{a.account}:budget/{cat.prefix}-tripwire"],
         "State": [f"arn:aws:s3:::{cat.prefix}-tfstate-{a.account}"],
     }
+
+
+def _group(a: Arns) -> str:
+    return f"arn:aws:resource-groups:{a.region}:{a.account}:group/{a.cat.prefix}"
+
+
+def _front_door(a: Arns) -> list[str]:
+    """CloudFront names things at random, so this covers every distribution in the account."""
+    base = f"arn:aws:cloudfront::{a.account}"
+    return [f"{base}:distribution/*", f"{base}:origin-access-control/*"]
 
 
 def plan(a: Arns) -> dict:
@@ -239,9 +279,15 @@ def plan(a: Arns) -> dict:
             _allow("ListLogGroups", ["logs:DescribeLogGroups"], ["*"]),
             _allow("ReadSetup", ["ssm:GetParameter"], [setup]),
             _allow("FindState", ["s3:ListBucket"], arns["State"]),
+            _allow("ReadSite", ["s3:Get*", "s3:List*"], [a.site, f"{a.site}/*"]),
+            _allow("ReadFrontDoor",
+                   ["cloudfront:GetDistribution", "cloudfront:GetOriginAccessControl",
+                    "cloudfront:ListTagsForResource"],
+                   _front_door(a)),
+            _allow("ReadGroup", ["resource-groups:Get*"], [_group(a)]),
             _allow("ReadState", ["s3:GetObject"], [f"{arns['State'][0]}/terraform.tfstate"]),
         ]
-    )
+    )  # fmt: skip
 
 
 def deploy(a: Arns) -> dict:
@@ -255,7 +301,6 @@ def deploy(a: Arns) -> dict:
     control = [a.role("agent"), a.role("applier")]
     under_reader = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
     under_control = {"iam:PermissionsBoundary": a.policy(cat.control_boundary)}
-    under_reset = {"iam:PermissionsBoundary": a.policy(cat.reset_boundary)}
     baselines = {"iam:PolicyARN": [a.policy(cat.baseline_policy(r)) for r in cat.readers]}
     lambda_only = {"iam:PassedToService": "lambda.amazonaws.com"}
     state = f"{arns['State'][0]}/terraform.tfstate"
@@ -268,15 +313,12 @@ def deploy(a: Arns) -> dict:
             _allow("CreateControl",
                    ["iam:CreateRole", "iam:PutRolePermissionsBoundary", "iam:PutRolePolicy"],
                    control, StringEquals=under_control),
-            _allow("CreateReset",
-                   ["iam:CreateRole", "iam:PutRolePermissionsBoundary", "iam:PutRolePolicy"],
-                   [a.role("reset")], StringEquals=under_reset),
-            _allow("MaintainControl", ["iam:DeleteRolePolicy"], [*control, a.role("reset")]),
+            _allow("MaintainControl", ["iam:DeleteRolePolicy"], control),
             _allow("MaintainRoles",
                    ["iam:DeleteRole", "iam:UpdateAssumeRolePolicy", "iam:UpdateRole",
                     "iam:TagRole", "iam:UntagRole"],
                    arns["Roles"]),
-            _allow("PassRoles", ["iam:PassRole"], [*readers, a.role("applier"), a.role("reset")],
+            _allow("PassRoles", ["iam:PassRole"], arns["Roles"],
                    StringEquals=lambda_only),
             _allow("MaintainTables",
                    ["dynamodb:CreateTable", "dynamodb:UpdateTable", "dynamodb:DeleteTable",
@@ -291,12 +333,59 @@ def deploy(a: Arns) -> dict:
                     "lambda:UpdateFunctionConfiguration", "lambda:DeleteFunction",
                     "lambda:TagResource", "lambda:UntagResource"],
                    arns["Functions"]),
-            _allow("Reset", ["lambda:InvokeFunction"], [a.function("reset")]),
             _allow("MaintainBudget",
                    ["budgets:ModifyBudget", "budgets:TagResource", "budgets:UntagResource"],
                    arns["Budget"]),
             _allow("WriteState", ["s3:PutObject"], [state, f"{state}.tflock"]),
             _allow("ReleaseLock", ["s3:GetObject", "s3:DeleteObject"], [f"{state}.tflock"]),
+        ]
+    )  # fmt: skip
+
+
+def deploy_page(a: Arns) -> dict:
+    """The rest of the deploy role, split off because IAM limits a policy's size.
+
+    Covers the reset function, the page's server, and the page itself.
+    """
+    cat, web = a.cat, a.function("web")
+
+    def under(boundary: str) -> dict:
+        return {"iam:PermissionsBoundary": a.policy(boundary)}
+
+    create = ["iam:CreateRole", "iam:PutRolePermissionsBoundary", "iam:PutRolePolicy"]
+    return _doc(
+        [
+            _allow("CreateReset", create, [a.role("reset")],
+                   StringEquals=under(cat.reset_boundary)),
+            _allow("CreateWeb", create, [a.role("web")], StringEquals=under(cat.web_boundary)),
+            _allow("MaintainThose", ["iam:DeleteRolePolicy"], [a.role("reset"), a.role("web")]),
+            _allow("Reset", ["lambda:InvokeFunction"], [a.function("reset")]),
+            _allow("OpenWeb",
+                   ["lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig",
+                    "lambda:DeleteFunctionUrlConfig", "lambda:AddPermission",
+                    "lambda:RemovePermission"],
+                   [web]),
+            _allow("MaintainSite",
+                   ["s3:CreateBucket", "s3:DeleteBucket", "s3:PutBucketPolicy",
+                    "s3:DeleteBucketPolicy", "s3:PutBucketPublicAccessBlock",
+                    "s3:PutObject", "s3:DeleteObject", "s3:PutBucketTagging",
+                    "s3:TagResource", "s3:UntagResource"],
+                   [a.site, f"{a.site}/*"]),
+            _allow("CreateFrontDoor",
+                   ["cloudfront:CreateDistribution", "cloudfront:CreateOriginAccessControl"],
+                   ["*"]),
+            _allow("MaintainFrontDoor",
+                   ["cloudfront:UpdateDistribution", "cloudfront:DeleteDistribution",
+                    "cloudfront:TagResource", "cloudfront:UntagResource",
+                    "cloudfront:UpdateOriginAccessControl",
+                    "cloudfront:DeleteOriginAccessControl"],
+                   _front_door(a)),
+            _allow("CreateGroup", ["resource-groups:CreateGroup"], ["*"]),
+            _allow("MaintainGroup",
+                   ["resource-groups:UpdateGroup", "resource-groups:UpdateGroupQuery",
+                    "resource-groups:DeleteGroup", "resource-groups:Tag",
+                    "resource-groups:Untag"],
+                   [_group(a)]),
         ]
     )  # fmt: skip
 
@@ -308,18 +397,22 @@ def managed(a: Arns) -> dict[str, dict]:
         cat.reader_boundary: reader_boundary(a),
         cat.control_boundary: control_boundary(a),
         cat.reset_boundary: reset(a),
+        cat.web_boundary: web(a),
         **{cat.read_policy(t): read_table(a, t) for t in cat.tables},
         **{cat.baseline_policy(r): reader_baseline(a, r) for r in cat.readers},
         cat.role("plan"): plan(a),
         cat.role("deploy"): deploy(a),
+        cat.role("deploy-page"): deploy_page(a),
     }
+
+
+INLINE = {"agent": agent, "applier": applier, "reset": reset, "web": web}
 
 
 def render_all(cat: Catalog) -> dict[str, str]:
     """Every policy file under infra/, by relative path."""
     a = Arns(cat, "${account_id}", "${region}")
     docs = {f"bootstrap/{name}.json": doc for name, doc in managed(a).items()}
-    docs["generated/agent.json.tftpl"] = agent(a)
-    docs["generated/applier.json.tftpl"] = applier(a)
-    docs["generated/reset.json.tftpl"] = reset(a)
+    for name, policy in INLINE.items():
+        docs[f"generated/{name}.json.tftpl"] = policy(a)
     return {path: json.dumps(doc, indent=2) + "\n" for path, doc in docs.items()}

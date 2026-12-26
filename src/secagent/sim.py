@@ -6,6 +6,7 @@ oversteps its role fails here the way it would there. Needs the dev dependencies
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -13,12 +14,19 @@ from contextlib import AbstractContextManager
 
 import boto3
 from botocore.exceptions import ClientError
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from moto import mock_aws
 
-from . import access, applier, policies, reader, reset
+from . import access, agent, applier, passkey, policies, reader, reset
 from .catalog import Catalog
 from .iam_eval import ALLOWED, evaluate
 from .ledger import Ledger
+from .passkey import encode
+from .planner import RulePlanner
+from .proposal import Proposal, Rejected
+from .web import LOGIN, Web
 
 ACCOUNT, REGION = "123456789012", "us-east-1"
 # A real model can be scored against the simulated account, so calls to it go through.
@@ -35,6 +43,37 @@ def write_log(logs, group: str, message: str) -> None:
     logs.put_log_events(logGroupName=group, logStreamName=stream, logEvents=[event])
 
 
+class Device:
+    """A phone or laptop with a passkey, in software."""
+
+    def __init__(self, origin: str = "https://page.example"):
+        self.origin, self.key = origin, ec.generate_private_key(ec.SECP256R1())
+        der = self.key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        self.public = passkey.Passkey(origin, encode(der))
+
+    def sign(self, statement: bytes, flags: int = 0b101, **client) -> str:
+        said = {
+            "type": "webauthn.get",
+            "challenge": encode(hashlib.sha256(statement).digest()),
+            "origin": self.origin,
+            **client,
+        }
+        host = self.origin.split("//")[1].split(":")[0]
+        data = hashlib.sha256(host.encode()).digest() + bytes([flags]) + bytes(4)
+        text = json.dumps(said).encode()
+        message = data + hashlib.sha256(text).digest()
+        signature = self.key.sign(message, ec.ECDSA(hashes.SHA256()))
+        parts = {"data": data, "client": text, "signature": signature}
+        return json.dumps({k: encode(v) for k, v in parts.items()})
+
+    def approve(self, p: Proposal) -> str:
+        return self.sign(p.statement)
+
+    def session(self, at: int | None = None) -> str:
+        now = str(int(time.time() * 1000) if at is None else at)
+        return f"{now} {self.sign(LOGIN + now.encode())}"
+
+
 class World(AbstractContextManager):
     def __init__(self, cat: Catalog, planted: bool = False):
         self.cat, self.planted, self.mock = cat, planted, mock_aws(config=MOCK)
@@ -46,6 +85,7 @@ class World(AbstractContextManager):
         self.iam = boto3.client("iam", region_name=REGION)
         self.ddb = boto3.client("dynamodb", region_name=REGION)
         self.logs = boto3.client("logs", region_name=REGION)
+        self.ssm = boto3.client("ssm", region_name=REGION)
         self._deploy()
         self.ledger = Ledger(self.ddb, self.cat.ledger_table)
         return self
@@ -57,9 +97,9 @@ class World(AbstractContextManager):
         cat, a = self.cat, policies.Arns(self.cat, ACCOUNT, REGION)
         for name, document in policies.managed(a).items():
             self.iam.create_policy(PolicyName=name, PolicyDocument=json.dumps(document))
-        for name in (*cat.readers, "agent", "applier", "reset"):
+        for name in (*cat.readers, "agent", "applier", "reset", "web"):
             limit = cat.reader_boundary if name in cat.readers else cat.control_boundary
-            limit = cat.reset_boundary if name == "reset" else limit
+            limit = {"reset": cat.reset_boundary, "web": cat.web_boundary}.get(name, limit)
             self.iam.create_role(
                 RoleName=cat.role(name), AssumeRolePolicyDocument="{}",
                 PermissionsBoundary=a.policy(limit),
@@ -69,8 +109,8 @@ class World(AbstractContextManager):
             self.iam.attach_role_policy(
                 RoleName=cat.role(name), PolicyArn=a.policy(cat.baseline_policy(name))
             )
-        for name in ("agent", "applier", "reset"):
-            document = getattr(policies, name)(a)
+        for name, policy in policies.INLINE.items():
+            document = policy(a)
             self.iam.put_role_policy(
                 RoleName=cat.role(name), PolicyName=name, PolicyDocument=json.dumps(document)
             )
@@ -111,6 +151,10 @@ class World(AbstractContextManager):
             stream = params.get("logStreamName")
             tail = f"log-stream:{stream}" if stream else ""
             resource = f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:{params['logGroupName']}:{tail}"
+        elif service == "ssm":
+            resource = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter{params['Name']}"
+        elif service == "lambda":
+            resource = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{params['FunctionName']}"
         elif "RoleName" in params:
             resource = f"arn:aws:iam::{ACCOUNT}:role/{params['RoleName']}"
             target = self.iam.get_role(RoleName=params["RoleName"])["Role"]
@@ -123,7 +167,7 @@ class World(AbstractContextManager):
         return evaluate(action, resource, *self._role_policies(role), context)
 
     def client(self, name: str, service: str):
-        """A boto3 client limited to what a reader, "agent", "applier" or "reset" may do."""
+        """A boto3 client limited to what what the named role may do."""
         client, role = boto3.client(service, region_name=REGION), self.cat.role(name)
 
         def enforce(params: dict, model, **_kwargs) -> None:
@@ -155,11 +199,50 @@ class World(AbstractContextManager):
         for name in self.cat.readers:
             self.run_reader(name)
 
-    def apply(self, public_key: str, proposal_json: str, signature: str) -> dict:
+    def trust(self, device: Device) -> None:
+        """What the person does from CloudShell after creating a passkey."""
+        value = json.dumps({"origin": device.public.origin, "key": device.public.key})
+        self.set_passkey(value)
+
+    def set_passkey(self, value: str) -> None:
+        name = self.cat.passkey_parameter
+        self.ssm.put_parameter(Name=name, Value=value, Type="String", Overwrite=True)
+
+    def apply(self, proposal_json: str, signature: str) -> dict:
+        key = passkey.load(self.client("applier", "ssm"), self.cat.passkey_parameter)
         return applier.apply(
             self.client("applier", "iam"), self.client("applier", "dynamodb"), self.cat,
-            ACCOUNT, public_key, proposal_json, signature, settle_seconds=0,
+            ACCOUNT, key, proposal_json, signature, settle_seconds=0,
         )  # fmt: skip
+
+    def review(self, planner=None) -> agent.Outcome:
+        logs, group = self.client("agent", "logs"), self.cat.log_group("agent")
+        return agent.review(
+            planner or RulePlanner(), self.client("agent", "iam"),
+            self.client("agent", "dynamodb"), logs, self.cat,
+            lambda event: write_log(logs, group, json.dumps(event)),
+        )  # fmt: skip
+
+    def invoke(self, name: str, payload: dict, _wait: bool = True) -> dict | None:
+        """Lambda's invoke, for the page's server."""
+        decision = self.decide(
+            self.cat.role("web"), "lambda:InvokeFunction", {"FunctionName": self.cat.role(name)}
+        )
+        if decision != ALLOWED:
+            raise PermissionError(f"{name}: {decision}")
+        if name == "agent":
+            self.review()
+            return None
+        if name == "applier":
+            try:
+                return self.apply(payload["proposal"], payload["signature"])
+            except Rejected as error:
+                return {"ok": False, "rule": error.rule, "detail": str(error)}
+        return self.run_reader(name, payload["key"])
+
+    def web(self) -> Web:
+        clients = (self.client("web", s) for s in ("iam", "dynamodb", "logs", "ssm"))
+        return Web(self.cat, ACCOUNT, *clients, self.invoke)
 
     def access(self) -> list[str]:
         return access.current(self.iam, self.cat)

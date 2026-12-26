@@ -14,15 +14,26 @@ terraform {
 
 provider "aws" {
   region = var.region
+  default_tags {
+    tags = { Project = local.project_tag }
+  }
+}
+
+# One list of everything in the project, in the AWS console under Resource Groups. It only finds
+# things: no policy here looks at tags, so tagging something never grants access to it.
+resource "aws_resourcegroups_group" "project" {
+  name = local.prefix
+  resource_query {
+    query = jsonencode({
+      ResourceTypeFilters = ["AWS::AllSupported"]
+      TagFilters          = [{ Key = "Project", Values = [local.project_tag] }]
+    })
+  }
 }
 
 data "aws_caller_identity" "current" {}
 
-# Stored by bootstrap.sh, so neither has to live in this public repository.
-data "aws_ssm_parameter" "approver_public_key" {
-  name = "/${local.prefix}/approver-public-key"
-}
-
+# Stored by bootstrap.sh, so it does not have to live in this public repository.
 data "aws_ssm_parameter" "alert_email" {
   name = "/${local.prefix}/alert-email"
 }
@@ -33,7 +44,14 @@ locals {
   prefix     = local.catalog.prefix
   vars       = { account_id = local.account_id, region = var.region }
 
-  readers    = keys(local.catalog.readers)
+  readers = keys(local.catalog.readers)
+
+  # Labels for people. Clearance is decided by catalog.json, never by a tag.
+  project_tag = "Security-Agent-Project" # bootstrap.sh uses the same one
+  function_tags = merge(
+    { for name in ["agent", "applier", "reset", "web"] : name => { Component = name } },
+    { for name, level in local.catalog.readers : name => { Component = "reader", Clearance = level } },
+  )
   policy_arn = "arn:aws:iam::${local.account_id}:policy/${local.prefix}"
 }
 
@@ -48,6 +66,7 @@ resource "aws_dynamodb_table" "data" {
   read_capacity  = 1
   write_capacity = 1
   hash_key       = "id"
+  tags           = { Component = "table", Clearance = each.value }
 
   attribute {
     name = "id"
@@ -63,6 +82,7 @@ resource "aws_dynamodb_table" "ledger" {
   hash_key                    = "pk"
   range_key                   = "seq"
   deletion_protection_enabled = true
+  tags                        = { Component = "ledger" }
 
   attribute {
     name = "pk"
@@ -75,12 +95,10 @@ resource "aws_dynamodb_table" "ledger" {
 }
 
 resource "aws_cloudwatch_log_group" "this" {
-  for_each = toset(concat(
-    [for name in concat(local.readers, ["applier", "reset"]) : "/aws/lambda/${local.prefix}-${name}"],
-    ["/${local.prefix}/agent"],
-  ))
-  name              = each.key
+  for_each          = toset(concat(local.readers, ["agent", "applier", "reset", "web"]))
+  name              = "/aws/lambda/${local.prefix}-${each.key}"
   retention_in_days = 30
+  tags              = local.function_tags[each.key]
 }
 
 # --- Roles ----------------------------------------------------------------------------------
@@ -95,18 +113,6 @@ data "aws_iam_policy_document" "lambda_trust" {
   }
 }
 
-# Anyone in this account whose own permissions include sts:AssumeRole on this role.
-# AWS does not let the root user assume roles.
-data "aws_iam_policy_document" "operator_trust" {
-  statement {
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "AWS"
-      identifiers = ["arn:aws:iam::${local.account_id}:root"]
-    }
-  }
-}
-
 # The policies and boundaries named here are created by bootstrap.sh. The deploy role can use
 # them but not edit them. Table access is not managed here: the applier changes it, and the reset
 # at the end of every apply puts it back to the start.
@@ -115,6 +121,7 @@ resource "aws_iam_role" "reader" {
   name                 = "${local.prefix}-${each.key}"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
   permissions_boundary = "${local.policy_arn}-reader-boundary"
+  tags                 = local.function_tags[each.key]
 }
 
 resource "aws_iam_role_policy_attachment" "baseline" {
@@ -125,8 +132,9 @@ resource "aws_iam_role_policy_attachment" "baseline" {
 
 resource "aws_iam_role" "agent" {
   name                 = "${local.prefix}-agent"
-  assume_role_policy   = data.aws_iam_policy_document.operator_trust.json
+  assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
   permissions_boundary = "${local.policy_arn}-control-boundary"
+  tags                 = local.function_tags["agent"]
 }
 
 resource "aws_iam_role_policy" "agent" {
@@ -139,6 +147,7 @@ resource "aws_iam_role" "applier" {
   name                 = "${local.prefix}-applier"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
   permissions_boundary = "${local.policy_arn}-control-boundary"
+  tags                 = local.function_tags["applier"]
 }
 
 resource "aws_iam_role_policy" "applier" {
@@ -151,6 +160,7 @@ resource "aws_iam_role" "reset" {
   name                 = "${local.prefix}-reset"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
   permissions_boundary = "${local.policy_arn}-reset-boundary"
+  tags                 = local.function_tags["reset"]
 }
 
 resource "aws_iam_role_policy" "reset" {
@@ -167,41 +177,45 @@ data "archive_file" "lambda" {
   output_path = "${path.module}/../build/lambda.zip"
 }
 
-resource "aws_lambda_function" "this" {
-  for_each = merge(
+locals {
+  account_env = { ACCOUNT_ID = local.account_id }
+  functions = merge(
     { for name in local.readers : name => {
-      role    = aws_iam_role.reader[name].arn
-      handler = "secagent.reader.handler"
-      env     = { READER_NAME = name }
+      role = aws_iam_role.reader[name].arn, module = "reader", env = { READER_NAME = name }
     } },
-    { applier = {
-      role    = aws_iam_role.applier.arn
-      handler = "secagent.applier.handler"
-      env = {
-        ACCOUNT_ID          = local.account_id
-        APPROVER_PUBLIC_KEY = data.aws_ssm_parameter.approver_public_key.value
-      }
-    } },
-    { reset = {
-      role    = aws_iam_role.reset.arn
-      handler = "secagent.reset.handler"
-      env     = { ACCOUNT_ID = local.account_id }
-    } },
+    {
+      agent   = { role = aws_iam_role.agent.arn, module = "agent", env = {} }
+      applier = { role = aws_iam_role.applier.arn, module = "applier", env = local.account_env }
+      reset   = { role = aws_iam_role.reset.arn, module = "reset", env = local.account_env }
+      web     = { role = aws_iam_role.web.arn, module = "web", env = local.account_env }
+    },
   )
+}
+
+resource "aws_lambda_function" "this" {
+  for_each         = local.functions
   function_name    = "${local.prefix}-${each.key}"
   role             = each.value.role
-  handler          = each.value.handler
+  handler          = "secagent.${each.value.module}.handler"
   runtime          = "python3.13"
   architectures    = ["arm64"]
-  timeout          = 90
+  timeout          = each.key == "agent" ? 300 : 60 # the model can be slow the first time
+  memory_size      = 256
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
+  tags             = local.function_tags[each.key]
 
   environment {
     variables = each.value.env
   }
 
-  depends_on = [aws_cloudwatch_log_group.this, aws_iam_role_policy.reset]
+  depends_on = [
+    aws_cloudwatch_log_group.this,
+    aws_iam_role_policy.agent,
+    aws_iam_role_policy.applier,
+    aws_iam_role_policy.reset,
+    aws_iam_role_policy.web,
+  ]
 }
 
 # --- Reset ----------------------------------------------------------------------------------
@@ -229,6 +243,7 @@ resource "aws_budgets_budget" "tripwire" {
   limit_amount = "1"
   limit_unit   = "USD"
   time_unit    = "MONTHLY"
+  tags         = { Component = "cost-alarm" }
 
   notification {
     comparison_operator        = "GREATER_THAN"

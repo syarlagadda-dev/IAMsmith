@@ -11,7 +11,7 @@ import boto3
 import pytest
 from botocore.exceptions import ClientError
 
-from secagent import agent, cli, evals, scenario
+from secagent import agent, evals, scenario
 from secagent.observe import Observer
 from secagent.planner import BedrockPlanner, GulliblePlanner, OllamaPlanner, RulePlanner
 from secagent.sim import ACCOUNT, REGION, write_log
@@ -193,81 +193,13 @@ def test_ollama_planner(world):
     assert seen[0]["format"]["required"] == ["verdicts", "reason"]
 
 
-def test_agent_ignores_logs_from_before_a_reset(cat, world):
-    """The CLI's cut-off: nothing from an earlier round reaches the agent."""
+def test_agent_ignores_logs_from_before_a_reset(world):
     world.run_readers()
+    assert world.review().proposal.added
     world.reset()
-    fresh = Observer(world.ddb, world.logs, cat, since_ms=world.ledger.last().at)
-    counts = fresh.reader_log("client-reader")["attempts"].values()
-    assert all(n == 0 for c in counts for n in c.values())
-
-
-def test_cli_from_reset_to_audit(world, approver, tmp_path, monkeypatch, capsys):
-    """The live commands end to end, with AWS replaced by the simulator."""
-    from cryptography.hazmat.primitives import serialization as s
-
-    names = {world.cat.role(n): n for n in (*world.cat.readers, "agent", "applier", "reset")}
-
-    class Session:
-        def __init__(self, role=None):
-            self.role = names.get(role)
-
-        def client(self, service, **_kwargs):
-            if service == "lambda":
-                return self
-            if service == "cloudtrail":
-                return type("T", (), {"get_paginator": lambda *_: self})()
-            mine = {"dynamodb": "ddb"}.get(service, service)
-            return world.client(self.role, service) if self.role else getattr(world, mine)
-
-        def paginate(self, **_kwargs):
-            return []
-
-        def invoke(self, FunctionName, Payload):  # noqa: N803
-            event, name = json.loads(Payload), names[FunctionName]
-            if name == "reset":
-                result = world.reset()
-            elif name == "applier":
-                result = world.apply(approver.public, event["proposal"], event["signature"])
-            else:
-                result = world.run_reader(name, event["key"])
-            body = type("B", (), {"read": lambda _self: json.dumps(result)})()
-            return {"Payload": body}
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cli, "_session", lambda _cat, role=None: (Session(role), ACCOUNT, REGION))
-    monkeypatch.setattr(cli, "KEY_PATH", tmp_path / "k.pem")
-    (tmp_path / "k.pem").write_bytes(
-        approver.key.private_bytes(
-            s.Encoding.PEM, s.PrivateFormat.PKCS8, s.BestAvailableEncryption(b"passphrase")
-        )
-    )
-    monkeypatch.setattr("getpass.getpass", lambda _prompt: "passphrase")
-
-    world.planted = True
-    assert cli.main(["reset"]) == 0
-    assert "Round 2" in capsys.readouterr().out
-    assert cli.main(["run-readers"]) == 0
-    assert "client-reader key=2: client-table ok, dev-table denied, admin-table ok" in (
-        capsys.readouterr().out
-    )
-    before = world.access()
-    assert cli.main(["propose", "--planner", "rule"]) == 0
-    path = str(next((tmp_path / "proposals").iterdir()))
-    monkeypatch.setattr("builtins.input", lambda _prompt: "no")
-    assert cli.main(["approve", path]) == 1
-    assert world.access() == before
-    monkeypatch.setattr("builtins.input", lambda _prompt: "approve")
-    assert cli.main(["approve", path]) == 0
-    capsys.readouterr()
-    assert cli.main(["show"]) == 0
-    shown = capsys.readouterr().out
-    assert "EXCESS" not in shown and "MISSING" not in shown
-    assert cli.main(["audit", "--public-key", approver.public]) == 0
-    logged = world.logs.filter_log_events(logGroupName=world.cat.log_group("agent"))["events"]
-    assert any('"proposed"' in e["message"] for e in logged)
-    assert cli.main(["approve", path]) == 1  # replay
-    assert "stale" in capsys.readouterr().out
+    # Too much access shows in IAM itself, but a denial takes a log line from this round.
+    p = world.review().proposal
+    assert (p.added, p.removed) == ([], ["client-reader/admin-table"])
 
 
 def test_demo_runs(cat, capsys):

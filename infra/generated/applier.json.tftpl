@@ -112,6 +112,16 @@
       ]
     },
     {
+      "Sid": "ReadPasskey",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetParameter"
+      ],
+      "Resource": [
+        "arn:aws:ssm:${region}:${account_id}:parameter/secagent/passkey"
+      ]
+    },
+    {
       "Sid": "WriteOwnLog",
       "Effect": "Allow",
       "Action": [

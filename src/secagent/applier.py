@@ -11,19 +11,19 @@ import json
 import os
 import time
 
-from . import access
+from . import access, passkey
 from .catalog import Catalog, load
 from .ledger import Ledger
 from .proposal import Proposal, Rejected, check, verify
 
 
 def apply(
-    iam, ddb, cat: Catalog, account: str, public_key: str,
+    iam, ddb, cat: Catalog, account: str, key: passkey.Passkey | None,
     proposal_json: str, signature: str, settle_seconds: float = 10,
 ) -> dict:  # fmt: skip
     p = Proposal.from_json(proposal_json)
     canonical = p.to_json()
-    verify(p, signature, public_key)
+    verify(p, signature, key)
 
     ledger = Ledger(ddb, cat.ledger_table)
     last = ledger.last()
@@ -60,10 +60,11 @@ def apply(
 def handler(event: dict, _context) -> dict:
     import boto3
 
+    cat = load()
     try:
         result = apply(
-            boto3.client("iam"), boto3.client("dynamodb"), load(),
-            os.environ["ACCOUNT_ID"], os.environ["APPROVER_PUBLIC_KEY"],
+            boto3.client("iam"), boto3.client("dynamodb"), cat, os.environ["ACCOUNT_ID"],
+            passkey.load(boto3.client("ssm"), cat.passkey_parameter),
             str(event.get("proposal", "")), str(event.get("signature", "")),
         )  # fmt: skip
     except (Rejected, json.JSONDecodeError) as error:

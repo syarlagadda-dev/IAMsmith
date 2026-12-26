@@ -3,16 +3,20 @@
 import dataclasses
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from botocore.exceptions import ClientError
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from secagent import access, audit
 from secagent.catalog import load
-from secagent.cli import describe
-from secagent.proposal import Proposal, Rejected, sign
-from secagent.sim import ACCOUNT
+from secagent.demo import describe
+from secagent.passkey import NotApproved, Passkey, encode
+from secagent.proposal import Proposal, Rejected, build
+from secagent.sim import ACCOUNT, Device
 
 FIX = "dev-reader/dev-table"
 EXCESS = "client-reader/admin-table"
@@ -42,28 +46,62 @@ def test_applier_rejects_even_signed_rule_breakers(world, approver, rule, change
     assert world.access() == before and world.ledger.last().status == "reset"
 
 
-def test_signature_must_match_key_and_content(world, approver):
-    p, before = approver.propose(world, [FIX]), world.access()
-    signature = sign(p, approver.key)
-    attempts = [
-        (p, sign(p, Ed25519PrivateKey.generate())),
-        (dataclasses.replace(p, reason="something else"), signature),
-        (p, ""),
-        (p, "zz"),
-    ]
-    for proposal, sig in attempts:
-        with pytest.raises(Rejected, match="bad_signature"):
-            world.apply(approver.public, proposal.to_json(), sig)
+def test_only_the_passkey_can_approve_and_only_what_it_signed(world, approver):
+    p, before, device = approver.propose(world, [FIX]), world.access(), approver.device
+    good = json.loads(device.approve(p))
+    attempts = {
+        "another passkey": Device().approve(p),
+        "another proposal": device.approve(dataclasses.replace(p, reason="something else")),
+        "a sign-in": device.session().split(" ", 1)[1],
+        "a new passkey being made": device.sign(p.statement, type="webauthn.create"),
+        "another page": device.sign(p.statement, origin="https://evil.example"),
+        "a page inside another": device.sign(p.statement, crossOrigin=True),
+        "no fingerprint, face or PIN": device.sign(p.statement, flags=0b001),
+        "changed signature": json.dumps({**good, "signature": good["signature"][::-1]}),
+        "missing part": json.dumps({"data": good["data"]}),
+        "not base64": json.dumps({**good, "client": "$$$"}),
+        "not JSON": "zz",
+        "a list": "[]",
+        "nothing": "",
+    }
+    for name, signature in attempts.items():
+        with pytest.raises(Rejected) as caught:
+            world.apply(p.to_json(), signature)
+        assert caught.value.rule == "bad_signature", name
     assert world.access() == before
 
 
+def test_nothing_can_be_approved_before_a_passkey_is_set_up(world):
+    p = unapproved(world)
+    with pytest.raises(Rejected, match="no_passkey"):
+        world.apply(p.to_json(), Device().approve(p))
+
+
+def unapproved(world):
+    seq = world.ledger.last().seq
+    return build("t", list(world.cat.readers), seq, world.access(), [FIX], [], "r")
+
+
+def test_windows_style_rsa_passkeys_work():
+    key = rsa.generate_private_key(65537, 2048)
+    der = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    device = Device()
+    device.key = SimpleNamespace(
+        sign=lambda message, _ecdsa: key.sign(message, padding.PKCS1v15(), hashes.SHA256())
+    )
+    public = Passkey(device.origin, encode(der))
+    public.check(device.sign(b"x"), b"x")
+    with pytest.raises(NotApproved):
+        public.check(device.sign(b"x"), b"y")
+
+
 def test_approved_change_applies_once(world, approver):
-    assert world.run_reader("dev-reader")["dev-table"] is None
-    assert world.run_reader("client-reader")["admin-table"]
+    assert world.run_reader("dev-reader")["dev-table"] == "denied"
+    assert world.run_reader("client-reader")["admin-table"] == "ok"
     p, result = approver.change(world, [FIX], [EXCESS])
     assert result["seq"] == 4
-    assert world.run_reader("dev-reader")["dev-table"]
-    assert world.run_reader("client-reader")["admin-table"] is None
+    assert world.run_reader("dev-reader")["dev-table"] == "ok"
+    assert world.run_reader("client-reader")["admin-table"] == "denied"
     with pytest.raises(Rejected, match="stale"):
         approver.apply(world, p)
 
@@ -118,7 +156,8 @@ def test_crash_halfway_can_only_be_finished(cat, world, approver, monkeypatch):
     assert "never completed" in audit.check_chain(world.ledger.entries(), approver.public)[0]
     with pytest.raises(Rejected, match="unfinished_change"):
         approver.apply(world, approver.propose(world, ["admin-reader/dev-table"]))
-    assert approver.apply(world, p)["ok"]
+    signature = world.ledger.last().signature  # the page re-sends the approval on record
+    assert world.apply(p.to_json(), signature)["ok"]
     assert FIX in world.access()
     assert audit.check_chain(world.ledger.entries(), approver.public) == []
 
@@ -177,7 +216,8 @@ def test_ledger_tampering_is_detected(world, approver):
     edited = [*entries[:2], dataclasses.replace(entries[2], proposal=forged), entries[3]]
     assert any("altered" in x for x in audit.check_chain(edited, approver.public))
     assert audit.check_chain(entries[1:], approver.public)
-    assert audit.check_chain(entries, "00" * 32)
+    assert audit.check_chain(entries, Device().public)
+    assert audit.check_chain(entries, None)
 
 
 def test_applier_role_needs_the_boundary_in_place(cat, world, approver):

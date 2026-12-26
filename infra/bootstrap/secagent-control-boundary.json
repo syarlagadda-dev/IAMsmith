@@ -64,7 +64,7 @@
         "logs:PutLogEvents"
       ],
       "Resource": [
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-agent:*"
       ]
     },
     {
@@ -178,7 +178,17 @@
       ]
     },
     {
-      "Sid": "WriteOwnLog12",
+      "Sid": "ReadPasskey12",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetParameter"
+      ],
+      "Resource": [
+        "arn:aws:ssm:${region}:${account_id}:parameter/secagent/passkey"
+      ]
+    },
+    {
+      "Sid": "WriteOwnLog13",
       "Effect": "Allow",
       "Action": [
         "logs:CreateLogStream",

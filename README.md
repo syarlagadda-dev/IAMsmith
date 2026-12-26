@@ -5,7 +5,7 @@ eventually be tricked.
 
 Three Lambdas each try to read three DynamoDB tables. Some start with too much access, some with
 too little. The agent reads their logs, judges which permissions are wrong, and proposes changes. A
-human signs each one. The agent cannot change anything itself, and the limits on the whole system
+human approves each one with a passkey. The agent cannot change anything itself, and the limits on the whole system
 are proved with a solver, not just tested.
 
 |  | client-table | dev-table | admin-table |
@@ -21,11 +21,13 @@ A refused read is often correct here, so the agent has to tell a missing permiss
  logs and rows (strangers can write in both)
         |  parsed to counts
         v
- you -> AGENT -> proposal -> YOU sign -> APPLIER -> attach or detach one read policy
- ask   only looks                     no AI, checks          |
-                                      everything again       v
-                                                 AWS allows it only within clearance
+      AGENT -> proposal -> YOU approve -> APPLIER -> attach or detach one read policy
+      only looks           with a          no AI, checks         |
+                           passkey         everything again      v
+                                                    AWS allows it only within clearance
 ```
+
+![The web page: a proposed change waiting for approval, above a table of who can read what](docs/page.png)
 
 ## Try it
 
@@ -36,7 +38,8 @@ uv sync
 uv run secagent demo                 # the whole story, against a simulated AWS
 uv run secagent prove                # prove the permission bounds
 uv run secagent eval --observe raw   # planted injections against a hijacked model
-uv run pytest
+uv run secagent page                 # the web page, on http://localhost:8000
+uv run pytest                        # needs Google Chrome for the page's tests
 ```
 
 ## How it stays in bounds
@@ -46,7 +49,7 @@ uv run pytest
 | Facts, not text | Logs and rows are parsed into counts and known names. The model never sees sentences a stranger wrote. | |
 | Fixed answers | The model marks each access correct, missing or excess. Code turns that into a proposal. | the model is hijacked |
 | Guard | Rejects grants above clearance, changes to Lambdas outside your task, and stale requests. | the model is hijacked |
-| Your signature | Ed25519 over the exact change. Works once, expires in an hour. | the agent's whole process is hijacked |
+| Your passkey | A signature over the exact change, made on your device after a fingerprint, face or PIN check. Works once, expires in an hour. | the agent's whole process is hijacked |
 | Applier | Separate Lambda and role with no AI. Checks the signature and every rule again. | the agent's whole process is hijacked |
 | IAM conditions | AWS lets the applier attach a table's policy only to Lambdas cleared for it. | the applier is hijacked too |
 
@@ -58,8 +61,25 @@ trust them, because anyone who can write a row can write a label.
 group, so one cannot speak for another.
 
 **Observability.** Every agent step goes to its own CloudWatch log group. Every change is written to
-a hash-chained ledger along with your signature. `secagent audit` re-checks the ledger, compares it
-with the live roles, and lists changes in CloudTrail that came from neither the applier nor a reset.
+a hash-chained ledger along with your signature. The page re-checks the ledger and compares it with
+the live roles each time it loads. `secagent audit` does the same and also lists changes in CloudTrail that came from neither the applier nor a reset.
+
+## The web page
+
+The page runs the Lambdas, asks the agent for a review, shows its proposal, and shows the logs and
+history. CloudFront serves it from a private bucket, with a small Lambda behind `/api/`.
+
+**The server cannot approve anything.** Signing in and approving both use a passkey whose private
+half never leaves your device. The applier checks the signature itself. A hijacked server could
+start the project's own functions and show you wrong logs, and AWS stops it from doing more.
+
+**What you see is what you sign.** The page draws the change from the exact text your passkey signs,
+using a copy of the catalog that ships with the page.
+
+**AWS trusts your passkey only because you say so.** The page shows a command with the public half,
+and you run it in CloudShell. No role in the project can write that setting, the pipeline included.
+
+Text from logs, rows and the model is shown as plain text, never as HTML.
 
 ## How a Lambda can start with too much access
 
@@ -161,27 +181,28 @@ bash Security-Agent/infra/bootstrap.sh
 ```
 
 It finishes by listing two GitHub settings to make. The script creates the few things the pipeline
-must not control: the trust with GitHub, the read policies and boundaries, the state bucket and
-your approval key. Terraform creates everything else.
+must not control: the trust with GitHub, the read policies and boundaries, and the state bucket.
+Terraform creates everything else.
 
 After editing `catalog.json`, run `secagent render`, run the setup script again, then merge.
 
-**Using it**, from CloudShell or any machine with your AWS sign-in (not the root user, which AWS does
-not allow to assume roles):
+**First use.** The deploy log ends with the address of your page. Open it, create a passkey, and run the
+command it shows in CloudShell. Then press **Run the Lambdas** and **Ask the agent to review**.
+
+Two more checks run from CloudShell or any machine with your AWS sign-in:
 
 ```bash
-uv run --no-dev secagent run-readers    # every Lambda tries every table
-uv run --no-dev secagent propose        # the agent judges the logs
-uv run --no-dev secagent approve proposals/<id>.json
-uv run --no-dev secagent show
-uv run --no-dev secagent audit --public-key <your public key>
+uv run --no-dev secagent audit          # ledger, live roles and CloudTrail
 uv run --no-dev secagent verify-live    # compare the model of IAM with AWS's simulator
-uv run --no-dev secagent reset          # start a new round
 ```
 
 The agent runs only when you ask. It uses OpenAI's open-weight gpt-oss-120b on Amazon Bedrock, called
-with the agent's own role, so there is no API key. That role may call this one model and no other. Add
-`--planner ollama` to `propose` for a local model, or `--planner rule` for none.
+with the agent's own role, so there is no API key. That role may call this one model and no other.
+
+**One list of everything.** AWS has no container like an Azure resource group. The closest match is a
+tag on every resource, `Project = Security-Agent-Project`, and an AWS Resource Group that lists what
+carries it. `Component` and `Clearance` tags say what each thing is. They are labels for people. No
+policy reads them, so tagging something never grants access.
 
 ### Cost
 
@@ -192,17 +213,23 @@ allowances elsewhere:
 | --- | --- | --- |
 | DynamoDB | 4 tables, 4 read and 4 write units | 25 GB, 25 read and 25 write units (provisioned only) |
 | Lambda | a few calls | 1 million requests |
+| CloudFront | one page | 1 TB and 10 million requests |
 | CloudWatch Logs | a few MB, kept 30 days | 5 GB |
 | CloudTrail | event history | 90 days of management events |
 | IAM and its simulator | roles, policies | no charge |
 | Parameter Store | 2 standard parameters | no charge |
+| Resource Groups | 1 group | no charge |
 | GitHub Actions | tests and deploys | free for public repositories |
 
 Two things have no permanent free allowance:
 
 - **Bedrock** charges $0.15 per million tokens read and $0.60 per million written for this model in
   us-east-1 (December 2026). A review should be a few thousand tokens, so well under a cent.
-- **The S3 bucket** for Terraform state holds a few small files, so it should round to zero.
+- **The S3 buckets** for Terraform state and the page hold a few small files, so they should round to
+  zero.
+
+CloudFront also has a $0 flat-rate plan that can never bill for extra traffic. Terraform cannot switch it
+on yet, but the setup follows its rules, so you can choose it in the CloudFront console.
 
 AWS can change these terms, so Terraform also creates a budget that emails you once spending passes
 one cent. A few dozen reviews in a month can set it off. Left out because they cost money:
@@ -213,8 +240,9 @@ CloudWatch itself, so each Lambda logs its own attempts.
 
 - A malicious revocation, or silence about an excess, can reach you. Read the change, not the
   explanation.
-- The agent runs on your machine, so malware there could show you a false screen. The signing key is
-  encrypted with a passphrase, and the applier and boundary still limit the damage.
+- The page is only as honest as its files. Someone who could change them could show you a false screen,
+  and a passkey prompt does not say what is being signed. The applier's rules still limit the damage.
+- If you replace your passkey, the audit can no longer check approvals made with the old one.
 - Whoever can merge to `main` and approve the run controls the code that is deployed, including the
   applier. The boundaries still cap what that code can reach.
 - An AWS administrator can change anything. `audit` is there to make that visible.

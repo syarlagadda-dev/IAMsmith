@@ -16,9 +16,10 @@
         "arn:aws:iam::${account_id}:role/secagent-client-reader",
         "arn:aws:iam::${account_id}:role/secagent-dev-reader",
         "arn:aws:iam::${account_id}:role/secagent-admin-reader",
+        "arn:aws:iam::${account_id}:role/secagent-agent",
         "arn:aws:iam::${account_id}:role/secagent-applier",
         "arn:aws:iam::${account_id}:role/secagent-reset",
-        "arn:aws:iam::${account_id}:role/secagent-agent"
+        "arn:aws:iam::${account_id}:role/secagent-web"
       ]
     },
     {
@@ -50,12 +51,14 @@
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-agent:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-agent",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-reset:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-reset",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent"
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-web:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-web"
       ]
     },
     {
@@ -67,14 +70,17 @@
         "lambda:GetFunctionCodeSigningConfig",
         "lambda:ListVersionsByFunction",
         "lambda:ListTags",
-        "lambda:GetPolicy"
+        "lambda:GetPolicy",
+        "lambda:GetFunctionUrlConfig"
       ],
       "Resource": [
         "arn:aws:lambda:${region}:${account_id}:function:secagent-client-reader",
         "arn:aws:lambda:${region}:${account_id}:function:secagent-dev-reader",
         "arn:aws:lambda:${region}:${account_id}:function:secagent-admin-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-agent",
         "arn:aws:lambda:${region}:${account_id}:function:secagent-applier",
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-reset"
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-reset",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-web"
       ]
     },
     {
@@ -116,6 +122,41 @@
       ],
       "Resource": [
         "arn:aws:s3:::secagent-tfstate-${account_id}"
+      ]
+    },
+    {
+      "Sid": "ReadSite",
+      "Effect": "Allow",
+      "Action": [
+        "s3:Get*",
+        "s3:List*"
+      ],
+      "Resource": [
+        "arn:aws:s3:::secagent-site-${account_id}",
+        "arn:aws:s3:::secagent-site-${account_id}/*"
+      ]
+    },
+    {
+      "Sid": "ReadFrontDoor",
+      "Effect": "Allow",
+      "Action": [
+        "cloudfront:GetDistribution",
+        "cloudfront:GetOriginAccessControl",
+        "cloudfront:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:cloudfront::${account_id}:distribution/*",
+        "arn:aws:cloudfront::${account_id}:origin-access-control/*"
+      ]
+    },
+    {
+      "Sid": "ReadGroup",
+      "Effect": "Allow",
+      "Action": [
+        "resource-groups:Get*"
+      ],
+      "Resource": [
+        "arn:aws:resource-groups:${region}:${account_id}:group/secagent"
       ]
     },
     {

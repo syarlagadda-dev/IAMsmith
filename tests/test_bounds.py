@@ -65,14 +65,17 @@ def on(sid, **changes):
         ("secagent-deploy", allow("iam:DeleteRolePermissionsBoundary")),
         ("secagent-deploy", on("AttachBaselines", Condition=None)),
         ("secagent-deploy", on("CreateControl", Condition=None)),
-        ("secagent-deploy", on("CreateReset", Condition=None)),
+        ("secagent-deploy-page", on("CreateReset", Condition=None)),
         ("secagent-deploy", allow("lambda:InvokeFunction")),
+        ("secagent-deploy-page", on("OpenWeb", Resource="*")),
+        ("secagent-deploy-page", allow("ssm:*")),
+        ("secagent-web-boundary", allow("dynamodb:GetItem")),
+        ("web", on("Start", Resource="*")),
     ],
 )
 def test_a_weakened_policy_fails_with_a_counterexample(cat, name, edit):
     a = arns(cat)
-    originals = {**policies.managed(a), "agent": policies.agent(a),
-                 "applier": policies.applier(a), "reset": policies.reset(a)}  # fmt: skip
+    originals = {**policies.managed(a), **{n: f(a) for n, f in policies.INLINE.items()}}
     doc = copy.deepcopy(originals[name])
     edit(doc["Statement"])
     failed = [r for r in prove.prove_all(cat, {name: doc}) if not r.holds]
@@ -114,6 +117,15 @@ def test_committed_policies_match_the_code(cat):
     infra = Path(__file__).parent.parent / "infra"
     found = [*infra.glob("generated/*"), *infra.glob("bootstrap/*.json")]
     assert {str(f.relative_to(infra)): f.read_text() for f in found} == policies.render_all(cat)
+
+
+def test_tags_never_decide_access(cat):
+    """Everything is tagged so it can be listed. If a policy trusted tags, tagging would grant."""
+    for path, text in policies.render_all(cat).items():
+        conditions = [s.get("Condition", {}) for s in json.loads(text)["Statement"]]
+        assert not any("tag" in key.lower() for c in conditions for t in c.values() for key in t), (
+            path
+        )
 
 
 def test_policies_fit_in_iam(cat):

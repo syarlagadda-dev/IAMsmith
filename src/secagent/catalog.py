@@ -52,11 +52,11 @@ class Catalog:
         return f"{self.prefix}-{table}"
 
     def role(self, name: str) -> str:
-        """Role and function name for a reader, "agent", "applier" or "reset"."""
+        """Role and function name for a reader, "agent", "applier", "reset" or "web"."""
         return f"{self.prefix}-{name}"
 
     def log_group(self, name: str) -> str:
-        return f"/{self.prefix}/agent" if name == "agent" else f"/aws/lambda/{self.role(name)}"
+        return f"/aws/lambda/{self.role(name)}"
 
     def read_policy(self, table: str) -> str:
         return f"{self.prefix}-read-{table}"
@@ -77,13 +77,22 @@ class Catalog:
         return f"{self.prefix}-reset-boundary"
 
     @property
+    def web_boundary(self) -> str:
+        return f"{self.prefix}-web-boundary"
+
+    @property
+    def passkey_parameter(self) -> str:
+        """The public half of your passkey. Only you can write it, from CloudShell."""
+        return f"/{self.prefix}/passkey"
+
+    @property
     def ledger_table(self) -> str:
         return f"{self.prefix}-ledger"
 
 
 def parse(raw: dict) -> Catalog:
     levels = raw["levels"]
-    reserved = {"agent", "applier", "reset", "plan", "deploy", "ledger"}
+    reserved = {"agent", "applier", "reset", "web", "plan", "deploy", "ledger"}
     if reserved & {*raw["tables"], *raw["readers"]}:
         raise ValueError(f"reserved names: {sorted(reserved)}")
     cat = Catalog(
