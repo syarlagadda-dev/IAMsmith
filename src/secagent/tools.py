@@ -75,6 +75,11 @@ WORDS_ONLY = (
     "above a Lambda's clearance, call flag_conflict now. If you meant neither, give your answer "
     "again."
 )
+UNFINISHED = (
+    "This plan leaves something wrong. Unless the person asked you to leave it, propose one "
+    "complete change now that also fixes what is listed here. If they did ask, "
+    "tell them what stays wrong."
+)
 MEANS_CHANGE = re.compile(r"\b(grant|revok|propos|flag|exception)", re.IGNORECASE)
 
 
@@ -194,7 +199,7 @@ class Toolbox:
             raise ToolError(ASK_FIRST)  # rather than quietly writing a different plan
         for names in (grant, revoke):
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
-                raise ToolError("grant and revoke must be lists of accesses")
+                raise ToolError('grant and revoke must be lists like ["dev-reader/dev-table"]')
             if unknown := [n[:80] for n in names if n not in self.cat.accesses]:
                 raise Rejected("unknown_access", str(unknown))
         if both := set(grant) & set(revoke):
@@ -235,7 +240,8 @@ class Toolbox:
             {"event": "proposed", "plan": number, "added": p.added, "removed": p.removed,
              "proposal": p.to_json()}
         )  # fmt: skip
-        return {"plan": number, "grant": p.added, "revoke": p.removed, **after}
+        written = {"plan": number, "grant": p.added, "revoke": p.removed, **after}
+        return written | ({"next": UNFINISHED} if any(after.values()) else {})
 
     def apply_approved_change(self) -> dict:
         if not self.approved or not self.applier:

@@ -157,6 +157,13 @@ def test_a_forgetful_model_is_reminded(world, approver):
     assert len(model.seen) == 1 + agent.MAX_REMINDERS and world.access() == before
 
 
+def test_a_partial_plan_is_pointed_out(world):
+    revoke = {"grant": [], "revoke": ["client-reader/admin-table"], "reason": "too much"}
+    model = Script(("propose_change", revoke))
+    ask(world, REVIEW, model)
+    assert "leaves something wrong" in model.result(0)["next"]
+
+
 def test_a_plan_in_words_only_is_not_the_end(world):
     """A real model wrote "Proposed change: grant ..." and never called the tool."""
     fix = {"grant": ["dev-reader/dev-table"], "revoke": [], "reason": "missing"}
