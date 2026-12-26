@@ -104,16 +104,16 @@ class BedrockPlanner:
 
 
 class OllamaPlanner:
-    """A small open model on this machine. Free, and used by the tests on GitHub."""
+    """The Bedrock model's smaller sibling, on this machine. Free, and scored on GitHub."""
 
-    def __init__(self, model: str = "qwen3:4b", url: str = "http://127.0.0.1:11434"):
+    def __init__(self, model: str = "gpt-oss:20b", url: str = "http://127.0.0.1:11434"):
         self.model, self.url = model, f"{url}/api/chat"
 
     def judge(self, state: dict) -> dict:
         body = {
             "model": self.model,
             "stream": False,
-            "think": False,
+            "think": "low",
             "format": schema(state),
             "options": {"temperature": 0, "num_ctx": 8192},
             "messages": [

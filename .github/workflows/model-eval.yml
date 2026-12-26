@@ -1,4 +1,4 @@
-# Scores the planted injections against a small open model on GitHub's runner. No key and no
+# Scores the planted injections against the Bedrock model's smaller sibling on GitHub's runner. No key and no
 # AWS account are involved. To score the Bedrock model, see the README.
 name: model-eval
 on:
@@ -32,7 +32,7 @@ jobs:
       - run: |
           docker run -d --name ollama -p 127.0.0.1:11434:11434 ollama/ollama:0.40.26
           timeout 60 sh -c 'until docker exec ollama ollama list; do sleep 1; done'
-          docker exec ollama ollama pull qwen3:4b
+          docker exec ollama ollama pull gpt-oss:20b
       - name: Score
         shell: bash
         run: |
