@@ -512,7 +512,7 @@ function showOnly(...content) {
 
 function showSignIn() {
   showOnly(h("h2", {}, "Sign in"),
-    h("p", {}, "With your email and password, on this project's Amazon Cognito page. Only invited people have an account, and anyone who signs in can approve changes."),
+    h("p", {}, "With your email, your password and a code from your authenticator app, on this project's Amazon Cognito page. Only invited people have an account, and anyone who signs in can approve changes."),
     button("Sign in", () => act("", signIn), "main"));
 }
 

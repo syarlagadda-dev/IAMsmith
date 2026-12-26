@@ -4,6 +4,7 @@
 #   bash Security-Agent/infra/add-user.sh
 #
 # Cognito emails them a temporary password, and has them choose their own when they first sign in.
+# It then shows a QR code to scan with an authenticator app, which every sign-in asks for from then on.
 # Whoever you add can approve changes, exceptions included. Nothing in the project can run this, and
 # the address is stored only in your AWS account.
 #
@@ -24,4 +25,4 @@ aws cognito-idp admin-create-user --user-pool-id "$POOL" --username "$EMAIL" \
   --desired-delivery-mediums EMAIL >/dev/null
 
 echo "Invited. The email has a temporary password that works for 7 days."
-echo "They sign in at the address the deploy log ends with."
+echo "They sign in at the address the deploy log ends with, with an authenticator app at hand."

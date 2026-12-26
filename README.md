@@ -105,8 +105,8 @@ one approval of one plan, used up when that plan is applied. A plan can hold sev
 plans stay buildable until access changes. After that, the page offers to redo them as a new plan that
 you check and approve.
 
-**Signing in is the front door.** [Amazon Cognito](infra/signin.tf) checks the email and password, and
-the page never sees the password. The server checks every request for a token from this user pool, made
+**Signing in is the front door.** [Amazon Cognito](infra/signin.tf) checks the email, the password and a
+code from an authenticator app, and the page never sees any of them. The server checks every request for a token from this user pool, made
 for this page and not expired. Anyone who gets in is trusted to make the decisions, so only invited
 people do.
 
@@ -124,7 +124,7 @@ Text from logs, rows and the model is shown as plain text, never as HTML.
 
 ```mermaid
 flowchart TD
-    A["1. The user opens the page and <b>signs in</b> with email and password, through Amazon Cognito"] --> B["2. They talk to the agent"]
+    A["1. The user opens the page and <b>signs in</b> through Amazon Cognito, with email, password and an authenticator code"] --> B["2. They talk to the agent"]
     B <--> C["The agent looks at this project's access and logs, and nothing else"]
     B --> D["3. The agent writes a plan"]
     D -->|"change it"| B
@@ -178,28 +178,38 @@ flowchart TD
     subgraph cognito["Amazon Cognito"]
         B["2. Creates the account and emails a temporary password"]
         D["4. Has them choose their own password. AWS stores it, and nobody can read it back"]
-        F["6. Checks it and sends back a one-time code, then a token good for an hour"]
+        Q["5. Shows a QR code to link an authenticator app"]
+        F["8. Checks both and sends back a one-time code, then a token good for an hour"]
     end
     subgraph user["The user"]
         C["3. Opens the page and signs in with the temporary password"]
-        E["5. From then on, signs in with email and password"]
+        P["6. Scans it with the app on their phone"]
+        E["7. From then on, signs in with email, password and the app's six-digit code"]
     end
-    G["7. The page's server checks the token on every request: from this user pool? for this page? not expired?"]
+    G["9. The page's server checks the token on every request: from this user pool? for this page? not expired?"]
     H["The user can talk to the agent, press Build and allow exceptions"]
-    A --> B --> C --> D --> E --> F --> G -->|"all yes"| H
+    A --> B --> C --> D --> Q --> P --> E --> F --> G -->|"all yes"| H
 ```
 
-Steps 1 to 4 happen once per person. The sign-in uses OpenID Connect, with the authorization code flow
+Steps 1 to 6 happen once per person. The sign-in uses OpenID Connect, with the authorization code flow
 and PKCE. That is set up once, between the page and Cognito, and not for each user.
 
 | Decision | Why |
 | --- | --- |
 | Cognito handles passwords | Storing passwords safely is hard to get right. The page and its code never see one. |
+| A code from an authenticator app, for everyone | A password alone would let whoever learns it approve changes. The code changes every 30 seconds and comes from the user's own phone. |
 | Invite only | The page is public, so open sign-up would let strangers approve changes. |
 | An admin adds people from CloudShell | No role in this project can add a user or set a password, the deployment pipeline included. It also keeps email addresses out of this public repository and its logs. |
 | Everyone who signs in can approve | The point is a person deciding and an agent doing the work. Whoever is invited is trusted with that decision. |
 | Every plan still needs its own Build | Being signed in changes nothing by itself. The agent cannot act on a sign-in, only on an approval of one plan. |
 | The history shows a random user id | Cognito gives each person one. The page writes "You" for your own. |
+
+**Which authenticator apps work.** Any that make standard six-digit codes from a QR code (TOTP), such as
+Google Authenticator, Microsoft Authenticator, Authy, 1Password or Apple's Passwords app. An app set to
+make SHA-256 codes does not work with Cognito, which uses the usual SHA-1.
+
+**Lost phone.** The admin runs `bash Security-Agent/infra/reset-code.sh` in CloudShell. Cognito forgets the
+old app and shows a new QR code at the next sign-in.
 
 **Today there is one user, who is also the admin.** *Planned, not built:* separate roles, such as people
 who may look but not approve.
@@ -344,7 +354,8 @@ bash Security-Agent/infra/add-user.sh
 ```
 
 It asks for your email, and Cognito sends you a temporary password. The deploy log ends with the address
-of your page. Sign in there and choose your own password. Then press **Run the Lambdas** and **Ask the agent to review**.
+of your page. Sign in there, choose your own password, and scan the QR code with an
+authenticator app. Then press **Run the Lambdas** and **Ask the agent to review**.
 
 Two more checks run from CloudShell or any machine with your AWS sign-in:
 
@@ -376,7 +387,7 @@ allowances elsewhere:
 | CloudWatch Logs | a few MB, kept 30 days | 5 GB |
 | CloudTrail | event history | 90 days of management events |
 | IAM and its simulator | roles, policies | no charge |
-| Cognito | 1 user | 10,000 users |
+| Cognito, with authenticator codes | 1 user | 10,000 users |
 | Parameter Store | 1 standard parameter | no charge |
 | Resource Groups | 1 group | no charge |
 | GitHub Actions | tests and deploys | free for public repositories |
@@ -409,8 +420,8 @@ CloudWatch itself, so each Lambda logs its own attempts.
   explanation.
 - The page's server and files are trusted. Someone who could change them could approve in your name or show
   you a false screen, [within these limits](#if-the-pages-server-were-hijacked).
-- Someone who learns your password can approve changes. Cognito slows down guessing, but there is no second
-  factor yet.
+- A fake copy of the sign-in page could trick you into typing your password and a code, and use both within
+  seconds. An authenticator code does not stop that. Check the address before you sign in.
 - Signing out clears the page. The token itself stays valid until its hour is up, so removing a user can
   take that long to have full effect.
 - The audit can compare a change with its approval for a week. After that only the history shows who

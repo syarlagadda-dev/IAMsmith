@@ -11,6 +11,13 @@ resource "aws_cognito_user_pool" "page" {
   deletion_protection = "ACTIVE" # replacing the pool would lose its users
   tags                = { Component = "sign-in" }
 
+  # A six-digit code from an authenticator app, after the password. Required for everyone, because
+  # whoever signs in can approve changes. No text messages, which cost money.
+  mfa_configuration = "ON"
+  software_token_mfa_configuration {
+    enabled = true
+  }
+
   admin_create_user_config {
     allow_admin_create_user_only = true
   }
