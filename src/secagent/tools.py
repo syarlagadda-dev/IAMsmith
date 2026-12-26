@@ -70,9 +70,10 @@ ASK_FIRST = (
 
 
 WORDS_ONLY = (
-    "You have not written a plan or flagged a conflict in this turn, so the person sees no plan and "
-    "no button. If you meant to propose a change, call propose_change now. If their request is above "
-    "a Lambda's clearance, call flag_conflict now. If you meant neither, give your answer again."
+    "You have not written a plan or flagged a conflict in this turn, so the person sees no plan "
+    "and no button. If you meant to propose a change, call propose_change now. If their request is "
+    "above a Lambda's clearance, call flag_conflict now. If you meant neither, give your answer "
+    "again."
 )
 MEANS_CHANGE = re.compile(r"\b(grant|revok|propos|flag|exception)", re.IGNORECASE)
 
