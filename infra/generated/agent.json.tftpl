@@ -1,0 +1,63 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SampleRows",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:Scan"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-orders",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-products"
+      ]
+    },
+    {
+      "Sid": "ReadLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-fetcher:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/orders:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/products:*"
+      ]
+    },
+    {
+      "Sid": "ReadLedger",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:Query"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger"
+      ]
+    },
+    {
+      "Sid": "WriteOwnLog",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
+      ]
+    },
+    {
+      "Sid": "DenyEverythingElse",
+      "Effect": "Deny",
+      "Action": "*",
+      "NotResource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-orders",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-products",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-fetcher:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/orders:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/table/products:*"
+      ]
+    }
+  ]
+}

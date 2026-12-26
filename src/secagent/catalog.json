@@ -1,0 +1,7 @@
+{
+  "prefix": "secagent",
+  "levels": { "public": 1, "internal": 2, "restricted": 3 },
+  "clearance": { "fetcher": "internal", "agent": "internal" },
+  "tables": { "products": "public", "orders": "internal", "payroll": "restricted" },
+  "fetcher_log_level": "public"
+}
