@@ -2,13 +2,17 @@
 
 Each change writes an "intent" entry before touching IAM and an "applied" entry after. Both
 carry the signed proposal, so an auditor can re-verify every approval from the ledger alone.
+
+A reset writes "resetting" and "reset" the same way and starts a new round. History is kept.
+Proposals name the entry they follow, so a reset also makes every earlier proposal stale.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 
 from botocore.exceptions import ClientError
 
@@ -20,16 +24,28 @@ GENESIS = "0" * 64
 @dataclass(frozen=True)
 class Entry:
     seq: int
-    status: str  # "intent" or "applied"
-    proposal: str
-    signature: str
+    round: int
+    at: int  # milliseconds since 1970
+    status: str  # "intent" then "applied", or "resetting" then "reset"
+    proposal: str  # for a reset, the starting access instead
+    signature: str  # empty for a reset
     prev_hash: str
-    hash: str
+    hash: str = ""
 
+    @property
+    def unfinished(self) -> bool:
+        return self.status in ("intent", "resetting")
 
-def digest(seq: int, status: str, proposal: str, signature: str, prev_hash: str) -> str:
-    body = json.dumps([seq, status, proposal, signature, prev_hash], separators=(",", ":"))
-    return hashlib.sha256(body.encode()).hexdigest()
+    @property
+    def access(self) -> list[str]:
+        """The access this entry leads to."""
+        content = json.loads(self.proposal)
+        return content if self.status in ("resetting", "reset") else content["after"]
+
+    def digest(self) -> str:
+        body = [self.seq, self.round, self.at, self.status, self.proposal, self.signature,
+                self.prev_hash]  # fmt: skip
+        return hashlib.sha256(json.dumps(body, separators=(",", ":")).encode()).hexdigest()
 
 
 class Ledger:
@@ -48,7 +64,7 @@ class Ledger:
     @staticmethod
     def _entry(item: dict) -> Entry:
         return Entry(
-            seq=int(item["seq"]["N"]),
+            **{k: int(item[k]["N"]) for k in ("seq", "round", "at")},
             **{k: item[k]["S"] for k in ("status", "proposal", "signature", "prev_hash", "hash")},
         )
 
@@ -65,22 +81,20 @@ class Ledger:
                 return found
             extra = {"ExclusiveStartKey": page["LastEvaluatedKey"]}
 
-    def append(self, last: Entry | None, status: str, proposal: str, signature: str) -> Entry:
-        seq, prev = (last.seq + 1, last.hash) if last else (1, GENESIS)
-        entry = Entry(
-            seq, status, proposal, signature, prev, digest(seq, status, proposal, signature, prev)
-        )
+    def append(self, last: Entry | None, status: str, proposal: str, signature: str = "") -> Entry:
+        seq, number, prev = (last.seq + 1, last.round, last.hash) if last else (1, 0, GENESIS)
+        number += status == "resetting"
+        entry = Entry(seq, number, int(time.time() * 1000), status, proposal, signature, prev)
+        entry = replace(entry, hash=entry.digest())
+        numbers = {k: {"N": str(getattr(entry, k))} for k in ("seq", "round", "at")}
+        texts = ("status", "proposal", "signature", "prev_hash", "hash")
         try:
             self.ddb.put_item(
                 TableName=self.table,
                 Item={
                     "pk": {"S": "ledger"},
-                    "seq": {"N": str(seq)},
-                    "status": {"S": status},
-                    "proposal": {"S": proposal},
-                    "signature": {"S": signature},
-                    "prev_hash": {"S": prev},
-                    "hash": {"S": entry.hash},
+                    **numbers,
+                    **{k: {"S": getattr(entry, k)} for k in texts},
                 },
                 ConditionExpression="attribute_not_exists(pk)",
             )

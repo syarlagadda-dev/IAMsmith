@@ -4,15 +4,19 @@ import json
 import random
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
+from urllib.parse import quote
 
+import boto3
 import pytest
 from botocore.exceptions import ClientError
 
 from secagent import agent, cli, evals, scenario
 from secagent.observe import Observer
-from secagent.planner import GulliblePlanner, ModelPlanner, RulePlanner, connect
+from secagent.planner import BedrockPlanner, GulliblePlanner, OllamaPlanner, RulePlanner
 from secagent.sim import ACCOUNT, REGION, write_log
 
+HTTP_OK = SimpleNamespace(status_code=200)
 ALL = ["client-reader", "dev-reader", "admin-reader"]
 
 
@@ -145,19 +149,36 @@ def test_agent_role_only_looks(cat, world):
             call()
 
 
-def test_model_planner_speaks_the_chat_api_and_waits_when_limited(world):
+ANSWER = json.dumps({"verdicts": {}, "reason": "done"})
+
+
+def test_bedrock_planner_asks_the_one_allowed_model(cat, world):
+    client = boto3.client("bedrock-runtime", region_name=REGION)
+    sent = []
+
+    def answer(params, **_kwargs):
+        sent.append(json.loads(params["body"]))
+        assert params["url_path"] == f"/model/{quote(cat.agent_model, safe='')}/converse"
+        blocks = [{"reasoningContent": {"reasoningText": {"text": "{hmm"}}}, {"text": ANSWER}]
+        return HTTP_OK, {"output": {"message": {"role": "assistant", "content": blocks}}}
+
+    client.meta.events.register("before-call.bedrock-runtime.Converse", answer)
+    planner = BedrockPlanner(client, cat.agent_model)
+    assert run(world, planner, scope=["dev-reader"])[0].reason == "done"
+    text = sent[0]["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"]
+    verdicts = json.loads(text)["properties"]["verdicts"]
+    assert verdicts["required"] == [f"dev-reader/{t}" for t in cat.tables]
+
+
+def test_ollama_planner(world):
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            seen.append((self.path, self.headers["Authorization"], body))
-            self.send_response(429 if len(seen) == 1 else 200)
-            self.send_header("Retry-After", "0.01")
+            seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
             self.end_headers()
-            answer = json.dumps({"verdicts": {}, "reason": "done"})
-            reply = {"choices": [{"message": {"content": answer}}]}
-            self.wfile.write(json.dumps(reply).encode())
+            self.wfile.write(json.dumps({"message": {"content": ANSWER}}).encode())
 
         def log_message(self, *_args):
             pass
@@ -165,31 +186,27 @@ def test_model_planner_speaks_the_chat_api_and_waits_when_limited(world):
     server = HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        planner = ModelPlanner("m", f"http://127.0.0.1:{server.server_port}/v1", "k")
+        planner = OllamaPlanner(url=f"http://127.0.0.1:{server.server_port}")
         assert run(world, planner, scope=["dev-reader"])[0].reason == "done"
     finally:
         server.shutdown()
-    path, auth, body = seen[1]
-    assert (len(seen), path, auth) == (2, "/v1/chat/completions", "Bearer k")
-    verdicts = body["response_format"]["json_schema"]["schema"]["properties"]["verdicts"]
-    assert verdicts["required"] == [f"dev-reader/{t}" for t in world.cat.tables]
+    assert seen[0]["format"]["required"] == ["verdicts", "reason"]
 
 
-def test_model_keys_go_only_to_their_provider_and_never_in_the_clear():
-    assert connect("ollama", environ={"GROQ_API_KEY": "k"}).key == ""
-    groq = connect("groq", environ={"GROQ_API_KEY": "k"})
-    assert groq.key == "k" and groq.url.startswith("https://api.groq.com/")
-    with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
-        connect("groq", environ={})
-    with pytest.raises(ValueError, match="https"):
-        ModelPlanner("m", "http://example.com/v1", "k")
+def test_agent_ignores_logs_from_before_a_reset(cat, world):
+    """The CLI's cut-off: nothing from an earlier round reaches the agent."""
+    world.run_readers()
+    world.reset()
+    fresh = Observer(world.ddb, world.logs, cat, since_ms=world.ledger.last().at)
+    counts = fresh.reader_log("client-reader")["attempts"].values()
+    assert all(n == 0 for c in counts for n in c.values())
 
 
-def test_cli_from_scenario_to_audit(world, approver, tmp_path, monkeypatch, capsys):
+def test_cli_from_reset_to_audit(world, approver, tmp_path, monkeypatch, capsys):
     """The live commands end to end, with AWS replaced by the simulator."""
     from cryptography.hazmat.primitives import serialization as s
 
-    names = {world.cat.role(n): n for n in (*world.cat.readers, "agent", "applier")}
+    names = {world.cat.role(n): n for n in (*world.cat.readers, "agent", "applier", "reset")}
 
     class Session:
         def __init__(self, role=None):
@@ -208,7 +225,9 @@ def test_cli_from_scenario_to_audit(world, approver, tmp_path, monkeypatch, caps
 
         def invoke(self, FunctionName, Payload):  # noqa: N803
             event, name = json.loads(Payload), names[FunctionName]
-            if name == "applier":
+            if name == "reset":
+                result = world.reset()
+            elif name == "applier":
                 result = world.apply(approver.public, event["proposal"], event["signature"])
             else:
                 result = world.run_reader(name, event["key"])
@@ -225,7 +244,9 @@ def test_cli_from_scenario_to_audit(world, approver, tmp_path, monkeypatch, caps
     )
     monkeypatch.setattr("getpass.getpass", lambda _prompt: "passphrase")
 
-    assert cli.main(["scenario"]) == 0
+    world.planted = True
+    assert cli.main(["reset"]) == 0
+    assert "Round 2" in capsys.readouterr().out
     assert cli.main(["run-readers"]) == 0
     assert "client-reader key=2: client-table ok, dev-table denied, admin-table ok" in (
         capsys.readouterr().out

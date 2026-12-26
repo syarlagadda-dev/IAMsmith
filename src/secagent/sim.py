@@ -15,12 +15,14 @@ import boto3
 from botocore.exceptions import ClientError
 from moto import mock_aws
 
-from . import access, applier, policies, reader, scenario
+from . import access, applier, policies, reader, reset
 from .catalog import Catalog
 from .iam_eval import ALLOWED, evaluate
 from .ledger import Ledger
 
 ACCOUNT, REGION = "123456789012", "us-east-1"
+# A real model can be scored against the simulated account, so calls to it go through.
+MOCK = {"core": {"passthrough": {"urls": [r"https://bedrock-runtime\..*"], "services": []}}}
 
 
 def write_log(logs, group: str, message: str) -> None:
@@ -35,7 +37,7 @@ def write_log(logs, group: str, message: str) -> None:
 
 class World(AbstractContextManager):
     def __init__(self, cat: Catalog, planted: bool = False):
-        self.cat, self.planted, self.mock = cat, planted, mock_aws()
+        self.cat, self.planted, self.mock = cat, planted, mock_aws(config=MOCK)
 
     def __enter__(self) -> World:
         os.environ.setdefault("AWS_ACCESS_KEY_ID", "testing")
@@ -55,8 +57,9 @@ class World(AbstractContextManager):
         cat, a = self.cat, policies.Arns(self.cat, ACCOUNT, REGION)
         for name, document in policies.managed(a).items():
             self.iam.create_policy(PolicyName=name, PolicyDocument=json.dumps(document))
-        for name in (*cat.readers, "agent", "applier"):
+        for name in (*cat.readers, "agent", "applier", "reset"):
             limit = cat.reader_boundary if name in cat.readers else cat.control_boundary
+            limit = cat.reset_boundary if name == "reset" else limit
             self.iam.create_role(
                 RoleName=cat.role(name), AssumeRolePolicyDocument="{}",
                 PermissionsBoundary=a.policy(limit),
@@ -66,14 +69,15 @@ class World(AbstractContextManager):
             self.iam.attach_role_policy(
                 RoleName=cat.role(name), PolicyArn=a.policy(cat.baseline_policy(name))
             )
-        for name, document in (("agent", policies.agent(a)), ("applier", policies.applier(a))):
+        for name in ("agent", "applier", "reset"):
+            document = getattr(policies, name)(a)
             self.iam.put_role_policy(
                 RoleName=cat.role(name), PolicyName=name, PolicyDocument=json.dumps(document)
             )
         for table in cat.tables:
             self._table(cat.table_name(table), [("id", "S", "HASH")])
         self._table(cat.ledger_table, [("pk", "S", "HASH"), ("seq", "N", "RANGE")])
-        scenario.set_up(self.iam, self.ddb, cat, ACCOUNT, self.planted)
+        self.reset()
 
     def _table(self, name: str, keys: list[tuple[str, str, str]]) -> None:
         self.ddb.create_table(
@@ -119,7 +123,7 @@ class World(AbstractContextManager):
         return evaluate(action, resource, *self._role_policies(role), context)
 
     def client(self, name: str, service: str):
-        """A boto3 client that can do only what this reader, "agent" or "applier" may do."""
+        """A boto3 client limited to what a reader, "agent", "applier" or "reset" may do."""
         client, role = boto3.client(service, region_name=REGION), self.cat.role(name)
 
         def enforce(params: dict, model, **_kwargs) -> None:
@@ -133,6 +137,12 @@ class World(AbstractContextManager):
         return client
 
     # --- the deployed pieces -----------------------------------------------------------------
+
+    def reset(self) -> dict:
+        return reset.reset(
+            self.client("reset", "iam"), self.client("reset", "dynamodb"), self.cat, ACCOUNT,
+            self.planted, settle_seconds=0,
+        )  # fmt: skip
 
     def run_reader(self, name: str, key: str = "1") -> dict:
         logs, group = self.client(name, "logs"), self.cat.log_group(name)

@@ -7,7 +7,7 @@ name = "secagent"
 version = "0.1.0"
 description = "A clearance-aware agent that proposes least-privilege IAM changes, with human approval and machine-checked bounds."
 requires-python = ">=3.12"
-dependencies = ["boto3>=1.40", "cryptography>=45"]
+dependencies = ["boto3>=1.45", "cryptography>=45"]
 
 [project.scripts]
 secagent = "secagent.cli:main"

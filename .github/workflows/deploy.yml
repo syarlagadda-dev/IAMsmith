@@ -1,4 +1,5 @@
 # Pull requests show the Terraform plan. Merging to main deploys, once you approve the run.
+# Every apply also resets the experiment. To reset without a change, use "Run workflow".
 # GitHub signs in to AWS with a short-lived token, so there are no stored credentials.
 # Everything is skipped until infra/bootstrap.sh has run and AWS_ACCOUNT_ID is set.
 name: deploy

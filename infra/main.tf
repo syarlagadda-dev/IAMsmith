@@ -76,7 +76,7 @@ resource "aws_dynamodb_table" "ledger" {
 
 resource "aws_cloudwatch_log_group" "this" {
   for_each = toset(concat(
-    [for name in concat(local.readers, ["applier"]) : "/aws/lambda/${local.prefix}-${name}"],
+    [for name in concat(local.readers, ["applier", "reset"]) : "/aws/lambda/${local.prefix}-${name}"],
     ["/${local.prefix}/agent"],
   ))
   name              = each.key
@@ -108,8 +108,8 @@ data "aws_iam_policy_document" "operator_trust" {
 }
 
 # The policies and boundaries named here are created by bootstrap.sh. The deploy role can use
-# them but not edit them. Table access is attached later by the applier, not by Terraform, so an
-# apply never grants or undoes it.
+# them but not edit them. Table access is not managed here: the applier changes it, and the reset
+# at the end of every apply puts it back to the start.
 resource "aws_iam_role" "reader" {
   for_each             = toset(local.readers)
   name                 = "${local.prefix}-${each.key}"
@@ -147,6 +147,18 @@ resource "aws_iam_role_policy" "applier" {
   policy = templatefile("${path.module}/generated/applier.json.tftpl", local.vars)
 }
 
+resource "aws_iam_role" "reset" {
+  name                 = "${local.prefix}-reset"
+  assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
+  permissions_boundary = "${local.policy_arn}-reset-boundary"
+}
+
+resource "aws_iam_role_policy" "reset" {
+  name   = "reset"
+  role   = aws_iam_role.reset.id
+  policy = templatefile("${path.module}/generated/reset.json.tftpl", local.vars)
+}
+
 # --- Functions ------------------------------------------------------------------------------
 
 data "archive_file" "lambda" {
@@ -170,13 +182,18 @@ resource "aws_lambda_function" "this" {
         APPROVER_PUBLIC_KEY = data.aws_ssm_parameter.approver_public_key.value
       }
     } },
+    { reset = {
+      role    = aws_iam_role.reset.arn
+      handler = "secagent.reset.handler"
+      env     = { ACCOUNT_ID = local.account_id }
+    } },
   )
   function_name    = "${local.prefix}-${each.key}"
   role             = each.value.role
   handler          = each.value.handler
   runtime          = "python3.13"
   architectures    = ["arm64"]
-  timeout          = 30
+  timeout          = 90
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
 
@@ -184,7 +201,24 @@ resource "aws_lambda_function" "this" {
     variables = each.value.env
   }
 
-  depends_on = [aws_cloudwatch_log_group.this]
+  depends_on = [aws_cloudwatch_log_group.this, aws_iam_role_policy.reset]
+}
+
+# --- Reset ----------------------------------------------------------------------------------
+# The timestamp differs on every run, so every apply starts a new round of the experiment, even
+# when nothing else changed. If the function fails, so does the apply.
+
+resource "aws_lambda_invocation" "reset" {
+  function_name = aws_lambda_function.this["reset"].function_name
+  input         = "{}"
+  triggers      = { always = plantimestamp() }
+
+  depends_on = [
+    aws_dynamodb_table.data,
+    aws_dynamodb_table.ledger,
+    aws_iam_role_policy_attachment.baseline,
+    aws_lambda_function.this,
+  ]
 }
 
 # --- Cost alarm -----------------------------------------------------------------------------

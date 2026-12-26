@@ -6,47 +6,58 @@ import json
 
 from . import access
 from .catalog import Catalog
-from .ledger import GENESIS, Entry, Ledger, digest
+from .ledger import GENESIS, Entry, Ledger
 from .proposal import Proposal, Rejected, verify
+
+FINISHES = {("intent", "applied"), ("resetting", "reset")}
 
 
 def check_chain(entries: list[Entry], public_key: str) -> list[str]:
     """Problems found by re-deriving every hash, signature and transition."""
-    problems, prev_hash, applied_seq = [], GENESIS, 0
-    known: tuple | None = None  # access after the last approved change
+    problems, prev_hash, done_seq, current_round = [], GENESIS, 0, 0
+    known: list | None = None  # access after the last reset or approved change
     pending: Entry | None = None
     for position, e in enumerate(entries, start=1):
         if e.seq != position or e.prev_hash != prev_hash:
             problems.append(f"#{e.seq}: chain is broken")
-        if e.hash != digest(e.seq, e.status, e.proposal, e.signature, e.prev_hash):
+        if e.hash != e.digest():
             problems.append(f"#{e.seq}: entry was altered")
         prev_hash = e.hash
-        try:
-            p = Proposal.from_json(e.proposal)
-            verify(p, e.signature, public_key)
-        except (Rejected, json.JSONDecodeError) as error:
-            problems.append(f"#{e.seq}: {error}")
+        current_round += e.status == "resetting"
+        if e.round != current_round:
+            problems.append(f"#{e.seq}: is in the wrong round")
+        if e.status == "resetting":
+            pending = e  # a reset may also cut off a change that never finished
             continue
+        if e.status != "reset":
+            try:
+                p = Proposal.from_json(e.proposal)
+                verify(p, e.signature, public_key)
+            except (Rejected, json.JSONDecodeError) as error:
+                problems.append(f"#{e.seq}: {error}")
+                continue
         if e.status == "intent" and pending is None:
-            if p.base_seq != applied_seq:
+            if p.base_seq != done_seq:
                 problems.append(f"#{e.seq}: does not follow from the previous entry")
-            if known is not None and p.before != known:
+            if known is not None and list(p.before) != known:
                 problems.append(f"#{e.seq}: access was changed outside this process before it")
             pending = e
-        elif e.status == "applied" and pending and pending.proposal == e.proposal:
-            pending, known, applied_seq = None, p.after, e.seq
+        elif pending and (pending.status, e.status) in FINISHES and pending.proposal == e.proposal:
+            pending, known, done_seq = None, e.access, e.seq
         else:
             problems.append(f"#{e.seq}: unexpected {e.status} entry")
     if pending:
-        problems.append(f"#{pending.seq}: change was started but never completed")
+        problems.append(f"#{pending.seq}: {pending.status} was started but never completed")
     return problems
 
 
 def check_live(iam, ledger: Ledger, cat: Catalog, account: str) -> list[str]:
     """Compare the deployed roles with the ledger."""
     problems, last = [], ledger.last()
-    if last and access.current(iam, cat) != json.loads(last.proposal)["after"]:
-        problems.append("live access differs from the last approved state")
+    if last and access.current(iam, cat) != last.access:
+        problems.append("live access differs from the last recorded state")
+    if last and last.status == "reset" and last.access != list(cat.start):
+        problems.append("the last reset did not use the starting access in the catalog")
     for reader in cat.readers:
         role = iam.get_role(RoleName=cat.role(reader))["Role"]
         boundary = role.get("PermissionsBoundary", {}).get("PermissionsBoundaryArn")
@@ -61,12 +72,14 @@ def check_live(iam, ledger: Ledger, cat: Catalog, account: str) -> list[str]:
 
 
 def outside_changes(cloudtrail, cat: Catalog, account: str) -> list[str]:
-    """Changes to table access made by anyone but the applier, such as setting up the scenario.
+    """Changes to table access made by anyone but the applier and the reset function.
 
     Uses CloudTrail event history, which is free and covers the last 90 days.
     """
     found = []
-    applier = f"arn:aws:sts::{account}:assumed-role/{cat.role('applier')}/"
+    ours = tuple(
+        f"arn:aws:sts::{account}:assumed-role/{cat.role(n)}/" for n in ("applier", "reset")
+    )
     reads = {f"arn:aws:iam::{account}:policy/{cat.read_policy(t)}" for t in cat.tables}
     for reader in cat.readers:
         pages = cloudtrail.get_paginator("lookup_events").paginate(
@@ -80,7 +93,7 @@ def outside_changes(cloudtrail, cat: Catalog, account: str) -> list[str]:
                 event["EventName"] in ("AttachRolePolicy", "DetachRolePolicy")
                 and params.get("policyArn") in reads
             )
-            if touches_access and not detail.get("errorCode") and not actor.startswith(applier):
+            if touches_access and not detail.get("errorCode") and not actor.startswith(ours):
                 what = f"{event['EventName']} on {reader} by {actor}"
                 found.append(f"{event['EventTime']} {what} {params.get('policyArn', '')}".rstrip())
     return sorted(found)

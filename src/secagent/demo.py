@@ -89,6 +89,14 @@ def run(cat: Catalog) -> int:
         except ClientError as error:
             print("  AWS ->", error)
 
+        title("11. Every Terraform apply resets the experiment, and old approvals die with it")
+        print(" ", world.reset())
+        print(access.matrix(cat, world.access()))
+        try:
+            world.apply(public, p.to_json(), signature)
+        except Rejected as error:
+            print("  approval from the last round ->", error)
+
         problems = audit.check_chain(world.ledger.entries(), public)
         problems += audit.check_live(world.iam, world.ledger, cat, ACCOUNT)
         print("\nAudit:", problems or "every hash, signature, transition and live role checks out")

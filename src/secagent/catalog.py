@@ -1,7 +1,7 @@
 """The human-owned source of truth: what exists, how sensitive it is, who is cleared for it.
 
 Labels inside table rows and log lines say similar things, but anyone who can write a row or
-trigger a log line can write those. Only this file counts. Changing a clearance means editing
+trigger a log line can write those. Only this file counts. Changing one means editing
 catalog.json, running `secagent render` and re-running infra/bootstrap.sh by hand.
 """
 
@@ -23,6 +23,8 @@ class Catalog:
     readers: dict[str, int]  # the Lambdas whose access is managed
     agent_clearance: int  # which readers' logs it may see, and the most it may hand out
     agent_rows: int  # which tables it may sample
+    agent_model: str  # the one Bedrock model it may call
+    start: tuple[str, ...]  # access at the start of each round, wrong on purpose
 
     def level_name(self, level: int) -> str:
         return next(name for name, value in self.levels.items() if value == level)
@@ -50,7 +52,7 @@ class Catalog:
         return f"{self.prefix}-{table}"
 
     def role(self, name: str) -> str:
-        """Role and function name for a reader, "agent" or "applier"."""
+        """Role and function name for a reader, "agent", "applier" or "reset"."""
         return f"{self.prefix}-{name}"
 
     def log_group(self, name: str) -> str:
@@ -71,23 +73,32 @@ class Catalog:
         return f"{self.prefix}-control-boundary"
 
     @property
+    def reset_boundary(self) -> str:
+        return f"{self.prefix}-reset-boundary"
+
+    @property
     def ledger_table(self) -> str:
         return f"{self.prefix}-ledger"
 
 
 def parse(raw: dict) -> Catalog:
     levels = raw["levels"]
-    reserved = {"agent", "applier", "plan", "deploy", "ledger"}
+    reserved = {"agent", "applier", "reset", "plan", "deploy", "ledger"}
     if reserved & {*raw["tables"], *raw["readers"]}:
         raise ValueError(f"reserved names: {sorted(reserved)}")
-    return Catalog(
+    cat = Catalog(
         prefix=raw["prefix"],
         levels=levels,
         tables={t: levels[v] for t, v in raw["tables"].items()},
         readers={r: levels[v] for r, v in raw["readers"].items()},
         agent_clearance=levels[raw["agent"]["manages_up_to"]],
         agent_rows=levels[raw["agent"]["samples_rows_up_to"]],
+        agent_model=raw["agent"]["model"],
+        start=tuple(sorted(f"{r}/{t}" for r, tables in raw["start"].items() for t in tables)),
     )
+    if unknown := set(cat.start) - set(cat.accesses):
+        raise ValueError(f"unknown starting access: {sorted(unknown)}")
+    return cat
 
 
 def load(path: Path = DEFAULT_PATH) -> Catalog:

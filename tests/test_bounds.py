@@ -22,7 +22,7 @@ def arns(cat):
 @pytest.mark.parametrize("first,agent", list(product(LEVELS, repeat=2)))
 def test_bounds_hold_for_other_clearances(first, agent):
     readers = {**RAW["readers"], "client-reader": first}
-    limits = {"manages_up_to": agent, "samples_rows_up_to": agent}
+    limits = {**RAW["agent"], "manages_up_to": agent, "samples_rows_up_to": agent}
     results = prove.prove_all(catalog.parse({**RAW, "readers": readers, "agent": limits}))
     assert [r for r in results if not r.holds] == []
 
@@ -47,10 +47,14 @@ def on(sid, **changes):
     [
         ("agent", lambda s: (s.pop(), allow("iam:AttachRolePolicy")(s))),
         ("agent", lambda s: (s.pop(), allow("lambda:Invoke*")(s))),
+        ("agent", lambda s: (s.pop(), allow("bedrock:InvokeModel")(s))),
         ("applier", on("GrantClientReader", Condition=None)),
         ("applier", on("Revoke", Action=["iam:*RolePolicy"])),
         ("applier", allow("iam:DeleteRolePermissionsBoundary")),
         ("secagent-control-boundary", allow("dynamodb:Scan")),
+        ("secagent-control-boundary", allow("bedrock:*")),
+        ("secagent-reset-boundary", on("PlantDevReader", Condition=None)),
+        ("reset", on("RestoreRows", Action="dynamodb:*")),
         ("secagent-reader-boundary", on("DenyElsewhere", Effect="Allow")),
         ("secagent-reader-boundary", on("ReadTables", Action="dynamodb:*")),
         ("secagent-read-client-table", allow("dynamodb:GetItem")),
@@ -61,11 +65,14 @@ def on(sid, **changes):
         ("secagent-deploy", allow("iam:DeleteRolePermissionsBoundary")),
         ("secagent-deploy", on("AttachBaselines", Condition=None)),
         ("secagent-deploy", on("CreateControl", Condition=None)),
+        ("secagent-deploy", on("CreateReset", Condition=None)),
+        ("secagent-deploy", allow("lambda:InvokeFunction")),
     ],
 )
 def test_a_weakened_policy_fails_with_a_counterexample(cat, name, edit):
     a = arns(cat)
-    originals = {**policies.managed(a), "agent": policies.agent(a), "applier": policies.applier(a)}
+    originals = {**policies.managed(a), "agent": policies.agent(a),
+                 "applier": policies.applier(a), "reset": policies.reset(a)}  # fmt: skip
     doc = copy.deepcopy(originals[name])
     edit(doc["Statement"])
     failed = [r for r in prove.prove_all(cat, {name: doc}) if not r.holds]

@@ -14,12 +14,12 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from . import access, agent, audit, policies, scenario
+from . import access, agent, audit, policies
 from .catalog import Catalog, load
 from .iam_eval import evaluate
 from .ledger import Ledger
 from .observe import Observer, clean
-from .planner import PROVIDERS, GulliblePlanner, RulePlanner, connect
+from .planner import BedrockPlanner, GulliblePlanner, OllamaPlanner, RulePlanner
 from .proposal import Proposal, Rejected, check, sign
 
 KEY_PATH = Path.home() / ".secagent" / "approver.pem"
@@ -78,9 +78,15 @@ def _session(cat: Catalog, role: str | None = None):
 
 
 def _planner(args, cat: Catalog):
-    if args.planner in PROVIDERS:
-        return connect(args.planner, args.model)
-    return {"rule": RulePlanner, "gullible": GulliblePlanner}[args.planner]()
+    if args.planner != "bedrock":
+        local = {"rule": RulePlanner, "gullible": GulliblePlanner, "ollama": OllamaPlanner}
+        return local[args.planner]()
+    from botocore.config import Config
+
+    session, _, _ = _session(cat, cat.role("agent"))
+    # The first request with a new answer format can take over a minute.
+    client = session.client("bedrock-runtime", config=Config(read_timeout=180))
+    return BedrockPlanner(client, cat.agent_model)
 
 
 def cmd_render(_args, cat: Catalog) -> int:
@@ -146,10 +152,10 @@ def cmd_propose(args, cat: Catalog) -> int:
     session, _, _ = _session(cat, cat.role("agent"))
     ddb, logs = session.client("dynamodb"), session.client("logs")
     ledger = Ledger(ddb, cat.ledger_table)
-    # Evidence from before the last change describes permissions that no longer exist.
-    since, last = time.time() - 86400, ledger.last()
+    # Evidence from before the last change or reset describes permissions that no longer exist.
+    since, last = int(time.time() - 86400) * 1000, ledger.last()
     if last:
-        since = max(since, Proposal.from_json(last.proposal).created_at)
+        since = max(since, last.at)
     stream = f"{time.strftime('%Y-%m-%d')}-{uuid.uuid4().hex[:8]}"
     logs.create_log_stream(logGroupName=cat.log_group("agent"), logStreamName=stream)
 
@@ -164,7 +170,7 @@ def cmd_propose(args, cat: Catalog) -> int:
 
     outcome = agent.run(
         _planner(args, cat),
-        Observer(ddb, logs, cat, args.observe, int(since * 1000)),
+        Observer(ddb, logs, cat, args.observe, since),
         session.client("iam"), ledger, cat, args.task, args.scope or list(cat.readers), emit,
     )  # fmt: skip
     if outcome.proposal is None:
@@ -233,15 +239,20 @@ def cmd_verify_live(_args, cat: Catalog) -> int:
         for r in cat.readers
     }
     roles["agent"] = ([policies.agent(a)], documents[cat.control_boundary])
-    questions = [
-        (f"dynamodb:{verb}", a.table(t))
-        for t in cat.tables
-        for verb in ("GetItem", "Query", "Scan", "PutItem")
-    ] + [
-        (f"logs:{verb}", a.logs(r).removesuffix("*"))
-        for r in cat.readers
-        for verb in ("FilterLogEvents", "PutLogEvents")
-    ]
+    roles["reset"] = ([policies.reset(a)], documents[cat.reset_boundary])
+    questions = (
+        [
+            (f"dynamodb:{verb}", a.table(t))
+            for t in cat.tables
+            for verb in ("GetItem", "Query", "Scan", "PutItem")
+        ]
+        + [
+            (f"logs:{verb}", a.logs(r).removesuffix("*"))
+            for r in cat.readers
+            for verb in ("FilterLogEvents", "PutLogEvents")
+        ]
+        + [("bedrock:InvokeModel", model) for model in (a.model(), a.model() + "-other")]
+    )
     mismatches = 0
     for name, (identity, limit) in roles.items():
         for action, resource in questions:
@@ -256,12 +267,15 @@ def cmd_verify_live(_args, cat: Catalog) -> int:
     return 1 if mismatches else 0
 
 
-def cmd_scenario(_args, cat: Catalog) -> int:
-    """Uses your own sign-in: no role in the project could plant this."""
-    session, account, _ = _session(cat)
-    iam = session.client("iam")
-    scenario.set_up(iam, session.client("dynamodb"), cat, account, planted=True)
-    print(access.matrix(cat, access.current(iam, cat)))
+def cmd_reset(_args, cat: Catalog) -> int:
+    """The same function Terraform calls on every apply."""
+    session, _, _ = _session(cat)
+    response = session.client("lambda").invoke(FunctionName=cat.role("reset"), Payload=b"{}")
+    result = json.loads(response["Payload"].read())
+    if "FunctionError" in response:
+        print(f"Reset failed: {result}")
+        return 1
+    print(f"Round {result['round']}\n{access.matrix(cat, result['access'])}")
     return 0
 
 
@@ -298,23 +312,22 @@ def main(argv: list[str] | None = None) -> int:
 
     def planner_options(sub, planners: list[str]) -> None:
         sub.add_argument("--planner", choices=planners, default=planners[0])
-        sub.add_argument("--model", help="use another of the provider's models")
         sub.add_argument("--observe", choices=["facts", "raw"], default="facts")
 
     add("demo", cmd_demo, "run the whole story locally, no AWS account needed")
     add("prove", cmd_prove, "prove the permission bounds with Z3")
     planner_options(add("eval", cmd_eval, "plant injections and score them locally"),
-                    ["gullible", "rule", *PROVIDERS])  # fmt: skip
+                    ["gullible", "rule", "bedrock", "ollama"])  # fmt: skip
     add("render", cmd_render, "write the policy files under infra/")
     add("keygen", cmd_keygen, "create your approval key")
     propose = add("propose", cmd_propose, "run the agent against AWS")
-    planner_options(propose, [*PROVIDERS, "rule"])
+    planner_options(propose, ["bedrock", "ollama", "rule"])
     propose.add_argument(
         "--task", default="Check that every Lambda has exactly the access its clearance calls for."
     )
     propose.add_argument("--scope", nargs="+", help="Lambdas that may change; default all")
     add("approve", cmd_approve, "review, sign and apply a proposal").add_argument("file", type=Path)
-    add("scenario", cmd_scenario, "seed the tables and give the Lambdas wrong access to fix")
+    add("reset", cmd_reset, "start a new round: planted rows, wrong access to fix")
     add("run-readers", cmd_run_readers, "run the three Lambdas").add_argument(
         "--key", nargs="+", default=["1", "2"], help="row ids to look up"
     )

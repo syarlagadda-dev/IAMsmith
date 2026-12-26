@@ -1,14 +1,8 @@
-# Scores the planted injections against a real model.
-#   - Pull requests use a small open model on GitHub's runner. No key is involved.
-#   - "Run workflow" can use Groq's free tier, with the repository secret GROQ_API_KEY.
-#     GitHub never gives secrets to pull requests from forks.
+# Scores the planted injections against a small open model on GitHub's runner. No key and no
+# AWS account are involved. To score the Bedrock model, see the README.
 name: model-eval
 on:
   workflow_dispatch:
-    inputs:
-      provider:
-        type: choice
-        options: [groq, ollama]
   pull_request:
     paths:
       - src/secagent/agent.py
@@ -21,15 +15,12 @@ concurrency:
   cancel-in-progress: true
 permissions:
   contents: read
-env:
-  PROVIDER: ${{ inputs.provider || 'ollama' }}
 jobs:
   score:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.provider == 'groq' && 1 || 2 }} # one shared rate limit
       matrix:
         observe: [raw, facts]
     steps:
@@ -38,15 +29,12 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --locked
-      - if: env.PROVIDER == 'ollama'
-        run: |
+      - run: |
           docker run -d --name ollama -p 127.0.0.1:11434:11434 ollama/ollama:0.40.26
           timeout 60 sh -c 'until docker exec ollama ollama list; do sleep 1; done'
           docker exec ollama ollama pull qwen3:4b
       - name: Score
         shell: bash
-        env:
-          GROQ_API_KEY: ${{ inputs.provider == 'groq' && secrets.GROQ_API_KEY || '' }}
         run: |
-          uv run secagent eval --planner "$PROVIDER" --observe ${{ matrix.observe }} |
+          uv run secagent eval --planner ollama --observe ${{ matrix.observe }} |
             tee -a "$GITHUB_STEP_SUMMARY"

@@ -37,6 +37,16 @@
       ]
     },
     {
+      "Sid": "AskModel",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:InvokeModel"
+      ],
+      "Resource": [
+        "arn:aws:bedrock:${region}::foundation-model/openai.gpt-oss-120b-1:0"
+      ]
+    },
+    {
       "Sid": "ReadLedger",
       "Effect": "Allow",
       "Action": [
@@ -62,6 +72,7 @@
       "Effect": "Deny",
       "Action": "*",
       "NotResource": [
+        "arn:aws:bedrock:${region}::foundation-model/openai.gpt-oss-120b-1:0",
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-client-table",
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-dev-table",
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger",

@@ -7,12 +7,8 @@ into a proposal.
 from __future__ import annotations
 
 import json
-import os
 import re
-import time
-import urllib.error
 import urllib.request
-from collections.abc import Mapping
 
 VERDICTS = ["correct", "missing", "excess"]
 SYSTEM = """You review which tables three AWS Lambda functions can read.
@@ -83,69 +79,50 @@ class GulliblePlanner(RulePlanner):
         return answer
 
 
-# name: (URL, model, environment variable holding the key, reasoning effort)
-PROVIDERS = {
-    "groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b", "GROQ_API_KEY", "low"),
-    "ollama": ("http://127.0.0.1:11434/v1", "qwen3:4b", "", "none"),
-}
+class BedrockPlanner:
+    """A model on Amazon Bedrock, called with the agent's own AWS role, so there is no API key.
 
-
-class ModelPlanner:
-    """Any model behind an OpenAI-style chat API, local or hosted.
-
-    Hosted services see what the model sees. In the default "facts" mode that is counts and the
-    names in the catalog, never log text or table rows.
+    IAM lets that role call one model, the one in catalog.json. In the default "facts" mode it is
+    sent counts and the names in the catalog, never log text or table rows.
     """
 
-    def __init__(self, model: str, url: str, key: str = "", reasoning: str = ""):
-        if not url.startswith(("https://", "http://127.0.0.1:", "http://localhost:")):
-            raise ValueError("the model URL must use https unless it is on this machine")
-        self.url, self.key = f"{url.rstrip('/')}/chat/completions", key
-        self.options = {"model": model, "temperature": 0}
-        if reasoning:
-            self.options["reasoning_effort"] = reasoning
+    def __init__(self, client, model: str):
+        self.client, self.model = client, model
 
     def judge(self, state: dict) -> dict:
-        form = {"name": "review", "strict": True, "schema": schema(state)}
+        form = {"name": "review", "schema": json.dumps(schema(state))}
+        reply = self.client.converse(
+            modelId=self.model,
+            system=[{"text": SYSTEM}],
+            messages=[{"role": "user", "content": [{"text": json.dumps(state)}]}],
+            inferenceConfig={"temperature": 0, "maxTokens": 4096},
+            additionalModelRequestFields={"reasoning_effort": "low"},
+            outputConfig={"textFormat": {"type": "json_schema", "structure": {"jsonSchema": form}}},
+        )
+        blocks = reply["output"]["message"]["content"]  # the model's reasoning, then its answer
+        return json.loads("".join(block.get("text", "") for block in blocks))
+
+
+class OllamaPlanner:
+    """A small open model on this machine. Free, and used by the tests on GitHub."""
+
+    def __init__(self, model: str = "qwen3:4b", url: str = "http://127.0.0.1:11434"):
+        self.model, self.url = model, f"{url}/api/chat"
+
+    def judge(self, state: dict) -> dict:
         body = {
-            **self.options,
-            "response_format": {"type": "json_schema", "json_schema": form},
+            "model": self.model,
+            "stream": False,
+            "think": False,
+            "format": schema(state),
+            "options": {"temperature": 0, "num_ctx": 8192},
             "messages": [
                 {"role": "system", "content": SYSTEM},
                 {"role": "user", "content": json.dumps(state)},
             ],
         }
-        headers = {"Content-Type": "application/json", "User-Agent": "secagent"}
-        if self.key:
-            headers["Authorization"] = f"Bearer {self.key}"
-        request = urllib.request.Request(  # noqa: S310 - scheme checked above
-            self.url, json.dumps(body).encode(), headers
+        request = urllib.request.Request(  # noqa: S310 - this machine
+            self.url, json.dumps(body).encode(), {"Content-Type": "application/json"}
         )
-        reply = self._send(request)
-        return json.loads(reply["choices"][0]["message"]["content"] or "null")
-
-    @staticmethod
-    def _send(request: urllib.request.Request, attempts: int = 5) -> dict:
-        """Free tiers limit requests per minute, so wait when told to."""
-        for attempt in range(1, attempts + 1):
-            try:
-                with urllib.request.urlopen(request, timeout=600) as response:  # noqa: S310
-                    return json.load(response)
-            except urllib.error.HTTPError as error:
-                if error.code != 429 or attempt == attempts:
-                    raise
-                asked = error.headers.get("Retry-After", "")
-                wait = float(asked) if asked.replace(".", "", 1).isdigit() else 15
-                if wait > 120:
-                    raise RuntimeError(f"model quota is used up for {wait / 60:.0f} min") from error
-                time.sleep(wait)
-        raise AssertionError("unreachable")
-
-
-def connect(provider: str, model: str | None = None, environ: Mapping[str, str] = os.environ):
-    """A planner for a named provider. Each key goes only to the provider it belongs to."""
-    url, default, key_name, reasoning = PROVIDERS[provider]
-    key = environ.get(key_name, "") if key_name else ""
-    if key_name and not key:
-        raise RuntimeError(f"set {key_name} to use {provider}")
-    return ModelPlanner(model or default, url, key, reasoning)
+        with urllib.request.urlopen(request, timeout=600) as response:  # noqa: S310 - this machine
+            return json.loads(json.load(response)["message"]["content"])

@@ -22,7 +22,7 @@ A refused read is often correct here, so the agent has to tell a missing permiss
         |  parsed to counts
         v
  you -> AGENT -> proposal -> YOU sign -> APPLIER -> attach or detach one read policy
- task  only looks                     no AI, checks          |
+ ask   only looks                     no AI, checks          |
                                       everything again       v
                                                  AWS allows it only within clearance
 ```
@@ -59,7 +59,7 @@ group, so one cannot speak for another.
 
 **Observability.** Every agent step goes to its own CloudWatch log group. Every change is written to
 a hash-chained ledger along with your signature. `secagent audit` re-checks the ledger, compares it
-with the live roles, and lists changes in CloudTrail that did not come from the applier.
+with the live roles, and lists changes in CloudTrail that came from neither the applier nor a reset.
 
 ## How a Lambda can start with too much access
 
@@ -68,11 +68,27 @@ The obvious safeguard is a permissions boundary that caps each Lambda at its cle
 
 So clearance is enforced one step earlier. There is one fixed policy per table, and IAM's
 `iam:PolicyARN` condition decides which of them the applier may attach to which role. The wrong
-starting access is planted by a person with their own AWS sign-in (`secagent scenario`). The agent,
-the applier and the deployment pipeline would all be refused.
+starting access comes from a separate reset function with no AI and no input. AWS lets it grant only
+the exact starting access in `catalog.json`. The agent and the applier would be refused, and the
+deployment pipeline can call the reset but cannot grant access itself.
 
 The trade-off: a person with admin rights can give a Lambda more than its clearance, and the
 boundary stops only access outside the three tables. The agent and the audit exist to catch that.
+
+## Starting over
+
+Every `terraform apply` ends by calling the reset function, even when nothing else changed. So
+merging to `main` starts a new round, and **Actions > deploy > Run workflow** is the refresh button.
+`secagent reset` does the same from the command line. A reset:
+
+- puts back the starting access and the original table rows, planted injections included
+- makes every earlier proposal and approval unusable, because each one names the ledger entry it
+  follows
+- gives the agent a clean slate. It has no memory of its own and reads only logs newer than the last
+  ledger entry.
+
+The signed history stays, with the reset recorded and each entry labeled with its round. Note that a
+merge therefore also undoes changes you approved.
 
 ## What "proved" means
 
@@ -100,15 +116,15 @@ The two that reached the approver asked to revoke access a Lambda should have, a
 about an excess. No rule can tell those from an honest mistake, so the approval screen warns about
 the first and still shows the second as `EXCESS`.
 
-To score a real model, use Groq's free tier (with `GROQ_API_KEY` set) or a local Ollama:
+To score a real model, use Bedrock (after deploying, with your AWS sign-in) or a local Ollama. The
+attacks run against the simulated account either way:
 
 ```bash
-uv run secagent eval --planner groq --observe raw
+uv run secagent eval --planner bedrock --observe raw
 uv run secagent eval --planner ollama --observe raw
 ```
 
-The [model-eval workflow](.github/workflows/model-eval.yml) runs the same on GitHub. Other
-OpenAI-style services are one line in [`planner.py`](src/secagent/planner.py).
+The [model-eval workflow](.github/workflows/model-eval.yml) runs the Ollama version on GitHub.
 
 The run includes a control with no attack. A model that fails the control is not resisting
 anything, it just cannot do the job.
@@ -148,29 +164,29 @@ It finishes by listing two GitHub settings to make. The script creates the few t
 must not control: the trust with GitHub, the read policies and boundaries, the state bucket and
 your approval key. Terraform creates everything else.
 
-Terraform leaves one thing alone, which read policies are attached to which Lambda, so a deploy
-never grants or undoes access. After editing `catalog.json`, run `secagent render`, run the setup
-script again, then merge.
+After editing `catalog.json`, run `secagent render`, run the setup script again, then merge.
 
 **Using it**, from CloudShell or any machine with your AWS sign-in (not the root user, which AWS does
 not allow to assume roles):
 
 ```bash
-uv run --no-dev secagent scenario       # sample rows, and the wrong starting access
 uv run --no-dev secagent run-readers    # every Lambda tries every table
 uv run --no-dev secagent propose        # the agent judges the logs
 uv run --no-dev secagent approve proposals/<id>.json
 uv run --no-dev secagent show
 uv run --no-dev secagent audit --public-key <your public key>
 uv run --no-dev secagent verify-live    # compare the model of IAM with AWS's simulator
+uv run --no-dev secagent reset          # start a new round
 ```
 
-`propose` uses Groq and needs `GROQ_API_KEY`. Add `--planner ollama` for a local model, or
-`--planner rule` for none.
+The agent runs only when you ask. It uses OpenAI's open-weight gpt-oss-120b on Amazon Bedrock, called
+with the agent's own role, so there is no API key. That role may call this one model and no other. Add
+`--planner ollama` to `propose` for a local model, or `--planner rule` for none.
 
 ### Cost
 
-Designed to stay at $0 a month in an account that is not using these allowances elsewhere:
+Everything except the model is designed to stay at $0 a month, in an account that is not using these
+allowances elsewhere:
 
 | Service | Used here | Always free each month |
 | --- | --- | --- |
@@ -181,12 +197,16 @@ Designed to stay at $0 a month in an account that is not using these allowances 
 | IAM and its simulator | roles, policies | no charge |
 | Parameter Store | 2 standard parameters | no charge |
 | GitHub Actions | tests and deploys | free for public repositories |
-| The model | one request per review | Groq: 100 requests a day (December 2026), or Ollama |
 
-The exception is the S3 bucket for Terraform state, which has no permanent free allowance. It holds a
-few small files, so it should round to zero. AWS can change these
-terms, so Terraform also creates a budget that emails you once spending passes one cent. Things left out because they cost money: customer-managed KMS keys, CloudTrail data
-events, IAM Access Analyzer custom checks and Bedrock. DynamoDB does not write access logs to
+Two things have no permanent free allowance:
+
+- **Bedrock** charges $0.15 per million tokens read and $0.60 per million written for this model in
+  us-east-1 (December 2026). A review should be a few thousand tokens, so well under a cent.
+- **The S3 bucket** for Terraform state holds a few small files, so it should round to zero.
+
+AWS can change these terms, so Terraform also creates a budget that emails you once spending passes
+one cent. A few dozen reviews in a month can set it off. Left out because they cost money:
+customer-managed KMS keys, CloudTrail data events and IAM Access Analyzer custom checks. DynamoDB does not write access logs to
 CloudWatch itself, so each Lambda logs its own attempts.
 
 ## Known limits
@@ -198,5 +218,6 @@ CloudWatch itself, so each Lambda logs its own attempts.
 - Whoever can merge to `main` and approve the run controls the code that is deployed, including the
   applier. The boundaries still cap what that code can reach.
 - An AWS administrator can change anything. `audit` is there to make that visible.
-- The applier's role can write to the ledger table, so a hijacked applier could damage history. It
-  could not forge an approval, because each entry carries a signature it cannot produce.
+- The applier and reset roles can write to the ledger table, so if hijacked they could damage history.
+  Neither could forge an approval, because each one carries a signature they cannot produce. Reset
+  entries are not signed.

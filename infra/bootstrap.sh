@@ -13,7 +13,7 @@
 #   - a private bucket for Terraform's state
 #   - your approval key, kept in your CloudShell home and locked with your passphrase
 #
-# Re-run it after changing a clearance in catalog.json: the limits change only here.
+# Re-run it after changing catalog.json: the limits change only here.
 set -euo pipefail
 
 REGION=us-east-1

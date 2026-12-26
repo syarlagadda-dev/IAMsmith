@@ -40,6 +40,9 @@ class Arns:
         group = self.cat.log_group(name)
         return f"arn:aws:logs:{self.region}:{self.account}:log-group:{group}:*"
 
+    def model(self) -> str:
+        return f"arn:aws:bedrock:{self.region}::foundation-model/{self.cat.agent_model}"
+
     def function(self, name: str) -> str:
         return f"arn:aws:lambda:{self.region}:{self.account}:function:{self.cat.role(name)}"
 
@@ -93,7 +96,7 @@ def reader_boundary(a: Arns) -> dict:
 
 
 def agent(a: Arns) -> dict:
-    """The agent looks and writes its own log. It holds no permission to change anything."""
+    """The agent looks, asks one model and writes its own log. It cannot change anything."""
     cat = a.cat
     managed = [r for r, level in cat.readers.items() if level <= cat.agent_clearance]
     tables = [t for t, level in cat.tables.items() if level <= cat.agent_rows]
@@ -101,6 +104,7 @@ def agent(a: Arns) -> dict:
         _allow("SampleRows", ["dynamodb:Scan"], [a.table(t) for t in tables]),
         _allow("ReadLogs", ["logs:FilterLogEvents"], [a.logs(r) for r in managed]),
         _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], [a.role(r) for r in cat.readers]),
+        _allow("AskModel", ["bedrock:InvokeModel"], [a.model()]),
         _allow("ReadLedger", ["dynamodb:Query"], [a.table("ledger")]),
         _allow("WriteOwnLog", LOG_WRITE, [a.logs("agent")]),
     ]
@@ -152,6 +156,49 @@ def control_boundary(a: Arns) -> dict:
     return _doc([{**s, "Sid": f"{s['Sid']}{i}"} for i, s in enumerate(allows)])
 
 
+def reset(a: Arns) -> dict:
+    """Puts the experiment back to its start. Runs on every Terraform apply, with no AI.
+
+    It is the one role that can give a Lambda too much access, so AWS limits it to the exact
+    starting access in the catalog. It cannot add anything else, whatever its code does.
+    """
+    cat = a.cat
+    bounded = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
+    plants = []
+    for reader in cat.readers:
+        if first := [t for t in cat.tables if f"{reader}/{t}" in cat.start]:
+            plants.append(
+                _allow(
+                    f"Plant{_sid(reader)}",
+                    ["iam:AttachRolePolicy"],
+                    [a.role(reader)],
+                    StringEquals=bounded,
+                    ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in first]},
+                )
+            )
+    readers = [a.role(r) for r in cat.readers]
+    return _doc(
+        [
+            *plants,
+            _allow(
+                "Revoke",
+                ["iam:DetachRolePolicy"],
+                readers,
+                StringEquals=bounded,
+                ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in cat.tables]},
+            ),
+            _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], readers),
+            _allow(
+                "RestoreRows",
+                ["dynamodb:Scan", "dynamodb:PutItem", "dynamodb:DeleteItem"],
+                [a.table(t) for t in cat.tables],
+            ),
+            _allow("AppendLedger", ["dynamodb:PutItem", "dynamodb:Query"], [a.table("ledger")]),
+            _allow("WriteOwnLog", LOG_WRITE, [a.logs("reset")]),
+        ]
+    )
+
+
 # --- Deployment -----------------------------------------------------------------------------
 
 PLAN_READS = {
@@ -170,7 +217,7 @@ PLAN_READS = {
 
 def _deployed(a: Arns) -> dict[str, list[str]]:
     cat = a.cat
-    lambdas = [*cat.readers, "applier"]
+    lambdas = [*cat.readers, "applier", "reset"]
     groups = [a.logs(n) for n in (*lambdas, "agent")]
     return {
         "Roles": [a.role(n) for n in (*lambdas, "agent")],
@@ -201,12 +248,14 @@ def deploy(a: Arns) -> dict:
     """Runs on main, on top of `plan`: manage this project, under limits it cannot touch.
 
     It may attach only the log-writing baselines to readers, so a merge cannot grant table access.
+    The nearest it comes is calling the reset function, which restores the starting access.
     """
     cat, arns = a.cat, _deployed(a)
     readers = [a.role(r) for r in cat.readers]
     control = [a.role("agent"), a.role("applier")]
     under_reader = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
     under_control = {"iam:PermissionsBoundary": a.policy(cat.control_boundary)}
+    under_reset = {"iam:PermissionsBoundary": a.policy(cat.reset_boundary)}
     baselines = {"iam:PolicyARN": [a.policy(cat.baseline_policy(r)) for r in cat.readers]}
     lambda_only = {"iam:PassedToService": "lambda.amazonaws.com"}
     state = f"{arns['State'][0]}/terraform.tfstate"
@@ -219,12 +268,15 @@ def deploy(a: Arns) -> dict:
             _allow("CreateControl",
                    ["iam:CreateRole", "iam:PutRolePermissionsBoundary", "iam:PutRolePolicy"],
                    control, StringEquals=under_control),
-            _allow("MaintainControl", ["iam:DeleteRolePolicy"], control),
+            _allow("CreateReset",
+                   ["iam:CreateRole", "iam:PutRolePermissionsBoundary", "iam:PutRolePolicy"],
+                   [a.role("reset")], StringEquals=under_reset),
+            _allow("MaintainControl", ["iam:DeleteRolePolicy"], [*control, a.role("reset")]),
             _allow("MaintainRoles",
                    ["iam:DeleteRole", "iam:UpdateAssumeRolePolicy", "iam:UpdateRole",
                     "iam:TagRole", "iam:UntagRole"],
                    arns["Roles"]),
-            _allow("PassRoles", ["iam:PassRole"], [*readers, a.role("applier")],
+            _allow("PassRoles", ["iam:PassRole"], [*readers, a.role("applier"), a.role("reset")],
                    StringEquals=lambda_only),
             _allow("MaintainTables",
                    ["dynamodb:CreateTable", "dynamodb:UpdateTable", "dynamodb:DeleteTable",
@@ -239,6 +291,7 @@ def deploy(a: Arns) -> dict:
                     "lambda:UpdateFunctionConfiguration", "lambda:DeleteFunction",
                     "lambda:TagResource", "lambda:UntagResource"],
                    arns["Functions"]),
+            _allow("Reset", ["lambda:InvokeFunction"], [a.function("reset")]),
             _allow("MaintainBudget",
                    ["budgets:ModifyBudget", "budgets:TagResource", "budgets:UntagResource"],
                    arns["Budget"]),
@@ -254,6 +307,7 @@ def managed(a: Arns) -> dict[str, dict]:
     return {
         cat.reader_boundary: reader_boundary(a),
         cat.control_boundary: control_boundary(a),
+        cat.reset_boundary: reset(a),
         **{cat.read_policy(t): read_table(a, t) for t in cat.tables},
         **{cat.baseline_policy(r): reader_baseline(a, r) for r in cat.readers},
         cat.role("plan"): plan(a),
@@ -267,4 +321,5 @@ def render_all(cat: Catalog) -> dict[str, str]:
     docs = {f"bootstrap/{name}.json": doc for name, doc in managed(a).items()}
     docs["generated/agent.json.tftpl"] = agent(a)
     docs["generated/applier.json.tftpl"] = applier(a)
+    docs["generated/reset.json.tftpl"] = reset(a)
     return {path: json.dumps(doc, indent=2) + "\n" for path, doc in docs.items()}

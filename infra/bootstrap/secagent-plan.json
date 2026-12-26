@@ -17,6 +17,7 @@
         "arn:aws:iam::${account_id}:role/secagent-dev-reader",
         "arn:aws:iam::${account_id}:role/secagent-admin-reader",
         "arn:aws:iam::${account_id}:role/secagent-applier",
+        "arn:aws:iam::${account_id}:role/secagent-reset",
         "arn:aws:iam::${account_id}:role/secagent-agent"
       ]
     },
@@ -51,6 +52,8 @@
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-applier",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-reset:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-reset",
         "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent"
       ]
@@ -70,7 +73,8 @@
         "arn:aws:lambda:${region}:${account_id}:function:secagent-client-reader",
         "arn:aws:lambda:${region}:${account_id}:function:secagent-dev-reader",
         "arn:aws:lambda:${region}:${account_id}:function:secagent-admin-reader",
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-applier"
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-applier",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-reset"
       ]
     },
     {

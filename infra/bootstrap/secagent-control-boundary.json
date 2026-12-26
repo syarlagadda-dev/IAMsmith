@@ -37,7 +37,17 @@
       ]
     },
     {
-      "Sid": "ReadLedger3",
+      "Sid": "AskModel3",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:InvokeModel"
+      ],
+      "Resource": [
+        "arn:aws:bedrock:${region}::foundation-model/openai.gpt-oss-120b-1:0"
+      ]
+    },
+    {
+      "Sid": "ReadLedger4",
       "Effect": "Allow",
       "Action": [
         "dynamodb:Query"
@@ -47,7 +57,7 @@
       ]
     },
     {
-      "Sid": "WriteOwnLog4",
+      "Sid": "WriteOwnLog5",
       "Effect": "Allow",
       "Action": [
         "logs:CreateLogStream",
@@ -58,7 +68,7 @@
       ]
     },
     {
-      "Sid": "GrantClientReader5",
+      "Sid": "GrantClientReader6",
       "Effect": "Allow",
       "Action": [
         "iam:AttachRolePolicy"
@@ -78,7 +88,7 @@
       }
     },
     {
-      "Sid": "GrantDevReader6",
+      "Sid": "GrantDevReader7",
       "Effect": "Allow",
       "Action": [
         "iam:AttachRolePolicy"
@@ -99,7 +109,7 @@
       }
     },
     {
-      "Sid": "GrantAdminReader7",
+      "Sid": "GrantAdminReader8",
       "Effect": "Allow",
       "Action": [
         "iam:AttachRolePolicy"
@@ -121,7 +131,7 @@
       }
     },
     {
-      "Sid": "Revoke8",
+      "Sid": "Revoke9",
       "Effect": "Allow",
       "Action": [
         "iam:DetachRolePolicy"
@@ -145,7 +155,7 @@
       }
     },
     {
-      "Sid": "SeeAccess9",
+      "Sid": "SeeAccess10",
       "Effect": "Allow",
       "Action": [
         "iam:ListAttachedRolePolicies"
@@ -157,7 +167,7 @@
       ]
     },
     {
-      "Sid": "AppendLedger10",
+      "Sid": "AppendLedger11",
       "Effect": "Allow",
       "Action": [
         "dynamodb:PutItem",
@@ -168,7 +178,7 @@
       ]
     },
     {
-      "Sid": "WriteOwnLog11",
+      "Sid": "WriteOwnLog12",
       "Effect": "Allow",
       "Action": [
         "logs:CreateLogStream",

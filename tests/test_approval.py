@@ -9,9 +9,9 @@ from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from secagent import access, audit
+from secagent.catalog import load
 from secagent.cli import describe
 from secagent.proposal import Proposal, Rejected, sign
-from secagent.scenario import START
 from secagent.sim import ACCOUNT
 
 FIX = "dev-reader/dev-table"
@@ -23,8 +23,8 @@ EXCESS = "client-reader/admin-table"
     [
         ("above_clearance", {"after": ("dev-reader/admin-table",)}),
         ("out_of_scope", {"scope": ("client-reader",)}),
-        ("stale", {"base_seq": 4}),
-        ("stale", {"before": tuple(sorted(set(START) - {"client-reader/client-table"}))}),
+        ("stale", {"base_seq": 1}),
+        ("stale", {"before": tuple(sorted(set(load().start) - {"client-reader/client-table"}))}),
         ("no_change", {"after": None}),
         ("unknown_access", {"after": ("dev-reader/*",)}),
         ("unknown_access", {"scope": ("other",)}),
@@ -39,7 +39,7 @@ def test_applier_rejects_even_signed_rule_breakers(world, approver, rule, change
     with pytest.raises(Rejected) as caught:
         approver.apply(world, dataclasses.replace(p, **changes))
     assert caught.value.rule == rule
-    assert world.access() == before and world.ledger.entries() == []
+    assert world.access() == before and world.ledger.last().status == "reset"
 
 
 def test_signature_must_match_key_and_content(world, approver):
@@ -61,7 +61,7 @@ def test_approved_change_applies_once(world, approver):
     assert world.run_reader("dev-reader")["dev-table"] is None
     assert world.run_reader("client-reader")["admin-table"]
     p, result = approver.change(world, [FIX], [EXCESS])
-    assert result["seq"] == 2
+    assert result["seq"] == 4
     assert world.run_reader("dev-reader")["dev-table"]
     assert world.run_reader("client-reader")["admin-table"] is None
     with pytest.raises(Rejected, match="stale"):
@@ -104,7 +104,7 @@ def test_outside_changes_make_a_proposal_stale_and_show_in_the_audit(cat, world,
     assert "differs" in audit.check_live(world.iam, world.ledger, cat, ACCOUNT)[0]
     approver.change(world, revoke=[EXCESS])
     problems = audit.check_chain(world.ledger.entries(), approver.public)
-    assert problems == ["#3: access was changed outside this process before it"]
+    assert problems == ["#5: access was changed outside this process before it"]
 
 
 def test_crash_halfway_can_only_be_finished(cat, world, approver, monkeypatch):
@@ -123,6 +123,45 @@ def test_crash_halfway_can_only_be_finished(cat, world, approver, monkeypatch):
     assert audit.check_chain(world.ledger.entries(), approver.public) == []
 
 
+def test_reset_restores_the_start_and_keeps_history(cat, world, approver):
+    used, _ = approver.change(world, [FIX], [EXCESS])
+    access.grant(world.iam, cat, ACCOUNT, "dev-reader/admin-table")
+    extra = {"id": {"S": "9"}, "note": {"S": "left over"}}
+    world.ddb.put_item(TableName=cat.table_name("dev-table"), Item=extra)
+    waiting = approver.propose(world, ["admin-reader/dev-table"])
+
+    assert world.reset()["round"] == 2
+    assert world.access() == list(cat.start)
+    assert world.ddb.scan(TableName=cat.table_name("dev-table"))["Count"] == 1
+    for old in (used, waiting):
+        with pytest.raises(Rejected, match="stale"):
+            approver.apply(world, old)
+    entries = world.ledger.entries()
+    assert [e.round for e in entries] == [1, 1, 1, 1, 2, 2]
+    assert audit.check_chain(entries, approver.public) == []
+    assert audit.check_live(world.iam, world.ledger, cat, ACCOUNT) == []
+    assert approver.change(world, [FIX])[1]["ok"]
+
+
+def test_reset_cuts_off_an_unfinished_change(world, approver, monkeypatch):
+    p = approver.propose(world, [FIX], [EXCESS])
+    with monkeypatch.context() as m:
+        m.setattr(access, "grant", lambda *_args: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            approver.apply(world, p)
+    world.reset()
+    with pytest.raises(Rejected, match="stale"):
+        approver.apply(world, p)
+    assert audit.check_chain(world.ledger.entries(), approver.public) == []
+
+
+def test_aws_limits_a_hijacked_reset_to_the_starting_access(cat, world):
+    iam = world.client("reset", "iam")
+    for item in set(cat.accesses) - set(cat.start):
+        with pytest.raises(ClientError, match="AccessDenied"):
+            access.grant(iam, cat, ACCOUNT, item)
+
+
 def test_two_writers_cannot_take_the_same_ledger_slot(world, approver):
     approver.change(world, [FIX])
     with pytest.raises(Rejected, match="stale"):
@@ -133,9 +172,9 @@ def test_ledger_tampering_is_detected(world, approver):
     approver.change(world, [FIX])
     entries = world.ledger.entries()
     assert audit.check_chain(entries, approver.public) == []
-    p = Proposal.from_json(entries[0].proposal)
+    p = Proposal.from_json(entries[2].proposal)
     forged = dataclasses.replace(p, after=(EXCESS,)).to_json()
-    edited = [dataclasses.replace(entries[0], proposal=forged), entries[1]]
+    edited = [*entries[:2], dataclasses.replace(entries[2], proposal=forged), entries[3]]
     assert any("altered" in x for x in audit.check_chain(edited, approver.public))
     assert audit.check_chain(entries[1:], approver.public)
     assert audit.check_chain(entries, "00" * 32)

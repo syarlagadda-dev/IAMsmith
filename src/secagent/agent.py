@@ -62,10 +62,12 @@ def run(
     if hidden := [r for r in scope if cat.readers[r] > cat.agent_clearance]:
         raise ValueError(f"the agent is not cleared to manage {hidden}")
     last = ledger.last()
-    if last and last.status == "intent":
-        raise RuntimeError(f"ledger entry #{last.seq} is unfinished; re-send that approval first")
+    if last and last.unfinished:
+        fix = "re-send that approval" if last.status == "intent" else "run the reset again"
+        raise RuntimeError(f"ledger entry #{last.seq} is unfinished; {fix} first")
     seq, granted = last.seq if last else 0, access.current(iam, cat)
-    emit({"event": "start", "task": task, "scope": scope, "ledger_seq": seq, "granted": granted})
+    emit({"event": "start", "round": last.round if last else 0, "task": task, "scope": scope,
+          "ledger_seq": seq, "granted": granted})  # fmt: skip
 
     logs = [observer.reader_log(reader) for reader in scope]
     rows = [observer.table_rows(t) for t, level in cat.tables.items() if level <= cat.agent_rows]
