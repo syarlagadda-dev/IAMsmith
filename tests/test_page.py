@@ -273,3 +273,59 @@ def test_the_page_shows_what_is_approved_not_what_the_server_says(cat, page):
     card = page.locator("#plan")
     expect(card.get_by_role("listitem")).to_contain_text("Revokedev-reader → client-table")
     expect(card.get_by_text("This Lambda is cleared for that table.")).to_be_visible()
+
+
+def test_a_sign_in_that_runs_out_leads_back_to_the_same_place(page):
+    """Refuse calls the way the server does once a token is an hour old."""
+    refuse = {"status": 401, "json": {"error": "sign_in"}}
+    box, talk = page.get_by_label("Ask a question"), page.locator(".talk > li")
+    dialog = page.get_by_role("dialog")
+    sign_in(page)
+    click(page, "Run the Lambdas")
+    expect(page.locator("#lambda-logs tbody tr")).to_have_count(18, timeout=20_000)
+    click(page, "Ask the agent to review")
+    expect(page.locator("#plan")).to_be_visible(timeout=20_000)
+
+    def back_in():
+        page.unroute("**/api/**")
+        dialog.get_by_role("button", name="Sign in").click()
+        page.get_by_label("Email").fill("someone@example.com")
+        page.get_by_label("Password").fill("a password")
+        click(page, "Sign in")
+
+    # A message that was refused is still there afterwards, and has not been sent.
+    page.route("**/api/**", lambda route: route.fulfill(**refuse))
+    box.fill("Good, but leave dev-reader alone for now")
+    click(page, "Send")
+    expect(dialog.get_by_text("nothing was approved")).to_be_visible()
+    expect(talk).to_have_count(1)  # the chat is still behind it
+    shot(page, "8-timeout")
+    back_in()
+    expect(box).to_have_value("Good, but leave dev-reader alone for now")
+    expect(talk).to_have_count(1)
+    click(page, "Send")
+    expect(talk).to_have_count(2, timeout=20_000)
+    expect(box).to_have_value("")
+
+    # Build is not pressed again on the person's behalf. The same plan is on screen.
+    page.get_by_role("button", name="Plan 1", exact=True).click()
+    before = page.world.access()
+    page.route("**/api/**", lambda route: route.fulfill(**refuse))
+    click(page, "Build plan 1")
+    expect(dialog).to_be_visible()
+    back_in()
+    expect(page.get_by_role("button", name="Build plan 1")).to_be_enabled()
+    assert (page.world.access(), page.world.approvals()) == (before, {})
+
+    # The server took this one, and the time ran out while the agent was working.
+    page.route("**/api/state", lambda route: route.fulfill(**refuse))
+    box.fill("What is wrong?")
+    click(page, "Send")
+    expect(dialog.get_by_text("The agent keeps working")).to_be_visible(timeout=20_000)
+    expect(dialog.get_by_text("nothing was approved")).to_have_count(0)
+    page.unroute("**/api/state")
+    back_in()
+    expect(talk).to_have_count(3, timeout=20_000)
+    expect(box).to_have_value("")
+    assert page.evaluate("sessionStorage.getItem('left-off')") is None
+    assert page.problems == []

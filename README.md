@@ -117,6 +117,9 @@ code from an authenticator app, and the page never sees any of them. The server 
 for this page and not expired. Anyone who gets in is trusted to make the decisions, so only invited
 people do.
 
+A sign-in lasts an hour. When it runs out, the page asks you to sign in again and then brings you back to the
+same chat and plan, with any unsent message still in the box. It never presses Build for you.
+
 **What you see is what you approve.** The page draws the plan from the exact text it sends when you
 press Build, and not from what the agent says about it. A newer plan cannot slip in. It uses a copy of
 the catalog that ships with the page.

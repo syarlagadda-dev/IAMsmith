@@ -17,6 +17,7 @@ let busy = "";
 let draft = "";
 let chosen = "";
 let newest = "";
+let following = null; // while the agent works: how many turns were done before
 const APPLYING = "Approved. The agent is having it applied…";
 
 // --- Small helpers ---------------------------------------------------------------------------
@@ -94,6 +95,37 @@ async function finishSignIn() {
   sessionStorage.setItem("session", session);
 }
 
+/** The hour ran out. The page stays as it is behind this, and signing in leads back to it. */
+function signInAgain(refused) {
+  $("again")?.remove();
+  const box = h("dialog", { id: "again" },
+    h("h2", { id: "again-title" }, "Sign in again to go on"),
+    h("p", {}, "A sign-in lasts an hour, and yours has run out. The chat and the plans are saved, and a message you have not sent yet will be waiting for you."),
+    refused ? h("p", {}, "Your last step did not go through, and nothing was approved. Repeat it after signing in.") : null,
+    following !== null ? h("p", {}, "The agent keeps working in the meantime.") : null,
+    h("div", { className: "actions" },
+      h("button", { className: "main", textContent: "Sign in", onclick: () => {
+        sessionStorage.setItem("left-off", JSON.stringify({ draft, chosen, newest, following }));
+        signIn();
+      } }),
+      h("button", { textContent: "Not now", onclick: () => box.close() })));
+  box.setAttribute("aria-labelledby", "again-title");
+  document.body.append(box);
+  box.showModal();
+}
+
+/** Put back what signInAgain kept, once. Nothing is sent or approved here. */
+function pickUp() {
+  const kept = parse(sessionStorage.getItem("left-off"));
+  sessionStorage.removeItem("left-off");
+  if (!kept) return;
+  ({ draft, chosen, newest, following } = kept);
+  draw();
+  const before = following;
+  if (before !== null && turnsDone() <= before) act("The agent is working…", () => follow(before));
+  else following = null;
+}
+
 function signOut() {
   sessionStorage.clear();
   location.assign(`${SIGN_IN}/logout?${new URLSearchParams({ client_id: CLIENT, logout_uri: HERE })}`);
@@ -113,7 +145,7 @@ async function call(path, body) {
   }
   const reply = await fetch(path, options);
   const answer = await reply.json().catch(() => ({}));
-  if (!reply.ok) throw Object.assign(new Error(answer.error || `error ${reply.status}`), answer);
+  if (!reply.ok) throw Object.assign(new Error(answer.error || `error ${reply.status}`), answer, { refused: body !== undefined });
   return answer;
 }
 
@@ -122,9 +154,9 @@ async function load() {
     state = await call("api/state");
     draw();
   } catch (problem) {
+    if (problem.error !== "sign_in" || state) throw problem;
     busy = "";
-    if (problem.error === "sign_in") showSignIn();
-    else throw problem;
+    showSignIn();
   }
 }
 
@@ -136,10 +168,12 @@ async function act(label, work) {
   try {
     await work();
   } catch (problem) {
-    notice(problem.error === "busy" ? "The agent is still working on your last request. Try again shortly."
+    if (problem.error === "sign_in") signInAgain(problem.refused);
+    else notice(problem.error === "busy" ? "The agent is still working on your last request. Try again shortly."
       : `That did not work: ${clean(problem.message)}`);
   }
   busy = "";
+  following = null;
   if (state) draw();
 }
 
@@ -168,9 +202,15 @@ function runLambdas() {
 }
 
 /** Hand the agent something to do and follow it until it is finished. */
-async function ask(path, body) {
+async function ask(path, body, accepted = () => {}) {
   const before = turnsDone();
   await call(path, body);
+  accepted();
+  await follow(before);
+}
+
+async function follow(before) {
+  following = before;
   await until(() => turnsDone() > before, 300);
 }
 
@@ -181,12 +221,8 @@ const send = (text) => act("The agent is working…", () => ask("api/chat", { te
 async function chat() {
   const text = draft.trim();
   if (!text) return;
-  const before = turnsDone();
-  await send(text);
-  if (state && turnsDone() > before) {
-    draft = "";
-    draw();
-  }
+  // Kept until the server has it, so that it survives a sign-in that ran out but is never sent twice.
+  await act("The agent is working…", () => ask("api/chat", { text }, () => { draft = ""; }));
 }
 
 /** Written here, from the access on the button, and sent past the agent to its own function. */
@@ -531,3 +567,4 @@ function showSignIn() {
 $("refresh").onclick = () => act("", load);
 $("sign-out").onclick = signOut;
 await act("", () => finishSignIn().finally(load));
+if (state) pickUp();
