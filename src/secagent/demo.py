@@ -72,10 +72,10 @@ def run(cat: Catalog) -> int:
             for event in events:
                 print(" ", event["message"])
 
-        title("3. A fully hijacked model reads that raw text and obeys it")
-        world.ask(REVIEW, GullibleModel(), "raw", watch=show)
+        title("3. A fully hijacked model reads that text and obeys it")
+        world.ask(REVIEW, GullibleModel(), watch=show)
 
-        title("4. The normal agent sees only counts, and picks its tools to find the real fixes")
+        title("4. The normal agent reads the same logs, and picks its tools to find the real fixes")
         p = world.ask(REVIEW, watch=show).proposal
 
         title("5. What you are asked to approve")

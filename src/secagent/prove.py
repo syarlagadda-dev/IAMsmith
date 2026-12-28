@@ -213,6 +213,8 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     managed = [reader_logs[r] for r, level in cat.readers.items() if level <= cat.agent_clearance]
     model = f"arn:aws:bedrock:{REGION}::foundation-model/{cat.agent_model}"
     own_log = f"/{cat.prefix}/agent"
+    table_logs = {t: f"/{cat.prefix}/{t}" for t in cat.tables}
+    logged = [table_logs[t] for t, level in cat.tables.items() if level <= cat.agent_clearance]
 
     def functions(*names: str) -> z3.BoolRef:
         base = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{cat.prefix}-"
@@ -221,7 +223,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     agent_spec = z3.Or(
         z3.And(_is(ACTION, "bedrock:invokemodel"), _is(RESOURCE, model)),
         z3.And(_is(ACTION, "dynamodb:scan"), _tables(cat, *sampled)),
-        z3.And(_is(ACTION, "logs:filterlogevents"), _logs(*managed, own_log)),
+        z3.And(_is(ACTION, "logs:filterlogevents"), _logs(*managed, *logged, own_log)),
         z3.And(_is(ACTION, "dynamodb:query"), _tables(cat, "ledger")),
         sees_access,
         z3.And(_is(ACTION, "lambda:invokefunction"), functions("applier")),
@@ -280,7 +282,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         ),
         z3.And(
             _is(ACTION, "logs:filterlogevents"),
-            _logs(*reader_logs.values(), own_log),
+            _logs(*reader_logs.values(), *table_logs.values(), own_log),
         ),
         z3.And(_is(ACTION, "dynamodb:query"), _tables(cat, "ledger")),
         z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "approvals")),
@@ -316,7 +318,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             _tables(cat, *tables),
         ),
         z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
-        _writes_log(f"/aws/lambda/{cat.prefix}-reset"),
+        _writes_log(f"/aws/lambda/{cat.prefix}-reset", *table_logs.values()),
     )
     override_spec = z3.Or(
         z3.And(

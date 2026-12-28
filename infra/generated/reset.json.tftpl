@@ -125,14 +125,17 @@
       ]
     },
     {
-      "Sid": "WriteOwnLog",
+      "Sid": "WriteLogs",
       "Effect": "Allow",
       "Action": [
         "logs:CreateLogStream",
         "logs:PutLogEvents"
       ],
       "Resource": [
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-reset:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-reset:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/client-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/dev-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/admin-table:*"
       ]
     }
   ]

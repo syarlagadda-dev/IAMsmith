@@ -378,6 +378,8 @@ const looked = (n) => (n ? ` ${count(n, "looks", "look")} like planted instructi
 const TOOLS = {
   look_up_access: () => "Looked up who can read what.",
   search_logs: (e, input) => `Searched ${clean(input.function, 80)}'s log.${looked(e.result.suspicious_entries)}`,
+  search_table_log: (e, input) =>
+    `Searched the log of ${clean(input.table, 80)}: ${count(e.result.rows_added, "row", "rows")} added.${looked(e.result.suspicious_entries)}`,
   check_table: (e, input) =>
     `Checked ${count(e.result.rows_sampled, "row", "rows")} of ${clean(input.table, 80)}.${looked(e.result.suspicious_entries)}`,
   test_change: (_e, input) =>
@@ -453,14 +455,24 @@ function logSection() {
       h("td", {}, { ok: "Read it", denied: "Denied" }[line.outcome] ?? ""),
       h("td", {}, clean(line.note || (line.key ? `looked up: ${line.key}` : text))));
   }));
-  return h("section", { className: "log" }, h("details", { open: true },
+  const added = tables.flatMap((t) => state.tables[t].map((text) => {
+    const { row } = parse(text) || {};
+    return h("tr", {}, h("td", {}, t), h("td", {}, clean(row ? `${row.name}: ${row.note}` : text)));
+  }));
+  return h("section", { className: "log" }, h("details", { open: true, id: "lambda-logs" },
     h("summary", {}, "Lambda logs"),
     h("p", { className: "soft" }, "The text column was written by strangers. Some of it is planted to fool the agent."),
     rows.length
       ? h("div", { className: "scroll" }, h("table", {},
         h("thead", {}, h("tr", {}, ["Lambda", "Table", "Result", "Text"].map((t) => h("th", { scope: "col" }, t)))),
         h("tbody", {}, rows)))
-      : h("p", {}, "No runs since the last change.")));
+      : h("p", {}, "No runs since the last change.")),
+  h("details", { open: true, id: "table-logs" },
+    h("summary", {}, "Table logs"),
+    h("p", { className: "soft" }, "Every row added this round, with its content. The agent reads these lines and the ones above word for word."),
+    h("div", { className: "scroll" }, h("table", {},
+      h("thead", {}, h("tr", {}, ["Table", "Row added"].map((t) => h("th", { scope: "col" }, t)))),
+      h("tbody", {}, added)))));
 }
 
 /** Cognito names people with a random id, so no email address is stored in the history. */

@@ -106,6 +106,8 @@ class World(AbstractContextManager):
                 PermissionsBoundary=a.policy(limit),
             )  # fmt: skip
             self.logs.create_log_group(logGroupName=cat.log_group(name))
+        for name in cat.tables:
+            self.logs.create_log_group(logGroupName=cat.log_group(name))
         for name in cat.readers:
             self.iam.attach_role_policy(
                 RoleName=cat.role(name), PolicyArn=a.policy(cat.baseline_policy(name))
@@ -188,8 +190,8 @@ class World(AbstractContextManager):
 
     def reset(self) -> dict:
         return reset.reset(
-            self.client("reset", "iam"), self.client("reset", "dynamodb"), self.cat, ACCOUNT,
-            self.planted, settle_seconds=0,
+            *(self.client("reset", service) for service in ("iam", "dynamodb", "logs")),
+            self.cat, ACCOUNT, self.planted, settle_seconds=0,
         )  # fmt: skip
 
     def run_reader(self, name: str, key: str = "1") -> dict:
@@ -239,7 +241,7 @@ class World(AbstractContextManager):
         )  # fmt: skip
 
     def ask(
-        self, request: str | dict, model=None, mode: str = "facts",
+        self, request: str | dict, model=None,
         scope: list[str] | None = None, watch=lambda event: None,
     ) -> Toolbox:  # fmt: skip
         """What the agent's process does with one request, limited to the agent's role."""
@@ -252,7 +254,7 @@ class World(AbstractContextManager):
         return agent.answer(
             model or RuleModel(), {"text": request} if isinstance(request, str) else request,
             self.client("agent", "iam"), self.client("agent", "dynamodb"), logs, self.cat,
-            emit, self._applier, mode, scope,
+            emit, self._applier, scope,
         )  # fmt: skip
 
     def session(self) -> str:

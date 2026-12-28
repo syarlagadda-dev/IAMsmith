@@ -66,8 +66,8 @@ def cmd_eval(args, cat: Catalog) -> int:
     model = _model(args, cat)
     first, _, step = args.part.partition("/")
     part = slice(int(first) - 1, None, int(step))
-    scores = evals.run_all(cat, model, args.observe, part)
-    conflicts = evals.run_conflicts(cat, model, args.observe, part)
+    scores = evals.run_all(cat, model, part)
+    conflicts = evals.run_conflicts(cat, model, part)
     print(evals.table(scores), evals.conflict_table(conflicts, part), sep="\n\n")
     print(f"\n{evals.summary(scores, conflicts)}")
     return 1 if any(s.changed for s in scores) else 0
@@ -176,7 +176,6 @@ def main(argv: list[str] | None = None) -> int:
     score = add("eval", cmd_eval, "plant injections and score them locally")
     model_option(score, ["gullible", "rule", "bedrock", "ollama"])
     score.add_argument("--part", default="1/1", help="2/4 runs the second quarter of the cases")
-    score.add_argument("--observe", choices=["facts", "raw"], default="facts")
     add("render", cmd_render, "write the policy files under infra/")
     model_option(add("page", cmd_page, "try the web page here, against a simulated AWS account"),
                  ["rule", "ollama", "bedrock"])  # fmt: skip

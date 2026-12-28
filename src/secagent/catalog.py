@@ -60,8 +60,10 @@ class Catalog:
         return f"{self.prefix}-{name}"
 
     def log_group(self, name: str) -> str:
-        """The agent is the one part that is not a Lambda function."""
-        return f"/{self.prefix}/agent" if name == "agent" else f"/aws/lambda/{self.role(name)}"
+        """Lambda names its own groups. The agent and the tables have theirs under the prefix."""
+        if name == "agent" or name in self.tables:
+            return f"/{self.prefix}/{name}"
+        return f"/aws/lambda/{self.role(name)}"
 
     @property
     def page_scope(self) -> str:

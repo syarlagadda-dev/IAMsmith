@@ -22,6 +22,9 @@
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/client-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/dev-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/admin-table:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
       ]
     },

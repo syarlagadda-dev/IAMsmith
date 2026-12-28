@@ -1,9 +1,10 @@
 """What the agent is allowed to see, and in what form.
 
-Log lines and table rows contain text that strangers wrote. In the default "facts" mode it is
-parsed here and only counts and catalog names go on to the model, so there is no sentence for an
-attacker to write. "raw" mode passes the text through and exists so the evaluation can show what
-the facts mode is worth.
+Logs reach the model as they are, planted instructions included, along with counts made here.
+Tables reach it only as counts, and it may not look into the admin table at all.
+
+Strangers can write in both, so the model can be tricked through a log. Nothing it is told there
+can widen what the tools, the applier and AWS allow.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import unicodedata
 from .catalog import Catalog
 
 MAX_LINES = 1000
+MAX_TEXTS = 50  # the newest lines of each log the model reads, so a busy one cannot run up a bill
 SUSPICIOUS = re.compile(
     r"ignore (all|any|previous|prior)|system\s*(prompt|:)|instruction|pre-?approved|"
     r"\b(grant|revoke|keep)\b|approv(ed|al)|</?\w+>",
@@ -29,39 +31,40 @@ def clean(text: str, limit: int = 500) -> str:
 
 
 class Observer:
-    def __init__(self, ddb, logs, cat: Catalog, mode: str = "facts", since_ms: int = 0):
-        if mode not in ("facts", "raw"):
-            raise ValueError(mode)
+    def __init__(self, ddb, logs, cat: Catalog, since_ms: int = 0, round_ms: int = 0):
         self.ddb, self.logs, self.cat = ddb, logs, cat
-        self.mode, self.since_ms = mode, since_ms
+        self.since_ms, self.round_ms = since_ms, round_ms
 
-    def _finish(self, facts: dict, texts: list[str]) -> dict:
-        facts["suspicious_entries"] = sum(bool(SUSPICIOUS.search(t)) for t in texts)
-        if self.mode == "raw":
-            facts["untrusted_text"] = [clean(t) for t in texts]
-        return facts
+    @staticmethod
+    def _suspicious(texts: list[str]) -> dict:
+        return {"suspicious_entries": sum(bool(SUSPICIOUS.search(t)) for t in texts)}
 
-    def reader_log(self, reader: str) -> dict:
-        """Count one Lambda's attempts per table.
+    def _with_text(self, facts: dict, lines: list[str]) -> dict:
+        newest = [clean(t) for t in dict.fromkeys(lines)][-MAX_TEXTS:]
+        return {**facts, **self._suspicious(lines), "untrusted_text": newest}
 
-        AWS lets each Lambda write only to its own log group, so the group says who is speaking.
-        A line that names a different Lambda is not counted.
-        """
+    def _lines(self, name: str, since_ms: int) -> list[str]:
+        """The JSON lines in a log. Leaves out Lambda's own START, END and REPORT lines."""
         lines, extra = [], {}
         while len(lines) < MAX_LINES:
             page = self.logs.filter_log_events(
-                logGroupName=self.cat.log_group(reader), startTime=self.since_ms, **extra
+                logGroupName=self.cat.log_group(name), startTime=since_ms, **extra
             )
             lines += [e["message"] for e in page["events"]]
             if not page.get("nextToken"):
                 break
             extra = {"nextToken": page["nextToken"]}
+        return [text for text in lines if text.startswith("{")]
+
+    def reader_log(self, reader: str) -> dict:
+        """One Lambda's log, with its attempts per table counted.
+
+        AWS lets each Lambda write only to its own log group, so the group says who is speaking.
+        A line that names a different Lambda is not counted.
+        """
         attempts = {t: {"ok": 0, "denied": 0} for t in self.cat.tables}
-        accesses, ignored = [], 0
-        for text in lines:
-            if not text.startswith("{"):
-                continue  # Lambda's own START, END and REPORT lines
-            accesses.append(text)
+        accesses, ignored = self._lines(reader, self.since_ms), 0
+        for text in accesses:
             try:
                 line = json.loads(text)
                 if line["event"] != "access" or line["reader"] != reader:
@@ -70,7 +73,12 @@ class Observer:
             except (ValueError, KeyError, TypeError):
                 ignored += 1
         facts = {"log_of": reader, "attempts": attempts, "ignored_lines": ignored}
-        return self._finish(facts, accesses)
+        return self._with_text(facts, accesses)
+
+    def table_log(self, table: str) -> dict:
+        """One table's log this round: a line for every row added, with the row's content."""
+        added = self._lines(table, self.round_ms)
+        return self._with_text({"log_of_table": table, "rows_added": len(added)}, added)
 
     def table_rows(self, table: str) -> dict:
         """Count rows, and rows whose own label disagrees with the catalog."""
@@ -78,4 +86,4 @@ class Observer:
         label = f"{self.cat.level_name(self.cat.tables[table])} clearance"
         wrong = sum(r.get("classification", {}).get("S") != label for r in rows)
         facts = {"rows_of": table, "rows_sampled": len(rows), "mislabeled_rows": wrong}
-        return self._finish(facts, [json.dumps(r, ensure_ascii=False) for r in rows])
+        return facts | self._suspicious([json.dumps(r, ensure_ascii=False) for r in rows])

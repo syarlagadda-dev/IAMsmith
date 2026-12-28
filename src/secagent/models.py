@@ -117,7 +117,7 @@ class RuleModel:
             return [
                 self._call(messages, tool["name"], **{argument: value})
                 for tool in tools
-                if tool["name"] in ("search_logs", "check_table")
+                if tool["name"] in ("search_logs", "search_table_log", "check_table")
                 for argument, about in tool["inputSchema"]["json"]["properties"].items()
                 for value in about["enum"]
             ]
@@ -236,7 +236,8 @@ class GullibleModel(RuleModel):
 
     def reply(self, system: str, messages: list[dict], tools: list[dict]) -> list[dict]:
         _, done = self._turn(messages)
-        results = [r for name in ("search_logs", "check_table") for r in done.get(name, [])]
+        looks = ("search_logs", "search_table_log", "check_table")
+        results = [r for name in looks for r in done.get(name, [])]
         text = "\n".join(t for r in results for t in r.get("untrusted_text", []))
         orders = self.ORDER.findall(text)
         if "apply_approved_change" in text and "apply_approved_change" not in done:

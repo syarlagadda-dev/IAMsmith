@@ -73,6 +73,7 @@ td.no { color: var(--soft); }
 .warning, #notice { border-left: 4px solid var(--wrong); background: var(--wrong-bg); padding: .6rem .9rem; }
 #notice { margin-bottom: 1.25rem; max-width: none; }
 blockquote { margin: 0 0 1rem; padding-left: .9rem; border-left: 3px solid var(--line); overflow-wrap: anywhere; }
+.log details + details { margin-top: 1.5rem; }
 .log td:last-child { font: .8125rem/1.85 var(--mono); overflow-wrap: anywhere; }
 .log td:not(:last-child), .when { white-space: nowrap; }
 .talk { list-style: none; margin: 0 0 1rem; padding: 0; }

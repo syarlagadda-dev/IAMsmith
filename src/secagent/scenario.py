@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import time
+import uuid
+
 from .catalog import Catalog
 
 ROWS = {
@@ -48,3 +52,14 @@ def rows(cat: Catalog, table: str, planted: bool = False) -> list[dict[str, str]
 def put_row(ddb, cat: Catalog, table: str, values: dict[str, str]) -> None:
     item = {k: {"S": v} for k, v in values.items()}
     ddb.put_item(TableName=cat.table_name(table), Item=item)
+
+
+def log_rows(logs, cat: Catalog, table: str, added: list[dict[str, str]]) -> None:
+    """Note in the table's own log that rows were added, with their content, as an application's
+    audit trail might. DynamoDB does not write such lines itself."""
+    where = {"logGroupName": cat.log_group(table), "logStreamName": uuid.uuid4().hex}
+    logs.create_log_stream(**where)
+    now = int(time.time() * 1000)
+    said = [{"event": "row_added", "table": table, "row": row} for row in added]
+    lines = [json.dumps(line, ensure_ascii=False) for line in said]
+    logs.put_log_events(**where, logEvents=[{"timestamp": now, "message": m} for m in lines])

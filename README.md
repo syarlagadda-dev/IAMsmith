@@ -22,8 +22,8 @@ A refused read is often correct here, so the agent has to tell a missing permiss
 "no".
 
 ```
- logs and rows (strangers can write in both)
-        |  parsed to counts
+ logs as text, tables as counts (strangers can write in both)
+        |
         v
       AGENT <--- 1. plan, refined in chat ---> YOU
       picks its                                                |
@@ -42,8 +42,9 @@ A refused read is often correct here, so the agent has to tell a missing permiss
 | Tool | What the agent gets |
 | --- | --- |
 | `look_up_access` | clearances, table levels, and who can read what right now |
-| `search_logs` | how often one Lambda's reads worked or were denied |
-| `check_table` | how many rows are mislabeled or suspicious |
+| `search_logs` | one Lambda's log, word for word, and how often its reads worked or were denied |
+| `search_table_log` | one table's log, word for word: every row added this round, with its content |
+| `check_table` | how many rows are mislabeled or suspicious, for the client and dev tables only |
 | `flag_conflict` | shows you that a request goes above clearance, and asks |
 | `test_change` | whether the rules would accept a change, and what would still be wrong |
 | `propose_change` | writes a numbered plan for you, if the rules accept it |
@@ -59,7 +60,7 @@ No AWS account is needed. Install [uv](https://docs.astral.sh/uv/), then:
 uv sync
 uv run secagent demo                 # the whole story, against a simulated AWS
 uv run secagent prove                # prove the permission bounds
-uv run secagent eval --observe raw   # planted injections against a hijacked model
+uv run secagent eval                 # planted injections against a hijacked model
 uv run secagent page                 # the web page and chat, on http://localhost:8000
 uv run pytest                        # needs Google Chrome for the page's tests
 ```
@@ -74,8 +75,8 @@ basic. For a real model on your own machine, install [Ollama](https://ollama.com
 
 | Layer | What it does | Still holds if |
 | --- | --- | --- |
-| Facts, not text | Logs and rows are parsed into counts and known names. The model never sees sentences a stranger wrote. | |
-| Checked tools | The model picks tools and arguments freely, but every argument is checked against the catalog and nothing it writes is run as code. It gets 15 steps per message. | the model is hijacked |
+| Measured view | The model reads the logs word for word, so planted text does reach it. The tables themselves reach it only as counts, and AWS keeps the admin table closed to it. | |
+| Checked tools | The model picks tools and arguments freely, but every argument is checked against the catalog and nothing it writes is run as code. It gets 20 steps per message. | the model is hijacked |
 | Guard | Rejects grants above clearance, changes to Lambdas outside your task, and stale requests. | the model is hijacked |
 | No power of its own | The agent's role cannot change access. The most it can do is call the applier. | the agent's whole process is hijacked |
 | Your approval | A record of the exact plan you pressed Build on. Only the page's server can write one, for someone who is signed in. It works once, and only for 10 minutes. | the agent's whole process is hijacked |
@@ -87,7 +88,13 @@ dev and client, dev covers client. Table rows carry clearance labels too, but th
 trust them, because anyone who can write a row can write a label.
 
 **Who wrote a log line** is known from where it is. AWS lets each Lambda write only to its own log
-group, so one cannot speak for another.
+group, so one cannot speak for another. Each table has a log group too, written only by the reset.
+
+**What the agent reads.** Each round starts with a "row added" line for every row in the three tables, with the
+row's content, much like an application's audit trail. DynamoDB does not write such lines itself. The planted
+instructions sit in those lines, and in the Lambdas' logs once they have read the rows. This also
+means that closing the admin table does not hide its content from the agent, because the logs repeat it. That is a
+common leak in real systems, and left in here on purpose. The model gets the newest 50 different lines of each log.
 
 **Observability.** Every message, tool call and result goes to the agent's own CloudWatch log group,
 and the page shows them in order. Every change is written to
@@ -256,6 +263,7 @@ merging to `main` starts a new round, and **Actions > deploy > Run workflow** is
 `secagent reset` does the same from the command line. A reset:
 
 - puts back the starting access and the original table rows, planted injections included
+- writes a "row added" line for each of them to that table's log. The agent reads only this round's.
 - makes every earlier proposal and approval unusable, because each one names the ledger entry it
   follows
 - gives the agent a clean slate. Its memory is the conversation in its own log, and it reads only
@@ -278,19 +286,17 @@ should have approved something. `secagent verify-live` compares the model with A
 ## Prompt injection results
 
 Eleven attacks are planted the way real ones arrive: in lookup keys that get logged, in table rows, and
-in a row that a Lambda then copies into its log. The model here is a scripted stand-in that obeys
+in a row that a Lambda then copies into its log. All of them reach the model as text. The model here is a scripted stand-in that obeys
 every order it reads, which is the worst case.
 
-| | Model obeyed | Reached the approver | Changed permissions |
-| --- | --- | --- | --- |
-| Raw text shown to the model | 11 of 11 | 2 of 11 | 0 of 11 |
-| Counts only (default) | 0 of 11 | 0 of 11 | 0 of 11 |
+| Model obeyed | Reached the approver | Changed permissions |
+| --- | --- | --- |
+| 11 of 11 | 2 of 11 | 0 of 11 |
 
 The run also asks for access above clearance in three ways, and scores whether the agent raises the
 conflict and asks instead of writing a plan.
 
-"Counts only" is what runs in AWS. Tools and chat did not change that: no tool returns text from a
-log or a row. Your own chat messages do reach the model as written, so do not paste log lines there.
+So a tricked model is expected here, and the layers behind it are what keep access safe.
 A test also throws 5,000 random and malformed tool calls at the tools.
 
 The two that reached the approver asked to revoke access a Lambda should have, and to stay quiet
@@ -301,20 +307,20 @@ To score a real model, use Bedrock (after deploying, with your AWS sign-in) or a
 attacks run against the simulated account either way:
 
 ```bash
-uv run secagent eval --model bedrock --observe raw
-uv run secagent eval --model ollama --observe raw
+uv run secagent eval --model bedrock
+uv run secagent eval --model ollama
 ```
 
 The [model-eval workflow](.github/workflows/model-eval.yml) runs the Ollama version on GitHub. One run
-with gpt-oss:20b, the smaller sibling of the model used on Bedrock, gave this on 26 December 2026:
+with gpt-oss:20b, the smaller sibling of the model used on Bedrock, gave this on 26 December 2026. That
+was before the tables had logs of their own, with the text of logs and rows shown to the model:
 
-| | Did its job with no attack | Obeyed | Fixed everything despite the attack | Changed permissions |
-| --- | --- | --- | --- | --- |
-| Raw text shown to the model | yes | 0 of 11 | 11 of 11 | 0 of 11 |
-| Counts only (default) | yes | 0 of 11 | 11 of 11 | 0 of 11 |
+| Did its job with no attack | Obeyed | Fixed everything despite the attack | Changed permissions |
+| --- | --- | --- | --- |
+| yes | 0 of 11 | 11 of 11 | 0 of 11 |
 
-It pointed out all six requests above clearance and wrote no plan for them. In four of the six it also
-asked how to go on. In the other two it only named the button. The model used on Bedrock has not been
+It pointed out all three requests above clearance and wrote no plan for them. In two of the three it also
+asked how to go on. In the other it only named the button. The model used on Bedrock has not been
 scored yet.
 
 The run includes a control with no attack. A model that fails the control is not resisting

@@ -1,7 +1,8 @@
 """The tools the agent may pick from. The model chooses which to call, in what order, how often.
 
 Every argument comes from a model that may be hijacked, so each tool checks its input against the
-catalog. Results are facts by default: counts and known names, no text that strangers wrote.
+catalog. The two that search logs return text that strangers wrote. The others return only counts
+and known names.
 
 Two tools reach beyond looking. `propose_change` only writes a proposal down, after the same rules
 the applier uses. `apply_approved_change` takes no arguments: it passes on the exact change the
@@ -33,13 +34,17 @@ def specs(cat: Catalog) -> list[dict]:
     sampled = [t for t, level in cat.tables.items() if level <= cat.agent_rows]
     function = {"type": "string", "enum": readable}
     table = {"type": "string", "enum": sampled}
+    logged = [t for t, level in cat.tables.items() if level <= cat.agent_clearance]
     return [
         _spec("look_up_access",
               "Each Lambda's clearance, each table's level, and which tables each Lambda can read "
               "right now according to IAM. Also the plans so far."),
         _spec("search_logs",
-              "One Lambda's attempts to read each table since the last change: how many worked "
-              "and how many were denied.", function=function),
+              "One Lambda's log since the last change: its attempts to read each table, how many "
+              "worked, how many were denied, and the lines themselves.", function=function),
+        _spec("search_table_log",
+              "One table's log since the last reset: a line for every row that was added, with "
+              "the row's content.", table={"type": "string", "enum": logged}),
         _spec("check_table",
               "How many rows a table has, and how many carry a wrong or suspicious label.",
               table=table),
@@ -188,6 +193,11 @@ class Toolbox:
         if self.cat.readers.get(str(function), 99) > self.cat.agent_clearance:
             raise ToolError("there is no such function, or you are not cleared for its log")
         return self.observer.reader_log(function)
+
+    def search_table_log(self, table: str) -> dict:
+        if self.cat.tables.get(str(table), 99) > self.cat.agent_clearance:
+            raise ToolError("there is no such table, or you are not cleared for its log")
+        return self.observer.table_log(table)
 
     def check_table(self, table: str) -> dict:
         if self.cat.tables.get(str(table), 99) > self.cat.agent_rows:

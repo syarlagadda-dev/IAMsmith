@@ -159,8 +159,7 @@
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-reset",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-web:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-web",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/secagent_agent-*"
       ]
     },

@@ -128,6 +128,14 @@ resource "aws_cloudwatch_log_group" "this" {
   tags              = local.function_tags[each.key]
 }
 
+# What was added to each table. The reset function writes it and the agent reads it.
+resource "aws_cloudwatch_log_group" "table" {
+  for_each          = local.catalog.tables
+  name              = "/${local.prefix}/${each.key}"
+  retention_in_days = 30
+  tags              = { Component = "table", Clearance = each.value }
+}
+
 # --- Roles ----------------------------------------------------------------------------------
 
 data "aws_iam_policy_document" "lambda_trust" {
@@ -260,6 +268,7 @@ resource "aws_lambda_invocation" "reset" {
   depends_on = [
     aws_dynamodb_table.data,
     aws_dynamodb_table.ledger,
+    aws_cloudwatch_log_group.table,
     aws_iam_role_policy_attachment.baseline,
     aws_lambda_function.this,
     aws_iam_role_policy.agent,

@@ -1,10 +1,11 @@
-"""Starts a new round of the experiment: the planted access, the planted rows, a clean slate.
+"""Starts a new round of the experiment: the planted access and rows, and a clean slate.
 
 Terraform calls this on every apply. There is no AI here and the input is ignored. AWS lets this
 role add only the starting access in catalog.json.
 
 The agent keeps no memory of its own. What it could remember from an earlier round is in the
-Lambdas' logs and the ledger, so it reads only logs written after the last ledger entry.
+logs and the ledger, so it reads only the Lambdas' logs from after the last ledger entry, and the
+tables' logs from this round.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from .ledger import Ledger
 
 
 def reset(
-    iam, ddb, cat: Catalog, account: str, planted: bool = True, settle_seconds: float = 10
+    iam, ddb, logs, cat: Catalog, account: str, planted: bool = True, settle_seconds: float = 10
 ) -> dict:
     ledger, start = Ledger(ddb, cat.ledger_table), list(cat.start)
     # Recorded first, which makes every earlier proposal and approval unusable from here on.
@@ -32,6 +33,7 @@ def reset(
                 ddb.delete_item(TableName=name, Key=item)
         for values in wanted:
             scenario.put_row(ddb, cat, table, values)
+        scenario.log_rows(logs, cat, table, wanted)
 
     live = access.current(iam, cat)
     for item in sorted(set(live) - set(start)):
@@ -52,6 +54,7 @@ def reset(
 def handler(_event: dict, _context) -> dict:
     import boto3
 
-    result = reset(boto3.client("iam"), boto3.client("dynamodb"), load(), os.environ["ACCOUNT_ID"])
+    clients = (boto3.client(name) for name in ("iam", "dynamodb", "logs"))
+    result = reset(*clients, load(), os.environ["ACCOUNT_ID"])
     print(json.dumps({"event": "reset", **result}))
     return result

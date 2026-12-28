@@ -75,6 +75,10 @@ class Ledger:
             **{k: item[k]["S"] for k in ("status", "proposal", "approved_by", "prev_hash", "hash")},
         )
 
+    def round_start(self) -> int:
+        """When the newest reset began, in milliseconds."""
+        return next((e.at for e in reversed(self.entries()) if e.status == "resetting"), 0)
+
     def last(self) -> Entry | None:
         items = self._query(ScanIndexForward=False, Limit=1)["Items"]
         return self._entry(items[0]) if items else None

@@ -125,10 +125,11 @@ def agent(a: Arns) -> dict:
     cat = a.cat
     managed = [r for r, level in cat.readers.items() if level <= cat.agent_clearance]
     tables = [t for t, level in cat.tables.items() if level <= cat.agent_rows]
+    logged = [t for t, level in cat.tables.items() if level <= cat.agent_clearance]
     allows = [
         _allow("SampleRows", ["dynamodb:Scan"], [a.table(t) for t in tables]),
         _allow("ReadLogs", ["logs:FilterLogEvents"],
-               [a.logs(r) for r in (*managed, "agent")]),
+               [a.logs(n) for n in (*managed, *logged, "agent")]),
         _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], [a.role(r) for r in cat.readers]),
         _allow("AskModel", ["bedrock:InvokeModel"], [a.model()]),
         _allow("ReadLedger", ["dynamodb:Query"], [a.table("ledger")]),
@@ -245,7 +246,7 @@ def reset(a: Arns) -> dict:
                 [a.table(t) for t in cat.tables],
             ),
             _allow("AppendLedger", ["dynamodb:PutItem", "dynamodb:Query"], [a.table("ledger")]),
-            _allow("WriteOwnLog", LOG_WRITE, [a.logs("reset")]),
+            _allow("WriteLogs", LOG_WRITE, [a.logs(n) for n in ("reset", *cat.tables)]),
         ]
     )
 
@@ -264,7 +265,7 @@ def web(a: Arns) -> dict:
         [
             _allow("SeeAccess", looks, readers),
             _allow("ReadLogs", ["logs:FilterLogEvents"],
-                   [a.logs(n) for n in (*cat.readers, "agent")]),
+                   [a.logs(n) for n in (*cat.readers, *cat.tables, "agent")]),
             _allow("ReadLedger", ["dynamodb:Query"], [a.table("ledger")]),
             _allow("RecordApprovals", ["dynamodb:PutItem", "dynamodb:Query"],
                    [a.table("approvals")]),
@@ -295,11 +296,12 @@ PLAN_READS = {
 def _deployed(a: Arns) -> dict[str, list[str]]:
     cat = a.cat
     lambdas = [*cat.readers, "applier", "override", "reset", "web"]
-    groups = [a.logs(n) for n in (*lambdas, "agent")]
+    groups = [a.logs(n) for n in lambdas]
+    named = f"arn:aws:logs:{a.region}:{a.account}:log-group:/{cat.prefix}/*"  # agent and tables
     return {
         "Roles": [a.role(n) for n in (*lambdas, "agent")],
         "Tables": [a.table(t) for t in (*cat.tables, "ledger", "approvals")],
-        "Logs": [*(arn for g in groups for arn in (g, g[:-2])), a.runtime_logs()],
+        "Logs": [*(arn for g in groups for arn in (g, g[:-2])), named, a.runtime_logs()],
         "Functions": [a.function(n) for n in lambdas],
         "Budget": [f"arn:aws:budgets::{a.account}:budget/{cat.prefix}-tripwire"],
         "State": [f"arn:aws:s3:::{cat.prefix}-tfstate-{a.account}"],

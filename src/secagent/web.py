@@ -70,6 +70,7 @@ class Web:
         entries = self.ledger.entries()
         since = entries[-1].at if entries else 0
         reset = next((e.at for e in reversed(entries) if e.status == "reset"), 0)
+        opened = self.ledger.round_start()
         return {
             "now": int(time.time() * 1000),
             "you": who,
@@ -78,6 +79,7 @@ class Web:
             "round": entries[-1].round if entries else 0,
             "agent": self._lines("agent", reset),
             "lambdas": {r: self._lines(r, since) for r in self.cat.readers},
+            "tables": {t: self._lines(t, opened) for t in self.cat.tables},
             "history": [self._entry(e) for e in entries],
             "unfinished": self._unfinished(entries),
             "problems": audit.check_chain(entries, self.approvals.all())

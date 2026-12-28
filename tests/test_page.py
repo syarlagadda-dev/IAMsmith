@@ -174,10 +174,11 @@ def test_the_page_in_a_browser(cat, page):
     assert "code=" not in page.url
     expect(page.get_by_text("Too much access")).to_have_count(1)
     expect(page.get_by_text("Missing access")).to_have_count(2)
+    expect(page.locator("#table-logs tbody tr")).to_have_count(6)
     shot(page, "2-start")
 
     click(page, "Run the Lambdas")
-    expect(page.locator(".log tbody tr")).to_have_count(18, timeout=20_000)
+    expect(page.locator("#lambda-logs tbody tr")).to_have_count(18, timeout=20_000)
     expect(page.get_by_text("<img src=x").first).to_be_visible()  # shown as text
     click(page, "Ask the agent to review")
     card = page.locator("#plan")
