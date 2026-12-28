@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One-time setup, run by you in AWS CloudShell (us-east-1). Safe to run again.
 #
-#   git clone https://github.com/syarlagadda-dev/Security-Agent.git
-#   bash Security-Agent/infra/bootstrap.sh
+#   git clone https://github.com/syarlagadda-dev/IAMsmith.git
+#   bash IAMsmith/infra/bootstrap.sh
 #
 # It creates, all named iamsmith-*:
 #   - trust between AWS and GitHub Actions, so no access key is ever stored
@@ -21,7 +21,7 @@ set -euo pipefail
 REGION=us-east-1
 # GitHub puts the owner and repository ids in the token for repositories created after
 # 15 July 2026. A deleted and re-created repository of the same name would not match.
-REPO="repo:syarlagadda-dev@226735324/Security-Agent@1512779418"
+REPO="repo:syarlagadda-dev@226735324/IAMsmith@1512779418"
 ISSUER=token.actions.githubusercontent.com
 
 cd "$(dirname "$0")/bootstrap"
@@ -121,7 +121,7 @@ fi
 cat <<TEXT
 
 Done. Next, two settings in GitHub under
-https://github.com/syarlagadda-dev/Security-Agent/settings
+https://github.com/syarlagadda-dev/IAMsmith/settings
 
   1. Environments > "production" (create it if it is not there)
        Required reviewers: none, because merging a pull request is the approval.

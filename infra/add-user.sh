@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Invite someone to the page, run by you in AWS CloudShell (us-east-1) after the first deployment.
 #
-#   bash Security-Agent/infra/add-user.sh
+#   bash IAMsmith/infra/add-user.sh
 #
 # Cognito emails them a temporary password, and has them choose their own when they first sign in.
 # It then shows a QR code to scan with an authenticator app, which every sign-in asks for from then on.

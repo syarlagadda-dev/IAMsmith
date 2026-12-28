@@ -249,7 +249,7 @@ and PKCE. That is set up once, between the page and Cognito, and not for each us
 Google Authenticator, Microsoft Authenticator, Authy, 1Password or Apple's Passwords app. An app set to
 make SHA-256 codes does not work with Cognito, which uses the usual SHA-1.
 
-**Lost phone.** The admin runs `bash Security-Agent/infra/reset-code.sh` in CloudShell. Cognito forgets the
+**Lost phone.** The admin runs `bash IAMsmith/infra/reset-code.sh` in CloudShell. Cognito forgets the
 old app and shows a new QR code at the next sign-in.
 
 **Today there is one user, who is also the admin.** *Planned, not built:* separate roles, such as people
@@ -363,8 +363,8 @@ accounts on the free plan are suspended after six months or when credits run out
 [`bootstrap.sh`](infra/bootstrap.sh), then in [CloudShell](https://console.aws.amazon.com/cloudshell/home?region=us-east-1):
 
 ```bash
-git clone https://github.com/syarlagadda-dev/Security-Agent.git
-bash Security-Agent/infra/bootstrap.sh
+git clone https://github.com/syarlagadda-dev/IAMsmith.git
+bash IAMsmith/infra/bootstrap.sh
 ```
 
 It finishes by listing what to do next. The script creates the few things the pipeline
@@ -375,7 +375,7 @@ After editing `catalog.json`, run `iamsmith render`, run the setup script again,
 
 **After the first deployment**, whose log ends with the address of your page:
 
-1. Invite yourself: `bash Security-Agent/infra/add-user.sh` in CloudShell. It asks for your email, and Cognito
+1. Invite yourself: `bash IAMsmith/infra/add-user.sh` in CloudShell. It asks for your email, and Cognito
    sends you a temporary password.
 2. Set the rule on `main`: in the repository's settings, **Rules > Rulesets > New ruleset > Import a ruleset**,
    and pick [`main-rule.json`](infra/main-rule.json). As the repository's admin you can still merge your own pull
@@ -384,7 +384,7 @@ After editing `catalog.json`, run `iamsmith render`, run the setup script again,
 4. [Create a GitHub App](https://github.com/settings/apps/new) with the repository permissions **Contents** and
    **Pull requests** set to read and write, no webhook, and nothing else. Generate a private key, and install the
    App on this repository only.
-5. Store its key: `bash Security-Agent/infra/connect-github.sh`. It refuses while the rule from step 2 is missing.
+5. Store its key: `bash IAMsmith/infra/connect-github.sh`. It refuses while the rule from step 2 is missing.
 
 Then sign in to the page and press **Start over**. When the findings are there, about a minute later, press **Ask the agent to
 review**.

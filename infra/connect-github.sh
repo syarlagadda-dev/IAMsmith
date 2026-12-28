@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Store the key of the page's GitHub App, run by you in AWS CloudShell (us-east-1).
 #
-#   bash Security-Agent/infra/connect-github.sh
+#   bash IAMsmith/infra/connect-github.sh
 #
 # First upload the .pem file you got from GitHub: Actions > Upload file, at the top right of
 # CloudShell. This puts it in Parameter Store, encrypted, and deletes the file. Only the page's
@@ -9,7 +9,7 @@
 set -euo pipefail
 
 export AWS_DEFAULT_REGION=us-east-1 AWS_PAGER=""
-REPO=syarlagadda-dev/Security-Agent
+REPO=syarlagadda-dev/IAMsmith
 
 # The App may push, so it could merge if main did not ask for an approval.
 APPROVALS=$(curl -fsS "https://api.github.com/repos/$REPO/rules/branches/main" |

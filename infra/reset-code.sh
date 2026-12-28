@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # For a lost or replaced phone, run by you in AWS CloudShell (us-east-1).
 #
-#   bash Security-Agent/infra/reset-code.sh
+#   bash IAMsmith/infra/reset-code.sh
 #
 # Forgets someone's authenticator app. They set up a new one the next time they sign in, right after
 # their password. If the old phone may be in the wrong hands, have them change that password too.
