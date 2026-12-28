@@ -9,12 +9,13 @@ import pytest
 from botocore.exceptions import ClientError
 from playwright.sync_api import expect, sync_playwright
 
-from secagent import local, scenario
+from secagent import access, local, scenario
+from secagent.models import HastyModel
+from secagent.proposal import Proposal
 from secagent.signin import NotSignedIn, SignIn, encode
 from secagent.sim import PERSON, UserPool, World, user_pool
 
-FIXES = {"added": ["admin-reader/dev-table", "dev-reader/dev-table"],
-         "removed": ["client-reader/admin-table"]}  # fmt: skip
+GRANT, REVOKE = ["admin-reader/dev-table", "dev-reader/dev-table"], ["client-reader/admin-table"]
 
 
 def ask(world, session, method="GET", path="/api/state", body=None):
@@ -95,21 +96,43 @@ def test_from_logs_to_an_approved_change(cat, world):
     lines = [json.loads(t) for r in cat.readers for t in state["lambdas"][r]]
     assert len(lines) == 18
     proposed = next(e for t in state["agent"] if (e := json.loads(t))["event"] == "proposed")
-    assert {k: proposed[k] for k in FIXES} == FIXES
+    assert (proposed["added"], proposed["removed"]) == (GRANT, REVOKE)
 
     text, before = proposed["proposal"], world.access()
     seen = []
     web = world.web()
     web.ask_agent = lambda _session, request: seen.append(request) or {"ok": True}
     assert web.respond("POST", "/api/approve", session, json.dumps({"proposal": text}))[0] == 200
-    assert seen == [{"approved": text}]  # the agent never gets the token
+    # The agent hears which plan it was. It never gets the token.
+    assert seen == [{"approved": Proposal.from_json(text).call.text()}]
     assert world.access() == before  # and nothing happens until the agent and applier act
     assert approve(world, session, text)["ok"]
     state = ask(world, session)[1]
-    assert state["history"][-1] | FIXES == state["history"][-1]
-    assert (state["problems"], state["unfinished"]) == ([], None)
+    assert (state["history"][-1]["grant"], state["history"][-1]["revoke"]) == (GRANT, REVOKE)
+    assert (state["problems"], state["unfinished"]) == ([], False)
+    old = json.dumps(json.loads(text) | {"created_at": 1, "expires_at": 2})
+    for plan, code in ((old, (409, "expired")), ("{}", (400, "malformed"))):
+        status, answer = ask(world, session, "POST", "/api/approve", {"proposal": plan})
+        assert (status, answer["error"]) == code
     world.reset()
     assert ask(world, session)[1]["agent"] == []
+
+
+def test_a_change_that_stopped_halfway_is_finished_with_the_same_approval(world, monkeypatch):
+    session = world.session()
+    assert ask(world, session, "POST", "/api/finish") == (409, {"error": "nothing_to_finish"})
+    for path in ("/api/run", "/api/review"):
+        ask(world, session, "POST", path)
+    events = [json.loads(line) for line in ask(world, session)[1]["agent"]]
+    text = next(e["proposal"] for e in events if e["event"] == "proposed")
+    with monkeypatch.context() as m:
+        m.setattr(access, "grant", lambda *_args: 1 / 0)
+        ask(world, session, "POST", "/api/approve", {"proposal": text})
+    assert ask(world, session)[1]["unfinished"]
+    assert ask(world, session, "POST", "/api/finish") == (200, {"ok": True})
+    state = ask(world, session)[1]
+    assert (state["problems"], state["unfinished"]) == ([], False)
+    assert state["access"] == list(Proposal.from_json(text).after)
 
 
 def test_the_server_role_cannot_change_or_read_data(cat, world):
@@ -207,7 +230,7 @@ def test_the_page_in_a_browser(cat, page):
     world.ask("Propose everything")
     click(page, "Build plan 2")
     expect(page.get_by_text("You approved.")).to_be_visible(timeout=20_000)
-    expect(page.get_by_text("Called the applier, which found your approval")).to_be_visible()
+    expect(page.get_by_text("It matched your approval, so the change was made.")).to_be_visible()
     expect(page.get_by_text("Still not right: dev-reader/dev-table")).to_be_visible()
     expect(page.get_by_text("Applied and verified")).to_be_visible()
     expect(page.get_by_text("Too much access")).to_have_count(0)
@@ -233,7 +256,10 @@ def test_the_page_in_a_browser(cat, page):
     expect(asked).to_have_text("Grantclient-reader → dev-tableAbove the access chart")
     shot(page, "6-off-chart")
     assert "client-reader/dev-table" not in world.access()
+    # This agent adds something of its own. The applier refuses all of it, and the page shows that.
+    world.model = HastyModel()
     click(page, "Build plan 5")
+    expect(page.get_by_text("Refused: nobody approved exactly this")).to_be_visible(timeout=20_000)
     expect(page.get_by_role("cell", name="Can read, your choice")).to_be_visible(timeout=20_000)
     expect(page.get_by_text("checks out")).to_be_visible()
     assert "client-reader/dev-table" in world.access()

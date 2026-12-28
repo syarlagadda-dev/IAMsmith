@@ -1,4 +1,4 @@
-"""Proposals, and the guard that vets them."""
+"""Plans, the calls that carry them out, and the guard that vets both."""
 
 from __future__ import annotations
 
@@ -19,6 +19,35 @@ class Rejected(Exception):
     def __init__(self, rule: str, detail: str):
         super().__init__(f"{rule}: {detail}")
         self.rule = rule
+
+
+@dataclass(frozen=True)
+class Call:
+    """What a person approves and what the agent sends to the applier: everything a plan changes.
+
+    Both are turned into the same text here, so they match only if they say exactly the same.
+    """
+
+    based_on: int  # the newest history entry when the plan was written
+    grant: tuple[str, ...]
+    revoke: tuple[str, ...]
+    keep: tuple[str, ...]  # access off the chart that exists already and stays
+
+    @classmethod
+    def read(cls, raw: object) -> Call:
+        if not isinstance(raw, dict) or set(raw) != {f.name for f in fields(cls)}:
+            raise Rejected("malformed", "a call needs based_on, grant, revoke and keep")
+        if type(raw["based_on"]) is not int:
+            raise Rejected("malformed", "based_on must be a number")
+        names = {}
+        for key in ("grant", "revoke", "keep"):
+            if not isinstance(raw[key], list) or not all(isinstance(x, str) for x in raw[key]):
+                raise Rejected("malformed", f"{key} must be a list of strings")
+            names[key] = tuple(sorted(set(raw[key])))
+        return cls(raw["based_on"], **names)
+
+    def text(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
 
 
 @dataclass(frozen=True)
@@ -61,6 +90,10 @@ class Proposal:
     @property
     def removed(self) -> list[str]:
         return sorted(set(self.before) - set(self.after))
+
+    @property
+    def call(self) -> Call:
+        return Call(self.base_seq, tuple(self.added), tuple(self.removed), self.keep)
 
 
 def build(

@@ -228,23 +228,23 @@ async function chat() {
 /** `text` is what the plan on screen was drawn from, so a newer plan cannot slip in. */
 function build(text) {
   return act(APPLYING, async () => {
-    await finish({ proposal: text });
+    await apply("api/approve", { proposal: text });
     if (!state) return;
     newest = plans().at(-1)?.id; // keep showing the plan that was built
     chosen = parse(text).id;
   });
 }
 
-/** Records your approval. The agent then calls the applier, which looks it up and decides. */
-async function finish(plan) {
+/** The agent writes a call to the applier, which compares it with your approval and decides. */
+async function apply(path, body) {
   const before = turnsDone();
   busy = APPLYING;
   draw();
-  await ask("api/approve", plan);
+  await ask(path, body);
   if (!state || turnsDone() === before) return;
-  const result = lastTurn().find((e) => e.event === "applied");
+  const result = lastTurn().filter((e) => e.event === "applied").at(-1);
   if (!result) notice("The agent did not call the applier, so nothing changed. Try again.");
-  else if (!result.ok) notice(`Nothing was changed. ${clean(result.rule)}: ${clean(result.detail)}`);
+  else if (!result.ok) notice(`Nothing was changed. The applier refused: ${refusal(result)}.`);
 }
 
 // --- Drawing ---------------------------------------------------------------------------------
@@ -296,12 +296,14 @@ function plans() {
   return agentEvents().filter((e) => e.event === "proposed").flatMap((e) => {
     const p = parse(e.proposal);
     if (!p) return [];
-    const applied = state.history.find((x) => x.status === "applied" && x.plan === p.id);
+    const same = (x, y) => String(x) === String(y);
+    const applied = state.history.find((x) => x.status === "applied" && x.based_on === p.base_seq
+      && same(x.grant, added(p)) && same(x.revoke, removed(p)) && same(x.keep, p.keep));
     let status = "Ready to build";
     if (applied) {
       // Checked against what IAM says now, not what the agent says.
-      const holds = applied.added.every((a) => state.access.includes(a))
-        && !applied.removed.some((a) => state.access.includes(a));
+      const holds = applied.grant.every((a) => state.access.includes(a))
+        && !applied.revoke.some((a) => state.access.includes(a));
       status = holds ? "Applied and verified" : "Applied, but access has changed since";
     } else if (p.base_seq !== last?.seq) status = "Outdated";
     else if (p.expires_at * 1000 < Date.now()) status = "Expired";
@@ -361,7 +363,7 @@ function unfinishedCard() {
   return h("section", { className: "ask" },
     h("h2", {}, "An approved change stopped halfway"),
     h("p", {}, "Finishing it uses the approval you already gave."),
-    button("Finish it", () => act("Finishing…", () => finish(state.unfinished)), "main"));
+    button("Finish it", () => act("Finishing…", () => apply("api/finish", {})), "main"));
 }
 
 function controls(hasPlan) {
@@ -388,10 +390,15 @@ const TOOLS = {
     `Tested a change. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
   propose_change: (_e, input) =>
     `Wrote a plan. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
-  apply_approved_change: (e) => (e.result.ok
-    ? "Called the applier, which found your approval and made the change."
-    : `Called the applier, which refused: ${clean(e.result.detail)}`),
+  apply_change: (e, input) => {
+    const keep = listed(input.keep);
+    return `Called the applier. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.${
+      keep.length ? ` Keep: ${ACCESS_WORDS(keep)}.` : ""} ${
+      e.result.ok ? "It matched your approval, so the change was made." : `Refused: ${refusal(e.result)}.`}`;
+  },
 };
+
+const refusal = (result) => clean(result.detail).replace(`${result.rule}: `, "");
 
 function toolStep(e) {
   if (e.result?.error) return `Tried ${clean(e.name, 80)}. Refused: ${clean(e.result.error)}`;
@@ -415,7 +422,8 @@ function turnView(events) {
   return h("li", {},
     h("p", { className: "you" }, h("span", { className: "who" }, "You"), text("asked").join(" ")),
     steps.length
-      ? h("ol", { className: "steps" }, steps.map((e) => h("li", {}, toolStep(e))))
+      ? h("ol", { className: "steps" }, steps.map((e) =>
+        h("li", { className: e.result?.ok === false ? "refused" : "" }, toolStep(e))))
       : null,
     text("said").map((t) => h("p", { className: "reply" }, h("span", { className: "who" }, "Agent"), t)),
     text("failed").map((t) => h("p", { className: "warning" }, `It stopped with an error: ${t}`)));
@@ -482,7 +490,7 @@ function historySection() {
   const say = {
     reset: () => "Reset to the starting access",
     resetting: () => "Reset started, not finished",
-    applied: (e) => `${who(e)} approved. Granted: ${ACCESS_WORDS(e.added)}. Revoked: ${ACCESS_WORDS(e.removed)}.${e.kept.length ? ` Kept: ${ACCESS_WORDS(e.kept)}.` : ""}`,
+    applied: (e) => `${who(e)} approved. Granted: ${ACCESS_WORDS(e.grant)}. Revoked: ${ACCESS_WORDS(e.revoke)}.${e.keep.length ? ` Kept: ${ACCESS_WORDS(e.keep)}.` : ""}`,
     intent: () => "Approved change started, not finished",
   };
   return h("section", {}, h("h2", {}, "History"),

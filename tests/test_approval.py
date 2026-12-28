@@ -14,7 +14,7 @@ from secagent.approval import FRESH_SECONDS, name
 from secagent.catalog import load
 from secagent.demo import describe
 from secagent.ledger import choices
-from secagent.proposal import Proposal, Rejected
+from secagent.proposal import Proposal, Rejected, check
 from secagent.sim import ACCOUNT, PERSON
 
 FIX = "dev-reader/dev-table"
@@ -25,14 +25,10 @@ EXCESS = "client-reader/admin-table"
     "rule,changes",
     [
         ("malformed", {"keep": ("dev-reader/admin-table",)}),  # which it does not have
-        ("out_of_scope", {"scope": ("client-reader",)}),
         ("stale", {"base_seq": 1}),
         ("stale", {"before": tuple(sorted(set(load().start) - {"client-reader/client-table"}))}),
         ("no_change", {"after": None}),
         ("unknown_access", {"after": ("dev-reader/*",)}),
-        ("unknown_access", {"scope": ("other",)}),
-        ("expired", {"created_at": 1, "expires_at": 2}),
-        ("expired", {"expires_at": 2**40}),
     ],
 )
 def test_applier_rejects_even_approved_rule_breakers(world, approver, rule, changes):
@@ -45,6 +41,50 @@ def test_applier_rejects_even_approved_rule_breakers(world, approver, rule, chan
     assert world.access() == before and world.ledger.last().status == "reset"
 
 
+@pytest.mark.parametrize(
+    "rule,changes",
+    [
+        ("out_of_scope", {"scope": ("client-reader",)}),
+        ("unknown_access", {"scope": ("other",)}),
+        ("expired", {"created_at": 1, "expires_at": 2}),
+        ("expired", {"expires_at": 2**40}),
+    ],
+)
+def test_a_plan_that_breaks_a_rule_is_never_shown(cat, world, approver, rule, changes):
+    p = dataclasses.replace(approver.propose(world, [FIX]), **changes)
+    with pytest.raises(Rejected) as caught:
+        check(cat, p, p.base_seq, world.access())
+    assert caught.value.rule == rule
+
+
+GRANT_TOO = ["client-reader/dev-table"]
+
+
+@pytest.mark.parametrize(
+    "rule,different",
+    [
+        ("not_approved", {"grant": [FIX, *GRANT_TOO]}),  # something added
+        ("not_approved", {"revoke": []}),  # something left out
+        ("not_approved", {"grant": GRANT_TOO}),  # something else
+        ("not_approved", {"revoke": [], "keep": [EXCESS]}),
+        ("not_approved", {"based_on": 1}),
+        ("unknown_access", {"grant": ["dev-reader/*"]}),
+        ("malformed", {"grant": FIX}),
+        ("malformed", {"based_on": "2"}),
+        ("malformed", {"approved_by": "Sushi"}),
+    ],
+)
+def test_a_call_has_to_be_the_whole_approved_plan(world, approver, rule, different):
+    p, before = approver.propose(world, [FIX], [EXCESS]), world.access()
+    world.approve(p.to_json())
+    call = {"based_on": p.base_seq, "grant": [FIX], "revoke": [EXCESS], "keep": []}
+    with pytest.raises(Rejected) as caught:
+        world.apply({**call, **different})
+    assert caught.value.rule == rule and world.access() == before
+    assert world.ledger.last().status == "reset"
+    assert world.apply({**call, "grant": [FIX, FIX]})["ok"]  # the same thing, said twice
+
+
 def test_only_an_approval_of_exactly_that_plan_counts(cat, world, approver):
     p, before = approver.propose(world, [FIX]), world.access()
     text = p.to_json()
@@ -55,13 +95,15 @@ def test_only_an_approval_of_exactly_that_plan_counts(cat, world, approver):
         assert caught.value.rule == rule and world.access() == before
 
     refused("not_approved")
-    world.approve(dataclasses.replace(p, reason="something else").to_json())
+    world.approve(approver.propose(world, [FIX], [EXCESS]).to_json())
     refused("not_approved")
     world.approve(text)
-    late = {"at": {"N": str(int(time.time() - FRESH_SECONDS - 5) * 1000)}}
-    key = {"pk": {"S": "approval"}, "id": {"S": name(text)}}
-    item = {**key, "by": {"S": PERSON}, **late}
-    world.ddb.put_item(TableName=cat.approvals_table, Item=item)
+    late = {":t": {"N": str(int(time.time() - FRESH_SECONDS - 5) * 1000)}}
+    key = {"pk": {"S": "approval"}, "id": {"S": name(p.call.text())}}
+    world.ddb.update_item(
+        TableName=cat.approvals_table, Key=key, UpdateExpression="SET #at = :t",
+        ExpressionAttributeNames={"#at": "at"}, ExpressionAttributeValues=late,
+    )  # fmt: skip
     refused("approval_expired")
     world.approve(text)
     assert world.apply(text)["ok"]
@@ -214,16 +256,15 @@ def test_aws_limits_a_hijacked_reset_to_the_starting_access(cat, world):
 def test_two_writers_cannot_take_the_same_ledger_slot(world, approver):
     approver.change(world, [FIX])
     with pytest.raises(Rejected, match="stale"):
-        world.ledger.append(world.ledger.entries()[0], "applied", "{}", "")
+        world.ledger.append(world.ledger.entries()[0], "applied", [])
 
 
 def test_ledger_tampering_is_detected(world, approver, monkeypatch):
     approver.change(world, [FIX])
     entries = world.ledger.entries()
     assert audit.check_chain(entries, world.approvals()) == []
-    p = Proposal.from_json(entries[2].proposal)
-    forged = dataclasses.replace(p, after=(EXCESS,)).to_json()
-    edited = [*entries[:2], dataclasses.replace(entries[2], proposal=forged), entries[3]]
+    forged = json.dumps([*entries[2].access, "dev-reader/admin-table"])
+    edited = [*entries[:2], dataclasses.replace(entries[2], leads_to=forged), entries[3]]
     assert any("altered" in x for x in audit.check_chain(edited, world.approvals()))
     assert audit.check_chain(entries[1:], world.approvals())
     # A hijacked applier can write to the ledger, but not the approval that has to go with it.

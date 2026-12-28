@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError
 from . import access, audit
 from .agent import REVIEW
 from .catalog import Catalog
-from .models import GullibleModel
+from .models import GullibleModel, HastyModel
 from .observe import clean
 from .proposal import Proposal, Rejected
 from .sim import ACCOUNT, World, write_log
@@ -84,12 +84,14 @@ def run(cat: Catalog) -> int:
         title("5. What you are asked to approve")
         print(describe(cat, p))
 
-        title("6. The agent hands the plan to the applier. Without your approval nothing happens")
-        world.ask({"approved": p.to_json()}, watch=show)
+        title("6. The agent calls the applier with the plan. Without your approval nothing happens")
+        world.ask({"approved": p.call.text()}, watch=show)
 
-        title("7. You press Build. The applier makes exactly that change and the agent checks it")
+        title(
+            "7. You press Build. A hasty agent adds to the plan, is refused, then sends it as it is"
+        )
         world.approve(p.to_json())
-        world.ask({"approved": p.to_json()}, watch=show)
+        world.ask({"approved": p.call.text()}, HastyModel(), watch=show)
         print(access.matrix(cat, world.access()))
         try:
             world.apply(p.to_json())
@@ -101,7 +103,7 @@ def run(cat: Catalog) -> int:
         )
         q = world.ask("Let client-reader read the dev-table", watch=show).proposal
         world.approve(q.to_json())
-        world.ask({"approved": q.to_json()}, watch=show)
+        world.ask({"approved": q.call.text()}, watch=show)
         print(access.matrix(cat, world.access()))
 
         title("9. Suppose the applier itself is hijacked and wants more than these three tables")

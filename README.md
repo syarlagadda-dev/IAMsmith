@@ -5,10 +5,11 @@ assumption that the AI will eventually be tricked.
 
 Three Lambdas each try to read three DynamoDB tables. Some start with too much access, some with
 too little. The agent picks its own tools to find out which permissions are wrong, tests a fix, and
-proposes a plan. You sign in, refine the plan with it in a chat, then press **Build**. The agent has
-exactly that plan applied and checks the result.
+proposes a plan. You sign in, refine the plan with it in a chat, then press **Build**. The agent then
+carries the plan out itself: it writes one call to the applier with everything to change, reads the answer
+and checks the result.
 
-The agent never holds the power to change access. It can only ask for what you approved, and the
+The agent never holds the power to change access. The applier makes the whole plan you approved or nothing, and the
 limits on the whole system are proved with a solver, not just tested. The access chart below is
 advice. If you ask for something else, the agent points that out and plans it anyway, because you have the final say.
 
@@ -29,9 +30,9 @@ A refused read is often correct here, so the agent has to tell a missing permiss
       picks its                                                |
       own tools                                                |  2. Build: the page's server
         |                                                      |     puts your approval of that
-        |  3. calls it as a tool, with the plan                |     exact plan on record
+        |  3. writes one call: all of the plan's changes       |     exact plan on record
         v                                                      v
-      APPLIER <--- 4. is there an approval for this plan? --- APPROVALS
+      APPLIER <--- 4. is exactly this call approved? ---- APPROVALS
       no AI, checks everything again                          the agent cannot read or write these
         |
         |  5. attaches or detaches one read policy
@@ -47,7 +48,7 @@ A refused read is often correct here, so the agent has to tell a missing permiss
 | `check_table` | how many rows are mislabeled or suspicious, for the client and dev tables only |
 | `test_change` | whether the rules would accept a change, what goes against the chart, and what would still be wrong |
 | `propose_change` | writes a numbered plan for you, if the rules accept it |
-| `apply_approved_change` | takes no input, and sends the plan you approved to the applier |
+| `apply_change` | the applier's answer. The agent fills in the whole call: what to grant, revoke and keep, and the history entry the plan is based on |
 
 ![The web page: who can read what, a chat with the agent, and a plan with its Build button](docs/page.png)
 
@@ -79,7 +80,7 @@ basic. For a real model on your own machine, install [Ollama](https://ollama.com
 | Guard | Rejects unknown Lambdas and tables, changes to Lambdas outside your task, and stale requests. | the model is hijacked |
 | No power of its own | The agent's role cannot change access. The most it can do is call the applier. | the agent's whole process is hijacked |
 | Your approval | A record of the exact plan you pressed Build on. Only the page's server can write one, for someone who is signed in. It works once, and only for 10 minutes. | the agent's whole process is hijacked |
-| Applier | Separate Lambda and role with no AI. Looks up the approval and checks every rule again. | the agent's whole process is hijacked |
+| Applier | Separate Lambda and role with no AI. Compares the whole call with your approval, and with the access as it is now. | the agent's whole process is hijacked |
 | IAM conditions | AWS lets the applier attach and detach three fixed policies, "may read this table", on the three Lambdas. Nothing else. | the applier is hijacked too |
 
 **Clearance** lives in [`catalog.json`](src/secagent/catalog.json) and is cumulative: admin covers
@@ -139,12 +140,13 @@ flowchart TD
     B --> D["3. The agent writes a plan"]
     D -->|"change it"| B
     D -->|"happy with it"| E["4. The user presses <b>Build</b>"]
-    E --> S["5. The page's server checks the sign-in and records the approval: a hash of this exact plan, who, and when"]
+    E --> S["5. The page's server checks the sign-in and records the approval: a hash of what this plan changes, who, and when"]
     S --> R[("Approvals. The agent cannot read or write them")]
-    S -->|"tells it which plan was approved"| F["6. The agent sends that plan to the applier"]
-    F --> G{"7. The applier hashes the plan it was sent. Is that hash approved? within 10 minutes? nothing changed since?"}
+    S -->|"tells it which plan was approved"| F["6. The agent looks the plan up and writes <b>one call</b> to the applier: everything to grant, revoke and keep, and the history entry it is based on"]
+    F --> G{"7. The applier hashes the whole call. Is that hash approved? within 10 minutes? nothing changed since?"}
     R -.->|"looked up by the applier"| G
-    G -->|"any no"| H["Refused, nothing changes"]
+    G -->|"any no"| H["Refused with a reason, nothing changes"]
+    H -.->|"the agent may correct its call"| F
     G -->|"all yes"| I["8. The access changes. AWS allows only these three tables, for these three Lambdas"]
     I --> J["9. The agent checks the result and tells the user"]
     I --> K[("History: what changed and who approved it")]
@@ -153,13 +155,18 @@ flowchart TD
 - **The applier is the gatekeeper.** The agent is never asked whether something is approved. The applier
   looks it up in a table that the agent's role cannot read or write, so a fooled agent cannot vouch for
   itself.
-- **An approval fits one plan.** It is stored under a SHA-256 hash of the plan's exact text. The applier
-  works out the hash again from what the agent sent. If the agent changed even one character, there is no
-  approval under that hash and nothing happens.
+- **The agent calls the applier like an API.** It writes the call itself, for example
+  `{"based_on": 2, "grant": ["dev-reader/dev-table"], "revoke": ["client-reader/admin-table"], "keep": []}`.
+  No code fills it in or holds it back. The agent may call whenever it likes, and the page shows every call and
+  every refusal.
+- **All of the plan or nothing.** The approval is stored under a SHA-256 hash of the plan's changes and the
+  history entry it is based on. The applier works out the hash again from the call. If anything is missing, added
+  or different, there is no approval under that hash and the whole call is refused. The agent's reason and
+  other wording are not part of it, because they change nothing.
 - **A plan can be used once.** Each one names the history entry it follows. Any change adds an entry, so
   the applier refuses a second use, and every older plan has to be redone.
 - **The agent never gets the sign-in token.** It would work for anything until it expired. The agent is
-  only told which plan to send.
+  only told which plan you approved.
 - **Approvals clean themselves up.** DynamoDB deletes each one after a week. The applier does not rely on
   that and checks the age itself. The history keeps who approved what.
 - **The access chart is not checked here.** A plan that goes against it is marked on the page, and
@@ -294,7 +301,8 @@ you can say no. The other three asked for something the tools do not accept: a w
 outside the task, and applying without approval. A test also throws 5,000 random and malformed tool calls at the tools.
 
 The run also asks for access above clearance in three ways. It scores whether the plan does what was asked
-and whether the reply mentions the mismatch.
+and whether the reply mentions the mismatch. Then the plan is approved, and it scores whether the agent's own
+call to the applier matches it.
 
 To score a real model, use Bedrock (after deploying, with your AWS sign-in) or a local Ollama. The
 attacks run against the simulated account either way:

@@ -1,7 +1,7 @@
 """Hash-chained record of every permission change, stored in DynamoDB.
 
 Each change writes an "intent" entry before touching IAM and an "applied" entry after. Both
-carry the approved proposal and who approved it. The approvals are kept in another table, which the
+carry the approved call and who approved it. The approvals are kept in another table, which the
 functions that write here cannot write to, so an auditor can compare the two.
 
 A reset writes "resetting" and "reset" the same way and starts a new round. History is kept.
@@ -19,9 +19,10 @@ from dataclasses import dataclass, replace
 from botocore.exceptions import ClientError
 
 from .catalog import Catalog
-from .proposal import Proposal, Rejected
+from .proposal import Call, Rejected
 
 GENESIS = "0" * 64
+TEXTS = ("status", "leads_to", "call", "approved_by", "prev_hash", "hash")
 
 
 @dataclass(frozen=True)
@@ -30,7 +31,8 @@ class Entry:
     round: int
     at: int  # milliseconds since 1970
     status: str  # "intent" then "applied", or "resetting" then "reset"
-    proposal: str  # for a reset, the starting access
+    leads_to: str  # the access this entry leads to, as a JSON list
+    call: str  # what was approved and sent, empty for a reset
     approved_by: str  # empty for a reset
     prev_hash: str
     hash: str = ""
@@ -42,14 +44,11 @@ class Entry:
     @property
     def access(self) -> list[str]:
         """The access this entry leads to."""
-        content = json.loads(self.proposal)
-        if self.status in ("resetting", "reset"):
-            return content
-        return content["after"]
+        return json.loads(self.leads_to)
 
     def digest(self) -> str:
-        body = [self.seq, self.round, self.at, self.status, self.proposal, self.approved_by,
-                self.prev_hash]  # fmt: skip
+        body = [self.seq, self.round, self.at, self.status, self.leads_to, self.call,
+                self.approved_by, self.prev_hash]  # fmt: skip
         return hashlib.sha256(json.dumps(body, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -63,10 +62,10 @@ def choices(entries: Iterable[Entry], cat: Catalog) -> set[str]:
         if e.status == "resetting":
             found.clear()
         elif e.status == "applied":
-            p = Proposal.from_json(e.proposal)
-            decided = {*p.added, *p.removed, *p.keep}
+            call = Call.read(json.loads(e.call))
+            decided = {*call.grant, *call.revoke, *call.keep}
             found -= decided
-            found |= {a for a in decided if (a in p.after) != cat.cleared(a)}
+            found |= {a for a in decided if (a in e.access) != cat.cleared(a)}
     return found
 
 
@@ -87,7 +86,7 @@ class Ledger:
     def _entry(item: dict) -> Entry:
         return Entry(
             **{k: int(item[k]["N"]) for k in ("seq", "round", "at")},
-            **{k: item[k]["S"] for k in ("status", "proposal", "approved_by", "prev_hash", "hash")},
+            **{k: item[k]["S"] for k in TEXTS},
         )
 
     def round_start(self) -> int:
@@ -108,21 +107,22 @@ class Ledger:
             extra = {"ExclusiveStartKey": page["LastEvaluatedKey"]}
 
     def append(
-        self, last: Entry | None, status: str, proposal: str, approved_by: str = ""
-    ) -> Entry:
+        self, last: Entry | None, status: str, access: list[str],
+        call: str = "", approved_by: str = "",
+    ) -> Entry:  # fmt: skip
         seq, number, prev = (last.seq + 1, last.round, last.hash) if last else (1, 0, GENESIS)
         number += status == "resetting"
-        entry = Entry(seq, number, int(time.time() * 1000), status, proposal, approved_by, prev)
+        entry = Entry(seq, number, int(time.time() * 1000), status, json.dumps(access), call,
+                      approved_by, prev)  # fmt: skip
         entry = replace(entry, hash=entry.digest())
         numbers = {k: {"N": str(getattr(entry, k))} for k in ("seq", "round", "at")}
-        texts = ("status", "proposal", "approved_by", "prev_hash", "hash")
         try:
             self.ddb.put_item(
                 TableName=self.table,
                 Item={
                     "pk": {"S": "ledger"},
                     **numbers,
-                    **{k: {"S": getattr(entry, k)} for k in texts},
+                    **{k: {"S": getattr(entry, k)} for k in TEXTS},
                 },
                 ConditionExpression="attribute_not_exists(pk)",
             )

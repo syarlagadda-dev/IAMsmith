@@ -85,6 +85,7 @@ blockquote { margin: 0 0 1rem; padding-left: .9rem; border-left: 3px solid var(-
 .who { display: block; color: var(--soft); font-size: .875rem; }
 ol.steps { margin: 0 0 .75rem; padding-left: 1.3rem; color: var(--soft); }
 ol.steps li { padding: .15rem 0; overflow-wrap: anywhere; }
+ol.steps li.refused { color: var(--wrong); }
 label { display: block; font-weight: 600; margin-bottom: .4rem; }
 textarea {
   display: block;

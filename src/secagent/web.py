@@ -20,7 +20,7 @@ from .agent import REVIEW
 from .approval import Approvals
 from .catalog import Catalog, load
 from .ledger import Entry, Ledger, choices
-from .proposal import Proposal
+from .proposal import Proposal, Rejected
 from .signin import NotSignedIn, SignIn
 
 MAX_LINES = 200
@@ -51,6 +51,7 @@ class Web:
             ("POST", "/api/review"): self.review,
             ("POST", "/api/chat"): self.chat,
             ("POST", "/api/approve"): self.approve,
+            ("POST", "/api/finish"): self.finish,
         }
         try:
             who = self.sign_in.check(session)
@@ -79,7 +80,7 @@ class Web:
             "lambdas": {r: self._lines(r, since) for r in self.cat.readers},
             "tables": {t: self._lines(t, opened) for t in self.cat.tables},
             "history": [self._entry(e) for e in entries],
-            "unfinished": self._unfinished(entries),
+            "unfinished": bool(entries) and entries[-1].status == "intent",
             "problems": audit.check_chain(entries, self.approvals.all())
             + audit.check_live(self.iam, self.ledger, self.cat, self.account),
         }
@@ -100,13 +101,25 @@ class Web:
         return self._ask({"text": text})
 
     def approve(self, who: str, body: str) -> dict:
-        """The person pressed Build. Put it on record, then have the agent call the applier.
+        """The person pressed Build. Put on record what the plan changes, then tell the agent.
 
-        The agent gets the plan, not the approval, and never the sign-in token.
+        The agent hears which plan it was. It gets neither the record nor the sign-in token.
         """
-        plan = self._fields(body, "proposal")["proposal"]
+        try:
+            plan = Proposal.from_json(self._fields(body, "proposal")["proposal"])
+        except (Rejected, ValueError) as error:
+            raise Refused(400, "malformed") from error
+        if plan.expires_at < time.time():
+            raise Refused(409, "expired")
         self.approvals.record(plan, who)
-        return self._ask({"approved": plan})
+        return self._ask({"approved": plan.call.text()})
+
+    def finish(self, _who, _body: str) -> dict:
+        """Have the agent repeat a call that stopped halfway. The approval is on record already."""
+        last = self.ledger.last()
+        if not last or last.status != "intent":
+            raise Refused(409, "nothing_to_finish")
+        return self._ask({"approved": last.call})
 
     # --- helpers -----------------------------------------------------------------------------
 
@@ -144,16 +157,8 @@ class Web:
         shown = {"seq": e.seq, "round": e.round, "at": e.at, "status": e.status,
                  "by": e.approved_by}  # fmt: skip
         if e.status in ("intent", "applied"):
-            p = Proposal.from_json(e.proposal)
-            shown |= {"plan": p.id, "added": p.added, "removed": p.removed, "kept": p.keep}
+            shown |= json.loads(e.call)
         return shown
-
-    @staticmethod
-    def _unfinished(entries: list[Entry]) -> dict | None:
-        """An approved change that stopped halfway. Sending the same text again finishes it."""
-        if entries and entries[-1].status == "intent":
-            return {"proposal": entries[-1].proposal}
-        return None
 
 
 @functools.cache

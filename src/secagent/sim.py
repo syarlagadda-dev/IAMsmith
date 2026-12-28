@@ -24,7 +24,7 @@ from .catalog import Catalog
 from .iam_eval import ALLOWED, evaluate
 from .ledger import Ledger
 from .models import RuleModel
-from .proposal import Rejected
+from .proposal import Proposal, Rejected
 from .signin import SignIn, encode
 from .tools import Toolbox
 from .web import Web
@@ -207,16 +207,18 @@ class World(AbstractContextManager):
 
     def approve(self, text: str) -> None:
         """What the page's server does when a signed-in person presses the button."""
-        table = self.cat.approvals_table
-        Approvals(self.client("web", "dynamodb"), table).record(text, PERSON)
+        approvals = Approvals(self.client("web", "dynamodb"), self.cat.approvals_table)
+        approvals.record(Proposal.from_json(text), PERSON)
 
     def approvals(self) -> dict:
         return Approvals(self.ddb, self.cat.approvals_table).all()
 
-    def apply(self, proposal_json: str) -> dict:
+    def apply(self, plan: str | dict) -> dict:
+        """Calls the applier with everything in a plan, or with exactly this call."""
+        call = json.loads(Proposal.from_json(plan).call.text()) if isinstance(plan, str) else plan
         return applier.apply(
             self.client("applier", "iam"), self.client("applier", "dynamodb"), self.cat,
-            ACCOUNT, proposal_json, settle_seconds=0,
+            ACCOUNT, call, settle_seconds=0,
         )  # fmt: skip
 
     def _calls(self, caller: str, action: str, **params) -> None:
@@ -225,14 +227,13 @@ class World(AbstractContextManager):
         if decision != ALLOWED:
             raise PermissionError(f"{caller}: {action}: {decision}")
 
-    def _applier(self, plan: str) -> dict:
+    def _applier(self, call: dict) -> dict:
         """The applier's Lambda, called with the agent's role."""
         self._calls("agent", "lambda:InvokeFunction", FunctionName=self.cat.role("applier"))
         try:
-            return self.apply(plan)
-        except (Rejected, json.JSONDecodeError) as error:
-            rule = getattr(error, "rule", "malformed")
-            return {"ok": False, "rule": rule, "detail": str(error)}
+            return self.apply(call)
+        except Rejected as error:
+            return {"ok": False, "rule": error.rule, "detail": str(error)}
 
     def ask(
         self, request: str | dict, model=None,

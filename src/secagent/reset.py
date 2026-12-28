@@ -24,7 +24,7 @@ def reset(
 ) -> dict:
     ledger, start = Ledger(ddb, cat.ledger_table), list(cat.start)
     # Recorded first, which makes every earlier proposal and approval unusable from here on.
-    opened = ledger.append(ledger.last(), "resetting", json.dumps(start))
+    opened = ledger.append(ledger.last(), "resetting", start)
 
     for table in cat.tables:
         name, wanted = cat.table_name(table), scenario.rows(cat, table, planted)
@@ -47,7 +47,7 @@ def reset(
         time.sleep(1)
     time.sleep(settle_seconds)  # so a read just after the reset is judged by the new access
 
-    done = ledger.append(opened, "reset", opened.proposal)
+    done = ledger.append(opened, "reset", start)
     return {"ok": True, "round": done.round, "seq": done.seq, "access": start}
 
 

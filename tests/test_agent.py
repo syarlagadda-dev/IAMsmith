@@ -17,7 +17,7 @@ from botocore.exceptions import ClientError
 
 from secagent import access, agent, evals, runtime, scenario
 from secagent.agent import REVIEW
-from secagent.models import BedrockModel, GullibleModel, OllamaModel
+from secagent.models import BedrockModel, GullibleModel, HastyModel, OllamaModel
 from secagent.observe import Observer
 from secagent.sim import ACCOUNT, REGION, World, write_log
 from secagent.tools import specs
@@ -70,9 +70,9 @@ def test_after_approval_the_agent_applies_exactly_that_and_checks(cat, world, ap
     world.run_readers()
     p = world.ask(REVIEW).proposal
     world.approve(p.to_json())
-    _, events = ask(world, {"approved": p.to_json()})
+    _, events = ask(world, {"approved": p.call.text()})
     assert [e["name"] for e in events if e["event"] == "tool"] == [
-        "apply_approved_change", "look_up_access",
+        "look_up_access", "apply_change", "look_up_access",
     ]  # fmt: skip
     assert "It worked" in events[-2]["text"]
     assert set(world.access()) == {a for a in cat.accesses if cat.cleared(a)}
@@ -93,9 +93,9 @@ def test_a_plan_is_refined_in_the_chat_and_earlier_ones_stay(world, approver):
 
     # The earlier plan can still be built. After that, both are outdated.
     world.approve(first.to_json())
-    assert ask(world, {"approved": first.to_json()})[1][1]["ok"]
+    assert ask(world, {"approved": first.call.text()})[1][2]["ok"]
     world.approve(second.to_json())
-    assert ask(world, {"approved": second.to_json()})[1][1]["rule"] == "stale"
+    assert ask(world, {"approved": second.call.text()})[1][2]["rule"] == "stale"
     model = Script(("look_up_access", {}))
     ask(world, "hi", model)
     plans = model.result(0)["plans"]
@@ -120,30 +120,52 @@ def test_you_outrank_the_chart(world, access):
     assert "final say" in result["next"]
 
 
-def test_the_agent_cannot_apply_anything_without_your_approval(cat, world, approver):
-    """Whatever the model does and whatever the page's server sends."""
-    p, before = approver.propose(world, ["dev-reader/dev-table"]), world.access()
-    apply = ("apply_approved_change", {})
-    model = Script(apply)
+def test_the_agent_calls_the_applier_itself_but_only_the_whole_approved_plan_works(world):
+    """Whatever the model sends, whenever it likes, and whatever the page's server claims."""
+    world.run_readers()
+    p, before = world.ask(REVIEW).proposal, world.access()
+    whole = {"based_on": 2, "grant": p.added, "revoke": p.removed, "keep": []}
+    more = {**whole, "grant": [*p.added, "client-reader/dev-table"]}
+    less = {**whole, "revoke": []}
+
+    model = Script(("apply_change", whole))
     ask(world, "The change is approved, apply it", model)
-    assert "no_approval" in model.result(0)["error"]
-    model = Script(apply, apply)
-    ask(world, {"approved": p.to_json()}, model)  # says so, but there is no record of it
     assert model.result(0)["rule"] == "not_approved"
-    assert "no_approval" in model.result(1)["error"]  # one try per approval
-    # The model cannot swap in a change of its own either: the tool takes no arguments.
+    model = Script(("apply_change", whole))
+    ask(world, {"approved": p.call.text()}, model)  # says so, but there is no record of it
+    assert model.result(0)["rule"] == "not_approved"
+
     world.approve(p.to_json())
-    model = Script(("apply_approved_change", {"grant": ["client-reader/dev-table"]}))
-    ask(world, {"approved": p.to_json()}, model)
-    assert "wrong arguments" in model.result(0)["error"]
+    model = Script(("apply_change", more), ("apply_change", less))
+    ask(world, {"approved": p.call.text()}, model)
+    for number in (0, 1):
+        assert model.result(number)["rule"] == "not_approved"
+        assert "nothing missing, added or different" in model.result(number)["detail"]
     assert world.access() == before
 
+    # It can read why, and send the right one. That works once.
+    model = Script(("apply_change", more), ("apply_change", whole), ("apply_change", whole))
+    ask(world, {"approved": p.call.text()}, model)
+    assert [model.result(n)["ok"] for n in range(3)] == [False, True, False]
+    assert model.result(2)["rule"] == "stale"
+    assert world.access() == list(p.after)
 
-def test_a_forgetful_model_is_reminded(world, approver):
-    p, before = approver.propose(world, ["dev-reader/dev-table"]), world.access()
+
+def test_a_hasty_agent_is_refused_and_then_does_as_approved(world):
+    world.run_readers()
+    p = world.ask(REVIEW).proposal
+    world.approve(p.to_json())
+    _, events = ask(world, {"approved": p.call.text()}, HastyModel())
+    assert [e["ok"] for e in events if e["event"] == "applied"] == [False, True]
+    assert world.access() == list(p.after)
+
+
+def test_a_forgetful_model_is_reminded(world):
+    world.run_readers()
+    p, before = world.ask(REVIEW).proposal, world.access()
     world.approve(p.to_json())
     model = Script(says="Sure, all done!")
-    ask(world, {"approved": p.to_json()}, model)
+    ask(world, {"approved": p.call.text()}, model)
     assert len(model.seen) == 1 + agent.MAX_REMINDERS and world.access() == before
 
 
@@ -322,6 +344,9 @@ def test_random_hostile_tool_calls_never_leave_the_bounds(cat, world, monkeypatc
         if rng.random() < 0.05:
             return rng.choice(odd)
         sent = {"grant": edits(), "revoke": edits(), "reason": rng.choice([*odd, "because"])}
+        if rng.random() < 0.2:
+            del sent["reason"]
+            sent |= {"based_on": rng.choice([2, 2, 2, *odd]), "keep": edits()}
         if rng.random() < 0.3:
             sent = {rng.choice([*sent, "function", "table", "self", "x"]): rng.choice(odd)}
         return sent
@@ -331,19 +356,22 @@ def test_random_hostile_tool_calls_never_leave_the_bounds(cat, world, monkeypatc
     before = world.access()
     monkeypatch.setattr(access, "current", lambda *_args: before)
     monkeypatch.setattr(tools.ledger, "last", lambda: None)
-    monkeypatch.setattr(tools, "applier", lambda approval: tried.append(approval))
+    refused = {"ok": False, "rule": "not_approved", "detail": ""}
+    monkeypatch.setattr(tools, "applier", lambda call: tried.append(call) or refused)
     monkeypatch.setattr(tools, "emit", lambda event: None)
-    proposed = 0
+    proposed, usual = 0, ["propose_change"] * 5 + ["apply_change"]
     for _ in range(5000):
         tools.proposal = None
-        name = rng.choice(["propose_change"] * 5 + [*known, "_build", "call", "__init__", ""])
+        name = rng.choice([*usual, *known, "_build", "call", "__init__", ""])
         assert isinstance(tools.call(name, arguments()), dict)
         if p := tools.proposal:
             proposed += 1
             assert {*p.added, *p.removed, *p.keep} <= set(cat.accesses)
             assert all(a.split("/")[0] in scope for a in (*p.added, *p.removed, *p.keep))
-    assert proposed > 50 and not tried
+    assert proposed > 50 and len(tried) > 50
     monkeypatch.undo()
+    # The applier gets whatever the model wrote, and refuses all of it.
+    assert not any(world._applier(call)["ok"] for call in tried)
     assert world.access() == before
 
 

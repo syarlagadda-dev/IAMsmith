@@ -4,9 +4,10 @@ Every argument comes from a model that may be hijacked, so each tool checks its 
 catalog. The two that search logs return text that strangers wrote. The others return only counts
 and known names.
 
-Two tools reach beyond looking. `propose_change` only writes a proposal down, after the same rules
-the applier uses. `apply_approved_change` takes no arguments: it passes on the exact change the
-person approved, and the applier looks up that approval itself.
+Two tools reach beyond looking. `propose_change` only writes a plan down, after the same rules the
+applier uses. `apply_change` calls the applier with whatever the model wrote, whenever it likes. No
+code here decides whether that is allowed, on purpose: the applier compares the whole call with what
+the person approved, and refuses it if anything differs.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable
+from dataclasses import asdict
 
 from . import access
 from .catalog import Catalog
@@ -56,9 +58,13 @@ def specs(cat: Catalog) -> list[dict]:
               "Write down a plan for the person to approve. Nothing changes until they do.",
               grant=names, revoke=names,
               reason={"type": "string", "description": "One or two sentences."}),
-        _spec("apply_approved_change",
-              "Send the plan the person has just approved to the applier. Only works right "
-              "after an approval."),
+        _spec("apply_change",
+              "Change access for real, by calling the applier. It takes one whole plan that the "
+              "person approved in the last 10 minutes: its based_on number and all of its grants, "
+              "revokes and keeps. It makes every change or, if anything is missing, added or "
+              "different, none.",
+              based_on={"type": "integer", "description": "The plan's based_on number."},
+              grant=names, revoke=names, keep=names),
     ]  # fmt: skip
 
 
@@ -94,14 +100,15 @@ class Toolbox:
     def __init__(
         self, observer: Observer, iam, ledger: Ledger, cat: Catalog, scope: list[str],
         task: str, emit: Callable[[dict], None],
-        applier: Callable[[str], dict] | None = None, approved: str | None = None,
+        applier: Callable[[dict], dict] | None = None,
     ):  # fmt: skip
         self.observer, self.iam, self.ledger, self.cat = observer, iam, ledger, cat
         self.scope, self.task, self.emit = scope, task, emit
-        self.applier, self.approved = applier, approved
+        self.applier = applier
         self.plans: list[Proposal] = []  # every plan of this round, oldest first
         self.proposal: Proposal | None = None  # the newest one written during this message
-        self.sent = False  # whether the approved plan has gone to the applier
+        self.approved = 0  # the number of the plan the person has just approved, if any
+        self.applied = False  # whether the applier has made a change during this message
 
     def call(self, name: str, arguments: object) -> dict:
         """Run one tool. Anything wrong with the call goes back to the model as an error."""
@@ -111,7 +118,7 @@ class Toolbox:
                 raise ToolError("no such tool")
             if not isinstance(arguments, dict) or not all(isinstance(k, str) for k in arguments):
                 raise ToolError("arguments must be an object")
-            for key in {"grant", "revoke"} & set(arguments):
+            for key in {"grant", "revoke", "keep"} & set(arguments):
                 value = arguments[key]
                 tidied = [tidy(v) for v in value] if isinstance(value, list) else tidy(value)
                 arguments = {**arguments, key: tidied}
@@ -127,9 +134,12 @@ class Toolbox:
 
     def loose_end(self, said: str) -> str | None:
         """What to tell a model that is about to stop having only talked about doing something."""
-        if self.approved is not None:
-            return "The plan is approved. Call apply_approved_change now."
-        done = self.proposal or self.sent
+        if self.approved and not self.applied:
+            return (
+                f"Plan {self.approved} is approved but not applied. Call apply_change with exactly "
+                "what look_up_access lists for that plan. If the applier refuses that too, say so."
+            )
+        done = self.proposal or self.applied
         return WORDS_ONLY if not done and MEANS_CHANGE.search(said) else None
 
     # --- looking -----------------------------------------------------------------------------
@@ -142,8 +152,7 @@ class Toolbox:
             "plans": [
                 {
                     "plan": number,
-                    "grant": p.added,
-                    "revoke": p.removed,
+                    **asdict(p.call),
                     "outdated": p.base_seq != seq or p.expires_at < time.time(),
                 }
                 for number, p in enumerate(self.plans, 1)
@@ -234,16 +243,14 @@ class Toolbox:
             {"event": "proposed", "plan": number, "added": p.added, "removed": p.removed,
              "proposal": p.to_json()}
         )  # fmt: skip
-        written = {"plan": number, "grant": p.added, "revoke": p.removed, **after}
+        written = {"plan": number, **asdict(p.call), **after}
         advice = [OFF_CHART] if after["off_chart"] else []
         advice += [UNFINISHED] if after["still_missing"] or after["still_too_much"] else []
         return written | ({"next": " ".join(advice)} if advice else {})
 
-    def apply_approved_change(self) -> dict:
-        if not self.approved or not self.applier:
-            raise Rejected("no_approval", "the person has not approved anything just now")
-        self.sent = True
-        plan, self.approved = self.approved, None
-        result = self.applier(plan)
+    def apply_change(self, based_on: int, grant: list, revoke: list, keep: list = ()) -> dict:
+        call = {"based_on": based_on, "grant": grant, "revoke": revoke, "keep": list(keep)}
+        result = self.applier(call)
+        self.applied = self.applied or result["ok"]
         self.emit({"event": "applied", **result})
         return result

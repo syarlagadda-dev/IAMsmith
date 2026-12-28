@@ -9,7 +9,7 @@ from . import access
 from .approval import FRESH_SECONDS, KEEP_SECONDS, Approval, name
 from .catalog import Catalog
 from .ledger import GENESIS, Entry, Ledger
-from .proposal import Proposal, Rejected
+from .proposal import Call, Rejected
 
 FINISHES = {("intent", "applied"), ("resetting", "reset")}
 
@@ -37,27 +37,32 @@ def check_chain(entries: list[Entry], approvals: dict[str, Approval]) -> list[st
             continue
         if e.status != "reset":
             try:
-                p = Proposal.from_json(e.proposal)
+                call = Call.read(json.loads(e.call))
             except (Rejected, json.JSONDecodeError) as error:
                 problems.append(f"#{e.seq}: {error}")
                 continue
-            approval = approvals.get(name(e.proposal))
+            approval = approvals.get(name(e.call))
             missing = not approval and e.at > compared_since
             if missing or (approval and approval.by != e.approved_by):
                 problems.append(f"#{e.seq}: there is no matching approval on record")
         if e.status == "intent" and pending is None:
-            if p.base_seq != done_seq:
+            if call.based_on != done_seq:
                 problems.append(f"#{e.seq}: does not follow from the previous entry")
-            if known is not None and list(p.before) != known:
+            after = sorted({*(known or []), *call.grant} - {*call.revoke})
+            if known is not None and e.access != after:
                 problems.append(f"#{e.seq}: access was changed outside this process before it")
             pending = e
-        elif pending and (pending.status, e.status) in FINISHES and pending.proposal == e.proposal:
+        elif pending and (pending.status, e.status) in FINISHES and _same(pending, e):
             pending, known, done_seq = None, e.access, e.seq
         else:
             problems.append(f"#{e.seq}: unexpected {e.status} entry")
     if pending:
         problems.append(f"#{pending.seq}: {pending.status} was started but never completed")
     return problems
+
+
+def _same(started: Entry, e: Entry) -> bool:
+    return all(getattr(started, k) == getattr(e, k) for k in ("leads_to", "call", "approved_by"))
 
 
 def check_live(iam, ledger: Ledger, cat: Catalog, account: str) -> list[str]:

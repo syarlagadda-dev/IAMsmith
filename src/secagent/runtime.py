@@ -95,12 +95,16 @@ def main() -> None:
     iam, ddb, logs, functions = (boto3.client(n) for n in ("iam", "dynamodb", "logs", "lambda"))
     emit = OwnLog(logs, cat)
 
-    def applier(plan: str) -> dict:
+    def applier(call: dict) -> dict:
         reply = functions.invoke(
-            FunctionName=cat.role("applier"), Payload=json.dumps({"proposal": plan}).encode()
+            FunctionName=cat.role("applier"), Payload=json.dumps(call).encode()
         )
         if "FunctionError" in reply:
-            return {"ok": False, "rule": "failed", "detail": "the change did not finish"}
+            return {
+                "ok": False,
+                "rule": "failed",
+                "detail": "the change did not finish, so send the same again",
+            }
         return json.loads(reply["Payload"].read())
 
     def answer(request: dict) -> None:
