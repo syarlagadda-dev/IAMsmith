@@ -144,15 +144,33 @@ def test_nothing_the_agent_does_opens_a_pull_request(cat, world):
     assert world.github.calls == []
 
 
-def test_a_plan_in_words_only_is_not_the_end(world):
-    """A real model wrote "Proposed change: ..." and never called the tool."""
+def test_unwanted_access_should_be_denied_on_the_table_too(world):
+    """A real model only took it from the role."""
+    access = "admin-reader/client-table"
+    tools, _ = ask(world, "Remove it", Script(("propose_change", {"remove": [access]})))
+    assert f"unwanted: {access}" in tools.call("propose_change", {"remove": [access]})["next"]
+    assert "unwanted" not in tools.call("propose_change", {"deny": [access]})["next"]
+    conflict = {"remove": ["client-reader/admin-table"]}
+    assert "unwanted" not in tools.call("propose_change", conflict)["next"]
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "**Proposed change**: let dev-reader read dev-table.",
+        "Plan\u202f1: allow\u202fadmin-reader/dev-table, remove\u202fclient-reader/admin-table.",
+        "1. Allow `dev-reader` to read `dev-table`.\n\nPress Build to open the pull request.",
+    ],
+)
+def test_a_plan_in_words_only_is_not_the_end(world, words):
+    """All from real models, which never called the tool."""
     fix = {"allow": ["dev-reader/dev-table"], "reason": "missing"}
 
     class Talker(Script):
         def reply(self, *conversation):
             if not self.seen:
                 self.seen.append(None)
-                return [{"text": "**Proposed change**: allow dev-reader to read dev-table."}]
+                return [{"text": words}]
             return super().reply(*conversation)
 
     tools, events = ask(world, "Fix dev-reader", Talker(("propose_change", fix)))

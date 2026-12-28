@@ -61,7 +61,8 @@ def specs(cat: Catalog) -> list[dict]:
 
 WORDS_ONLY = (
     "You have not written a plan in this turn, so the person sees no plan and no button. If you "
-    "meant to propose a change, call propose_change now. If not, give your answer again."
+    "meant to propose a change, call propose_change now, with everything the person still wants in "
+    "it, including what they just said. If not, give your answer again."
 )
 OVERRULES = (
     "This plan overrules the owner of a table, who denied the access. That is fine if the person "
@@ -77,7 +78,15 @@ ASK = (
     "Now ask the person about each entry in ask_the_person_about: is it intended, or should it be "
     "removed? Do not decide that for them."
 )
-MEANS_CHANGE = re.compile(r"\b(propos|i will (allow|remove|deny))", re.IGNORECASE)
+ONLY_THE_ROLE = (
+    "This plan takes access that works from a role, but no table denies it, so nothing shows that "
+    "it is unwanted: {}. If the person said they want it gone, write the whole plan again now with "
+    "it under deny instead of remove."
+)
+# Asking once too often costs one step. Missing it leaves the person without a button.
+MEANS_CHANGE = re.compile(
+    r"\bpropos|\bplan\b|\bbuild\b|\b(allow|remove|deny|confirm)\b", re.IGNORECASE
+)
 
 
 def tidy(name: object) -> object:
@@ -211,6 +220,10 @@ class Toolbox:
         advice = [OVERRULES] if leaves["overrules_the_owner"] else []
         advice += [UNFINISHED] if leaves["still_wrong"] else []
         advice += [ASK] if leaves["ask_the_person_about"] else []
+        works = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
+                 if f["kind"] in QUESTIONS}  # fmt: skip
+        if undenied := [a for a in p.remove if a in works]:
+            advice.append(ONLY_THE_ROLE.format(", ".join(undenied)))
         next_ = {"next": " ".join(advice)} if advice else {}
         return {"plan": number, **p.edits(), **leaves, **next_}
 
