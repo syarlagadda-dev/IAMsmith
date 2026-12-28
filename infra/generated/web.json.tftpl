@@ -1,0 +1,96 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SeeAccess",
+      "Effect": "Allow",
+      "Action": [
+        "iam:ListAttachedRolePolicies",
+        "iam:ListRolePolicies",
+        "iam:GetRole"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-client-reader",
+        "arn:aws:iam::${account_id}:role/secagent-dev-reader",
+        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
+      ]
+    },
+    {
+      "Sid": "ReadLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
+      ]
+    },
+    {
+      "Sid": "ReadLedger",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:Query"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger"
+      ]
+    },
+    {
+      "Sid": "RecordApprovals",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:PutItem",
+        "dynamodb:Query"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-approvals"
+      ]
+    },
+    {
+      "Sid": "RunReaders",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:InvokeFunction"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-client-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-dev-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-admin-reader"
+      ]
+    },
+    {
+      "Sid": "PassOnOverride",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:InvokeFunction"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:secagent-override"
+      ]
+    },
+    {
+      "Sid": "TalkToAgent",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock-agentcore:InvokeAgentRuntime"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:${region}:${account_id}:runtime/secagent_agent-*"
+      ]
+    },
+    {
+      "Sid": "WriteOwnLog",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-web:*"
+      ]
+    }
+  ]
+}

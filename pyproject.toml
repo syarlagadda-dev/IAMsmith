@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "secagent"
+version = "0.1.0"
+description = "A clearance-aware agent that proposes least-privilege IAM changes, with human approval and machine-checked bounds."
+requires-python = ">=3.12"
+dependencies = ["boto3>=1.45", "cryptography>=45"]
+
+[project.scripts]
+secagent = "secagent.cli:main"
+
+[dependency-groups]
+dev = ["moto[dynamodb,iam,logs,ssm]>=5.2", "playwright>=1.55", "pytest>=9", "ruff>=0.14", "z3-solver>=4.15"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/secagent"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

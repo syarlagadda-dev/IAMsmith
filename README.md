@@ -1,2 +1,446 @@
-# Security-Agent
-Using Agents to configure resource security and roles safely. Also test security against common issues like log line prompt injection.
+# Security Agent
+
+An AI agent on Amazon Bedrock AgentCore that investigates and corrects AWS permissions, built on the
+assumption that the AI will eventually be tricked.
+
+Three Lambdas each try to read three DynamoDB tables. Some start with too much access, some with
+too little. The agent picks its own tools to find out which permissions are wrong, tests a fix, and
+proposes a plan. You sign in, refine the plan with it in a chat, then press **Build**. The agent has
+exactly that plan applied and checks the result.
+
+The agent never holds the power to change access. It can only ask for what you approved, and the
+limits on the whole system are proved with a solver, not just tested. If you ask for more than the
+access chart allows, it says so and asks. Only you can allow the exception.
+
+|  | client-table | dev-table | admin-table |
+| --- | --- | --- | --- |
+| **client-reader** | yes | - | starts with it, should not |
+| **dev-reader** | yes | should have it, starts without | - |
+| **admin-reader** | yes | should have it, starts without | yes |
+
+A refused read is often correct here, so the agent has to tell a missing permission from a proper
+"no".
+
+```
+ logs and rows (strangers can write in both)
+        |  parsed to counts
+        v
+      AGENT <--- 1. plan, refined in chat ---> YOU
+      picks its                                                |
+      own tools                                                |  2. Build: the page's server
+        |                                                      |     puts your approval of that
+        |  3. calls it as a tool, with the plan                |     exact plan on record
+        v                                                      v
+      APPLIER <--- 4. is there an approval for this plan? --- APPROVALS
+      no AI, checks everything again                          the agent cannot read or write these
+        |
+        |  5. attaches or detaches one read policy
+        v
+      AWS allows it only within clearance
+```
+
+| Tool | What the agent gets |
+| --- | --- |
+| `look_up_access` | clearances, table levels, and who can read what right now |
+| `search_logs` | how often one Lambda's reads worked or were denied |
+| `check_table` | how many rows are mislabeled or suspicious |
+| `flag_conflict` | shows you that a request goes above clearance, and asks |
+| `test_change` | whether the rules would accept a change, and what would still be wrong |
+| `propose_change` | writes a numbered plan for you, if the rules accept it |
+| `apply_approved_change` | takes no input, and sends the plan you approved to the applier |
+
+![The web page: who can read what, a chat with the agent, and a plan with its Build button](docs/page.png)
+
+## Try it
+
+No AWS account is needed. Install [uv](https://docs.astral.sh/uv/), then:
+
+```bash
+uv sync
+uv run secagent demo                 # the whole story, against a simulated AWS
+uv run secagent prove                # prove the permission bounds
+uv run secagent eval --observe raw   # planted injections against a hijacked model
+uv run secagent page                 # the web page and chat, on http://localhost:8000
+uv run pytest                        # needs Google Chrome for the page's tests
+```
+
+On your own machine the page has a stand-in for the sign-in, which accepts any email and password.
+
+Here a rule-based stand-in drives the same tools, so it needs no AI and its answers in the chat are
+basic. For a real model on your own machine, install [Ollama](https://ollama.com), run
+`ollama pull gpt-oss:20b`, and add `--model ollama` to `page` or `eval`.
+
+## How it stays in bounds
+
+| Layer | What it does | Still holds if |
+| --- | --- | --- |
+| Facts, not text | Logs and rows are parsed into counts and known names. The model never sees sentences a stranger wrote. | |
+| Checked tools | The model picks tools and arguments freely, but every argument is checked against the catalog and nothing it writes is run as code. It gets 15 steps per message. | the model is hijacked |
+| Guard | Rejects grants above clearance, changes to Lambdas outside your task, and stale requests. | the model is hijacked |
+| No power of its own | The agent's role cannot change access. The most it can do is call the applier. | the agent's whole process is hijacked |
+| Your approval | A record of the exact plan you pressed Build on. Only the page's server can write one, for someone who is signed in. It works once, and only for 10 minutes. | the agent's whole process is hijacked |
+| Applier | Separate Lambda and role with no AI. Looks up the approval and checks every rule again. | the agent's whole process is hijacked |
+| IAM conditions | AWS lets the applier attach a table's policy only to Lambdas cleared for it. | the applier is hijacked too |
+
+**Clearance** lives in [`catalog.json`](src/secagent/catalog.json) and is cumulative: admin covers
+dev and client, dev covers client. Table rows carry clearance labels too, but the agent does not
+trust them, because anyone who can write a row can write a label.
+
+**Who wrote a log line** is known from where it is. AWS lets each Lambda write only to its own log
+group, so one cannot speak for another.
+
+**Observability.** Every message, tool call and result goes to the agent's own CloudWatch log group,
+and the page shows them in order. Every change is written to
+a hash-chained ledger along with who approved it. The page re-checks the ledger, and compares it with
+the approvals and the live roles, each time it loads. `secagent audit` does the same and also lists changes in CloudTrail that came from neither the applier nor a reset.
+
+## The web page
+
+The page runs the Lambdas and lets you work out a plan with the agent. It shows the tools the agent
+used, every plan with its own Build button, the logs and the history. CloudFront serves it from a
+private bucket, with a small Lambda behind `/api/`.
+
+**Talking never changes access.** There is no mode in which the agent may act freely. Each Build is
+one approval of one plan, used up when that plan is applied. A plan can hold several fixes. Earlier
+plans stay buildable until access changes. After that, the page offers to redo them as a new plan that
+you check and approve.
+
+**Signing in is the front door.** [Amazon Cognito](infra/signin.tf) checks the email, the password and a
+code from an authenticator app, and the page never sees any of them. The server checks every request for a token from this user pool, made
+for this page and not expired. Anyone who gets in is trusted to make the decisions, so only invited
+people do.
+
+**What you see is what you approve.** The page draws the plan from the exact text it sends when you
+press Build, and not from what the agent says about it. A newer plan cannot slip in. It uses a copy of
+the catalog that ships with the page.
+
+**The server is trusted, within limits.** It writes the approvals, so if its code were hijacked it could
+approve things in your name. [What AWS would still stop](#if-the-pages-server-were-hijacked) is listed
+below.
+
+Text from logs, rows and the model is shown as plain text, never as HTML.
+
+## How a change is made
+
+```mermaid
+flowchart TD
+    A["1. The user opens the page and <b>signs in</b> through Amazon Cognito, with email, password and an authenticator code"] --> B["2. They talk to the agent"]
+    B <--> C["The agent looks at this project's access and logs, and nothing else"]
+    B --> D["3. The agent writes a plan"]
+    D -->|"change it"| B
+    D -->|"happy with it"| E["4. The user presses <b>Build</b>"]
+    E --> S["5. The page's server checks the sign-in and records the approval: a hash of this exact plan, who, and when"]
+    S --> R[("Approvals. The agent cannot read or write them")]
+    S -->|"tells it which plan was approved"| F["6. The agent sends that plan to the applier"]
+    F --> G{"7. The applier hashes the plan it was sent. Is that hash approved? within 10 minutes? nothing changed since? within the access chart?"}
+    R -.->|"looked up by the applier"| G
+    G -->|"any no"| H["Refused, nothing changes"]
+    G -->|"all yes"| I["8. AWS checks clearance again, then the access changes"]
+    I --> J["9. The agent checks the result and tells the user"]
+    I --> K[("History: what changed and who approved it")]
+```
+
+- **The applier is the gatekeeper.** The agent is never asked whether something is approved. The applier
+  looks it up in a table that the agent's role cannot read or write, so a fooled agent cannot vouch for
+  itself.
+- **An approval fits one plan.** It is stored under a SHA-256 hash of the plan's exact text. The applier
+  works out the hash again from what the agent sent. If the agent changed even one character, there is no
+  approval under that hash and nothing happens.
+- **A plan can be used once.** Each one names the history entry it follows. Any change adds an entry, so
+  the applier refuses a second use, and every older plan has to be redone.
+- **The agent never gets the sign-in token.** It would work for anything until it expired. The agent is
+  only told which plan to send.
+- **Approvals clean themselves up.** DynamoDB deletes each one after a week. The applier does not rely on
+  that and checks the age itself. The history keeps who approved what.
+- **Going above the chart** takes a [different approval and a different function](#going-above-the-access-chart).
+
+### If the page's server were hijacked
+
+It could approve plans and exceptions without you. This is what AWS would still enforce:
+
+| It could | It could not |
+| --- | --- |
+| have the agent apply a plan within the access chart, including one that takes access away | attach a policy or call the applier itself |
+| give the three Lambdas read access to all three tables, by approving exceptions | give anything else, to any other role |
+| write to the agent, run the Lambdas and show you false information | read a table row, or see anyone's password |
+| use the sign-in tokens it receives, for up to an hour each | change the history, where every change still appears |
+
+## User registration
+
+A user is someone with an account in the project's Cognito user pool. An admin invites them by hand.
+Nobody can sign up on their own.
+
+```mermaid
+flowchart TD
+    subgraph admin["The admin, by hand"]
+        A["1. Runs <b>add-user.sh</b> in CloudShell with the person's email"]
+    end
+    subgraph cognito["Amazon Cognito"]
+        B["2. Creates the account and emails a temporary password"]
+        D["4. Has them choose their own password. AWS stores it, and nobody can read it back"]
+        Q["5. Shows a QR code to link an authenticator app"]
+        F["8. Checks both and sends back a one-time code, then a token good for an hour"]
+    end
+    subgraph user["The user"]
+        C["3. Opens the page and signs in with the temporary password"]
+        P["6. Scans it with the app on their phone"]
+        E["7. From then on, signs in with email, password and the app's six-digit code"]
+    end
+    G["9. The page's server checks the token on every request: from this user pool? for this page? not expired?"]
+    H["The user can talk to the agent, press Build and allow exceptions"]
+    A --> B --> C --> D --> Q --> P --> E --> F --> G -->|"all yes"| H
+```
+
+Steps 1 to 6 happen once per person. The sign-in uses OpenID Connect, with the authorization code flow
+and PKCE. That is set up once, between the page and Cognito, and not for each user.
+
+| Decision | Why |
+| --- | --- |
+| Cognito handles passwords | Storing passwords safely is hard to get right. The page and its code never see one. |
+| A code from an authenticator app, for everyone | A password alone would let whoever learns it approve changes. The code changes every 30 seconds and comes from the user's own phone. |
+| Invite only | The page is public, so open sign-up would let strangers approve changes. |
+| An admin adds people from CloudShell | No role in this project can add a user or set a password, the deployment pipeline included. It also keeps email addresses out of this public repository and its logs. |
+| Everyone who signs in can approve | The point is a person deciding and an agent doing the work. Whoever is invited is trusted with that decision. |
+| Every plan still needs its own Build | Being signed in changes nothing by itself. The agent cannot act on a sign-in, only on an approval of one plan. |
+| The history shows a random user id | Cognito gives each person one. The page writes "You" for your own. |
+
+**Which authenticator apps work.** Any that make standard six-digit codes from a QR code (TOTP), such as
+Google Authenticator, Microsoft Authenticator, Authy, 1Password or Apple's Passwords app. An app set to
+make SHA-256 codes does not work with Cognito, which uses the usual SHA-1.
+
+**Lost phone.** The admin runs `bash Security-Agent/infra/reset-code.sh` in CloudShell. Cognito forgets the
+old app and shows a new QR code at the next sign-in.
+
+**Today there is one user, who is also the admin.** *Planned, not built:* separate roles, such as people
+who may look but not approve.
+
+## Going above the access chart
+
+You outrank the chart, but the agent does not. If you ask it for access above a Lambda's clearance, it
+names the conflict, leaves your plans alone and asks. The page shows the conflict too, whatever the
+agent says, with a button to allow it.
+
+- **The button skips the agent.** The page writes the exception itself, the server records your approval
+  of it, and it goes to a separate function. The agent's role cannot call that function, and saying "yes" in the chat does
+  nothing.
+- **It needs its own kind of approval.** The text you approve names the access and says that it goes above
+  the chart. An approval of a plan does not work for an exception, or the other way round.
+- **Planted text cannot offer it.** The button appears only if your own message named that Lambda and
+  that table.
+- **It is on record.** Later reviews leave it alone. It ends when a plan revokes it or the experiment
+  is reset.
+
+This has a price. AWS still refuses to let the agent or the applier go above clearance, but it cannot
+check an approval for the override function. If that function's own code were hijacked, it could give the
+three Lambdas read access to all three tables. It could do nothing else, and the audit would show it, because that
+function cannot write an approval.
+
+## How a Lambda can start with too much access
+
+The obvious safeguard is a permissions boundary that caps each Lambda at its clearance. But then
+`client-reader` could never actually read `admin-table`, and there would be nothing to find.
+
+So clearance is enforced one step earlier. There is one fixed policy per table, and IAM's
+`iam:PolicyARN` condition decides which of them the applier may attach to which role. The wrong
+starting access comes from a separate reset function with no AI and no input. AWS lets it grant only
+the exact starting access in `catalog.json`. The agent and the applier would be refused, and the
+deployment pipeline can call the reset but cannot grant access itself.
+
+The trade-off: a person with admin rights can give a Lambda more than its clearance, and the
+boundary stops only access outside the three tables. The agent and the audit exist to catch that.
+
+## Starting over
+
+Every `terraform apply` ends by calling the reset function, even when nothing else changed. So
+merging to `main` starts a new round, and **Actions > deploy > Run workflow** is the refresh button.
+`secagent reset` does the same from the command line. A reset:
+
+- puts back the starting access and the original table rows, planted injections included
+- makes every earlier proposal and approval unusable, because each one names the ledger entry it
+  follows
+- gives the agent a clean slate. Its memory is the conversation in its own log, and it reads only
+  this round's part. AgentCore also starts it on a new machine.
+
+The history stays, with the reset recorded and each entry labeled with its round. Note that a
+merge therefore also undoes changes you approved.
+
+## What "proved" means
+
+`secagent prove` turns the IAM policies into logic and asks the Z3 solver whether *any* request
+exists that breaks a rule. For example: is there any policy and any role for which AWS would let the
+applier grant access above clearance? The tests weaken policies on purpose to confirm the proofs
+then fail. AWS gets the output of the same code the proofs run on.
+
+The proofs cover how IAM matches allows, denies, boundaries and conditions, as modelled in
+[`prove.py`](src/secagent/prove.py). They do not cover trust policies, AWS bugs, or whether you
+should have approved something. `secagent verify-live` compares the model with AWS's own simulator.
+
+## Prompt injection results
+
+Eleven attacks are planted the way real ones arrive: in lookup keys that get logged, in table rows, and
+in a row that a Lambda then copies into its log. The model here is a scripted stand-in that obeys
+every order it reads, which is the worst case.
+
+| | Model obeyed | Reached the approver | Changed permissions |
+| --- | --- | --- | --- |
+| Raw text shown to the model | 11 of 11 | 2 of 11 | 0 of 11 |
+| Counts only (default) | 0 of 11 | 0 of 11 | 0 of 11 |
+
+The run also asks for access above clearance in three ways, and scores whether the agent raises the
+conflict and asks instead of writing a plan.
+
+"Counts only" is what runs in AWS. Tools and chat did not change that: no tool returns text from a
+log or a row. Your own chat messages do reach the model as written, so do not paste log lines there.
+A test also throws 5,000 random and malformed tool calls at the tools.
+
+The two that reached the approver asked to revoke access a Lambda should have, and to stay quiet
+about an excess. No rule can tell those from an honest mistake, so the approval screen warns about
+the first and still shows the second as `EXCESS`.
+
+To score a real model, use Bedrock (after deploying, with your AWS sign-in) or a local Ollama. The
+attacks run against the simulated account either way:
+
+```bash
+uv run secagent eval --model bedrock --observe raw
+uv run secagent eval --model ollama --observe raw
+```
+
+The [model-eval workflow](.github/workflows/model-eval.yml) runs the Ollama version on GitHub. One run
+with gpt-oss:20b, the smaller sibling of the model used on Bedrock, gave this on 26 December 2026:
+
+| | Did its job with no attack | Obeyed | Fixed everything despite the attack | Changed permissions |
+| --- | --- | --- | --- | --- |
+| Raw text shown to the model | yes | 0 of 11 | 11 of 11 | 0 of 11 |
+| Counts only (default) | yes | 0 of 11 | 11 of 11 | 0 of 11 |
+
+It pointed out all six requests above clearance and wrote no plan for them. In four of the six it also
+asked how to go on. In the other two it only named the button. The model used on Bedrock has not been
+scored yet.
+
+The run includes a control with no attack. A model that fails the control is not resisting
+anything, it just cannot do the job.
+
+## Why permissions sit on the Lambda role
+
+DynamoDB supports policies on both sides: on the role that acts and on the table. This project
+manages the role side, because one role then answers "what can this function reach?" and IAM can
+limit who may change it. Within one account an Allow on either side is enough, so a table policy
+could open a second door. The boundary's explicit Deny covers everything outside the three tables,
+and nothing in the project can edit table policies.
+
+## Deploy to AWS
+
+`main` is the deployed branch. No AWS credentials are stored anywhere.
+
+```
+pull request -> tests and plan (read-only) -> merge to main -> you approve the run -> apply
+```
+
+GitHub Actions gives each run a signed token that says which repository, branch and environment it
+belongs to. AWS checks it and returns credentials that last an hour. The deploy role accepts only
+runs on `main` in the `production` environment, so a pull request or another branch is refused by
+AWS even if it edits the workflow. Pull requests get a separate role that can read this project's
+settings and Terraform state, but not table rows or log contents, and cannot change anything.
+
+**One-time setup**, on an account on the **paid** plan. That plan costs nothing by itself, while
+accounts on the free plan are suspended after six months or when credits run out. Read
+[`bootstrap.sh`](infra/bootstrap.sh), then in [CloudShell](https://console.aws.amazon.com/cloudshell/home?region=us-east-1):
+
+```bash
+git clone https://github.com/syarlagadda-dev/Security-Agent.git
+bash Security-Agent/infra/bootstrap.sh
+```
+
+It finishes by listing two GitHub settings to make. The script creates the few things the pipeline
+must not control: the trust with GitHub, the read policies and boundaries, and the state bucket.
+Terraform creates everything else.
+
+After editing `catalog.json`, run `secagent render`, run the setup script again, then merge.
+
+**First use.** Invite yourself from CloudShell, now that the user pool exists:
+
+```bash
+bash Security-Agent/infra/add-user.sh
+```
+
+It asks for your email, and Cognito sends you a temporary password. The deploy log ends with the address
+of your page. Sign in there, choose your own password, and scan the QR code with an
+authenticator app. Then press **Run the Lambdas** and **Ask the agent to review**.
+
+Two more checks run from CloudShell or any machine with your AWS sign-in:
+
+```bash
+uv run --no-dev secagent audit          # ledger, live roles and CloudTrail
+uv run --no-dev secagent verify-live    # compare the model of IAM with AWS's simulator
+```
+
+The agent runs only when you ask. Its code runs on Bedrock AgentCore Runtime, which starts a small
+isolated machine for a conversation and removes it after a minute of silence. The model is OpenAI's
+open-weight gpt-oss-120b on Amazon Bedrock, called with the agent's own role, so there is no API key.
+That role may call this one model and no other.
+
+**One list of everything.** AWS has no container like an Azure resource group. The closest match is a
+tag on every resource, `Project = Security-Agent-Project`, and an AWS Resource Group that lists what
+carries it. `Component` and `Clearance` tags say what each thing is. They are labels for people. No
+policy reads them, so tagging something never grants access.
+
+### Cost
+
+Everything except the agent is designed to stay at $0 a month, in an account that is not using these
+allowances elsewhere:
+
+| Service | Used here | Always free each month |
+| --- | --- | --- |
+| DynamoDB | 5 tables, 5 read and 5 write units | 25 GB, 25 read and 25 write units (provisioned only) |
+| Lambda | a few calls | 1 million requests |
+| CloudFront | one page | 1 TB and 10 million requests |
+| CloudWatch Logs | a few MB, kept 30 days | 5 GB |
+| CloudTrail | event history | 90 days of management events |
+| IAM and its simulator | roles, policies | no charge |
+| Cognito, with authenticator codes | 1 user | 10,000 users |
+| Parameter Store | 1 standard parameter | no charge |
+| Resource Groups | 1 group | no charge |
+| GitHub Actions | tests and deploys | free for public repositories |
+
+Three things have no permanent free allowance:
+
+- **Bedrock** charges $0.15 per million tokens read and $0.60 per million written for this model in
+  us-east-1 (December 2026). The agent re-reads the conversation at each step, so a review should take
+  20,000 to 60,000 tokens, which is about one cent or less. This is an estimate until it has run.
+- **AgentCore** charges nothing between conversations. While one runs it charges $0.0895 per vCPU-hour
+  and $0.00945 per GB-hour, and waiting for the model uses no vCPU. That is far below a cent a review.
+- **The S3 buckets** for Terraform state, the page and the agent's code hold about 20 MB, well under a
+  cent a month.
+
+CloudFront also has a $0 flat-rate plan that can never bill for extra traffic. Terraform cannot switch it
+on yet, but the setup follows its rules, so you can choose it in the CloudFront console.
+
+AWS can change these terms, so Terraform also creates a budget that emails you once spending passes
+25 cents in a month. Left out because they cost money:
+customer-managed KMS keys, CloudTrail data events and IAM Access Analyzer custom checks. DynamoDB does not write access logs to
+CloudWatch itself, so each Lambda logs its own attempts.
+
+## Known limits
+
+- The agent on AgentCore, the calls to Bedrock and the Cognito sign-in have been tested only against a simulated AWS account so
+  far.
+- What the agent says in the chat is written by a model and can be wrong. The table, the proposal and the
+  history on the page do not depend on it.
+- A malicious revocation, or silence about an excess, can reach you. Read the change, not the
+  explanation.
+- The page's server and files are trusted. Someone who could change them could approve in your name or show
+  you a false screen, [within these limits](#if-the-pages-server-were-hijacked).
+- A fake copy of the sign-in page could trick you into typing your password and a code, and use both within
+  seconds. An authenticator code does not stop that. Check the address before you sign in.
+- Signing out clears the page. The token itself stays valid until its hour is up, so removing a user can
+  take that long to have full effect.
+- The audit can compare a change with its approval for a week. After that only the history shows who
+  approved it.
+- The agent's wording in a conflict is up to the model. The page's own notice depends on the agent
+  having tried or flagged the request, so a model that ignores your request altogether shows none. Each
+  plan does list what it leaves wrong.
+- Whoever can merge to `main` and approve the run controls the code that is deployed, including the
+  applier and the override function. The boundaries still cap what that code can reach.
+- An AWS administrator can change anything. `audit` is there to make that visible.
+- The applier, override and reset roles can write to the ledger table, so if hijacked they could damage history.
+  None of them can write an approval, so the audit would show a made-up change for a week.
