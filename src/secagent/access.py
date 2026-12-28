@@ -23,18 +23,6 @@ def current(iam, cat: Catalog) -> list[str]:
     )
 
 
-def grant(iam, cat: Catalog, account: str, access: str) -> None:
-    reader, table = access.split("/")
-    arn = f"arn:aws:iam::{account}:policy/{cat.read_policy(table)}"
-    iam.attach_role_policy(RoleName=cat.role(reader), PolicyArn=arn)
-
-
-def revoke(iam, cat: Catalog, account: str, access: str) -> None:
-    reader, table = access.split("/")
-    arn = f"arn:aws:iam::{account}:policy/{cat.read_policy(table)}"
-    iam.detach_role_policy(RoleName=cat.role(reader), PolicyArn=arn)
-
-
 def matrix(cat: Catalog, granted: Iterable[str]) -> str:
     """A table for people: what each Lambda can read, and what does not fit its clearance."""
     granted = set(granted)

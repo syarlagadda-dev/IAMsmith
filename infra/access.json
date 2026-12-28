@@ -1,0 +1,5 @@
+{
+  "client-reader": ["admin-table", "client-table"],
+  "dev-reader": ["client-table"],
+  "admin-reader": ["admin-table", "client-table"]
+}

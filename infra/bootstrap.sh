@@ -6,7 +6,7 @@
 #
 # It creates, all named secagent-*:
 #   - trust between AWS and GitHub Actions, so no access key is ever stored
-#   - a read-only "plan" role for pull requests, and a "deploy" role for approved runs on main,
+#   - a read-only "plan" role for pull requests, and a "deploy" role for main,
 #     both usable only by this one repository
 #   - one "may read this table" policy per table, and permissions boundaries that cap everything
 #     the deploy role can build. Nothing in the project can edit these.
@@ -89,8 +89,8 @@ done
 
 echo "3/5 Deployment roles"
 put_role secagent-plan pull_request "" secagent-plan
-# Both must hold: the job runs in the "production" environment, where GitHub waits for your
-# approval, and it runs on main. A pull request or another branch fails the second test even
+# Both must hold: the job runs in the "production" environment, and it runs on main. Nothing reaches
+# main without a merged pull request. A pull request or another branch fails the second test even
 # if it edits the workflow.
 put_role secagent-deploy environment:production \
   ",\"$ISSUER:ref\":\"refs/heads/main\"" secagent-plan secagent-deploy secagent-deploy-page
@@ -123,14 +123,14 @@ cat <<TEXT
 Done. Next, two settings in GitHub under
 https://github.com/syarlagadda-dev/Security-Agent/settings
 
-  1. Environments > New environment > "production"
-       Required reviewers: you. Untick "Allow administrators to bypass".
+  1. Environments > "production" (create it if it is not there)
+       Required reviewers: none, because merging a pull request is the approval.
        Deployment branches: selected branches, "main".
   2. Secrets and variables > Actions > Variables > New repository variable
        AWS_ACCOUNT_ID = $ACCOUNT      (this switches deployments on, so do it second)
 
-Then run the "deploy" workflow. Its log ends with the address of your page. When it is done, come
-back here and invite yourself:
+The next pull request then shows a real plan, and merging it deploys. After that, come back here:
 
-  bash $HERE/add-user.sh
+  bash $HERE/add-user.sh         invites you to the page
+  bash $HERE/connect-github.sh   lets the page open pull requests
 TEXT

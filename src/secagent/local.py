@@ -1,8 +1,12 @@
-"""The web page on this machine, against the simulated AWS account. Needs the dev dependencies."""
+"""The web page on this machine, against the simulated AWS account and a stand-in for GitHub.
+
+Needs the dev dependencies.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import secrets
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -24,6 +28,22 @@ LOGIN = """<!doctype html><title>Sign in</title><h1>Sign in</h1>
 <form method="post"><label>Email <input name="email" type="email" required></label>
 <label>Password <input name="password" type="password" required></label>
 <button>Sign in</button></form>"""
+PULL = """<!doctype html><title>Plan on GitHub</title><h1>{title}</h1>
+<p>This stands in for the pull request on GitHub, where the checks would run first.</p>
+<pre>{body}</pre><h2>New access file</h2><pre>{file}</pre>{end}"""
+MERGE = '<form method="post"><button>Merge pull request</button></form>'
+
+
+def pull_page(world: World, number: int) -> str:
+    pull = world.github.pull(number)
+    texts = {
+        "title": pull["title"],
+        "body": pull["body"],
+        "file": world.github.file(pull["head"]["sha"]),
+    }
+    state = "Merged." if pull["merged_at"] else "Closed."
+    end = MERGE if pull["state"] == "open" else f"<p>{state}</p>"
+    return PULL.format(end=end, **{k: html.escape(v) for k, v in texts.items()})
 
 
 def server(world: World, port: int = 0) -> HTTPServer:
@@ -41,6 +61,10 @@ def server(world: World, port: int = 0) -> HTTPServer:
                 return self._send(200, "text/html", LOGIN.encode())
             if path == "/cognito/logout":
                 return self._go("/")
+            if path.startswith("/github/pull/"):
+                return self._send(
+                    200, "text/html", pull_page(world, int(path.split("/")[-1])).encode()
+                )
             if path not in FILES:
                 return self._api("GET", "")
             file, kind = FILES[path]
@@ -49,6 +73,9 @@ def server(world: World, port: int = 0) -> HTTPServer:
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
             url = urlsplit(self.path)
+            if url.path.startswith("/github/pull/"):
+                world.merge(int(url.path.split("/")[-1]))
+                return self._go(url.path)
             if url.path == "/cognito/oauth2/authorize":
                 asked = dict(parse_qsl(url.query))
                 code = secrets.token_urlsafe()

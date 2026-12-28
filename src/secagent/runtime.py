@@ -1,7 +1,7 @@
 """The agent's process on Bedrock AgentCore, which speaks plain HTTP to it on port 8080.
 
-Every session gets its own small virtual machine. The page starts a new session after every reset
-or applied change, so no process carries anything from one round of the experiment to the next.
+Every session gets its own small virtual machine. The page starts a new session after every reset,
+so no process carries anything from one round of the experiment to the next.
 """
 
 from __future__ import annotations
@@ -92,22 +92,10 @@ def main() -> None:
     cat = load()
     patient = Config(read_timeout=180)
     model = BedrockModel(boto3.client("bedrock-runtime", config=patient), cat.agent_model)
-    iam, ddb, logs, functions = (boto3.client(n) for n in ("iam", "dynamodb", "logs", "lambda"))
+    iam, ddb, logs = (boto3.client(n) for n in ("iam", "dynamodb", "logs"))
     emit = OwnLog(logs, cat)
 
-    def applier(call: dict) -> dict:
-        reply = functions.invoke(
-            FunctionName=cat.role("applier"), Payload=json.dumps(call).encode()
-        )
-        if "FunctionError" in reply:
-            return {
-                "ok": False,
-                "rule": "failed",
-                "detail": "the change did not finish, so send the same again",
-            }
-        return json.loads(reply["Payload"].read())
-
     def answer(request: dict) -> None:
-        agent.answer(model, request, iam, ddb, logs, cat, emit, applier)
+        agent.answer(model, request, iam, ddb, logs, cat, emit)
 
     server(answer, ("0.0.0.0", 8080)).serve_forever()  # noqa: S104 - inside its own machine

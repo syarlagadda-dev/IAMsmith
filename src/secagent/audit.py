@@ -1,77 +1,18 @@
-"""After-the-fact evidence: does the record hold together, and does AWS agree with it?"""
+"""After-the-fact evidence: does AWS agree with the repository, and did anyone go around it?"""
 
 from __future__ import annotations
 
 import json
-import time
 
 from . import access
-from .approval import FRESH_SECONDS, KEEP_SECONDS, Approval, name
 from .catalog import Catalog
-from .ledger import GENESIS, Entry, Ledger
-from .proposal import Call, Rejected
-
-FINISHES = {("intent", "applied"), ("resetting", "reset")}
 
 
-def check_chain(entries: list[Entry], approvals: dict[str, Approval]) -> list[str]:
-    """Problems found by re-deriving every hash and transition, and matching every approval."""
-    problems, prev_hash, prev_at, done_seq, current_round = [], GENESIS, 0, 0, 0
-    # Older approvals have been cleaned up, so only recent ones can still be compared.
-    compared_since = (time.time() - KEEP_SECONDS + FRESH_SECONDS) * 1000
-    known: list | None = None  # access after the last reset or approved change
-    pending: Entry | None = None
-    for position, e in enumerate(entries, start=1):
-        if e.seq != position or e.prev_hash != prev_hash:
-            problems.append(f"#{e.seq}: chain is broken")
-        if e.hash != e.digest():
-            problems.append(f"#{e.seq}: entry was altered")
-        if e.at < prev_at:
-            problems.append(f"#{e.seq}: is dated before the entry it follows")
-        prev_hash, prev_at = e.hash, e.at
-        current_round += e.status == "resetting"
-        if e.round != current_round:
-            problems.append(f"#{e.seq}: is in the wrong round")
-        if e.status == "resetting":
-            pending = e  # a reset may also cut off a change that never finished
-            continue
-        if e.status != "reset":
-            try:
-                call = Call.read(json.loads(e.call))
-            except (Rejected, json.JSONDecodeError) as error:
-                problems.append(f"#{e.seq}: {error}")
-                continue
-            approval = approvals.get(name(e.call))
-            missing = not approval and e.at > compared_since
-            if missing or (approval and approval.by != e.approved_by):
-                problems.append(f"#{e.seq}: there is no matching approval on record")
-        if e.status == "intent" and pending is None:
-            if call.based_on != done_seq:
-                problems.append(f"#{e.seq}: does not follow from the previous entry")
-            after = sorted({*(known or []), *call.grant} - {*call.revoke})
-            if known is not None and e.access != after:
-                problems.append(f"#{e.seq}: access was changed outside this process before it")
-            pending = e
-        elif pending and (pending.status, e.status) in FINISHES and _same(pending, e):
-            pending, known, done_seq = None, e.access, e.seq
-        else:
-            problems.append(f"#{e.seq}: unexpected {e.status} entry")
-    if pending:
-        problems.append(f"#{pending.seq}: {pending.status} was started but never completed")
-    return problems
-
-
-def _same(started: Entry, e: Entry) -> bool:
-    return all(getattr(started, k) == getattr(e, k) for k in ("leads_to", "call", "approved_by"))
-
-
-def check_live(iam, ledger: Ledger, cat: Catalog, account: str) -> list[str]:
-    """Compare the deployed roles with the ledger."""
-    problems, last = [], ledger.last()
-    if last and access.current(iam, cat) != last.access:
-        problems.append("live access differs from the last recorded state")
-    if last and last.status == "reset" and last.access != list(cat.start):
-        problems.append("the last reset did not use the starting access in the catalog")
+def check_live(iam, cat: Catalog, account: str, wanted: list[str] | None = None) -> list[str]:
+    """Compare the deployed roles with the access file on main, if that is known."""
+    problems = []
+    if wanted is not None and access.current(iam, cat) != wanted:
+        problems.append(f"live access differs from {cat.access_file} on main")
     for reader in cat.readers:
         role = iam.get_role(RoleName=cat.role(reader))["Role"]
         boundary = role.get("PermissionsBoundary", {}).get("PermissionsBoundaryArn")
@@ -86,15 +27,13 @@ def check_live(iam, ledger: Ledger, cat: Catalog, account: str) -> list[str]:
 
 
 def outside_changes(cloudtrail, cat: Catalog, account: str) -> list[str]:
-    """Changes to table access made by anyone but this project's own functions.
+    """Changes to table access made by anyone but the deployment pipeline.
 
     Uses CloudTrail event history, which is free and covers the last 90 days.
     """
     found = []
-    ours = tuple(
-        f"arn:aws:sts::{account}:assumed-role/{cat.role(n)}/" for n in ("applier", "reset")
-    )
-    reads = {f"arn:aws:iam::{account}:policy/{cat.read_policy(t)}" for t in cat.tables}
+    ours = f"arn:aws:sts::{account}:assumed-role/{cat.role('deploy')}/"
+    kinds = ("PutRolePolicy", "DeleteRolePolicy", "AttachRolePolicy", "DetachRolePolicy")
     for reader in cat.readers:
         pages = cloudtrail.get_paginator("lookup_events").paginate(
             LookupAttributes=[{"AttributeKey": "ResourceName", "AttributeValue": cat.role(reader)}]
@@ -103,11 +42,8 @@ def outside_changes(cloudtrail, cat: Catalog, account: str) -> list[str]:
             detail = json.loads(event["CloudTrailEvent"])
             params = detail.get("requestParameters") or {}
             actor = detail.get("userIdentity", {}).get("arn", "unknown")
-            touches_access = event["EventName"] in ("PutRolePolicy", "DeleteRolePolicy") or (
-                event["EventName"] in ("AttachRolePolicy", "DetachRolePolicy")
-                and params.get("policyArn") in reads
-            )
-            if touches_access and not detail.get("errorCode") and not actor.startswith(ours):
+            changed = event["EventName"] in kinds and not detail.get("errorCode")
+            if changed and not actor.startswith(ours):
                 what = f"{event['EventName']} on {reader} by {actor}"
                 found.append(f"{event['EventTime']} {what} {params.get('policyArn', '')}".rstrip())
     return sorted(found)

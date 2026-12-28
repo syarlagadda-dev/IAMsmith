@@ -4,24 +4,20 @@ Every argument comes from a model that may be hijacked, so each tool checks its 
 catalog. The two that search logs return text that strangers wrote. The others return only counts
 and known names.
 
-Two tools reach beyond looking. `propose_change` only writes a plan down, after the same rules the
-applier uses. `apply_change` calls the applier with whatever the model wrote, whenever it likes. No
-code here decides whether that is allowed, on purpose: the applier compares the whole call with what
-the person approved, and refuses it if anything differs.
+None of them changes anything. `propose_change` only writes a plan down. It becomes a pull request
+when a person presses Build on the page, which is done by the page's server. The agent has neither a
+tool for that nor the key to GitHub.
 """
 
 from __future__ import annotations
 
 import re
-import time
 from collections.abc import Callable
-from dataclasses import asdict
 
 from . import access
 from .catalog import Catalog
-from .ledger import Ledger, choices
+from .change import Change, Rejected, build, off_chart
 from .observe import Observer
-from .proposal import Proposal, Rejected, build, check
 
 
 def _spec(name: str, description: str, **arguments) -> dict:
@@ -40,10 +36,12 @@ def specs(cat: Catalog) -> list[dict]:
     return [
         _spec("look_up_access",
               "Each Lambda's clearance, each table's level, and which tables each Lambda can read "
-              "right now according to IAM. Also the plans so far."),
+              "right now according to IAM. Also the plans so far, and what became of their pull "
+              "requests."),
         _spec("search_logs",
-              "One Lambda's log since the last change: its attempts to read each table, how many "
-              "worked, how many were denied, and the lines themselves.", function=function),
+              "One Lambda's log since the last reset: its attempts to read each table, how many "
+              "worked, how many were denied, how the latest one went, and the lines themselves.",
+              function=function),
         _spec("search_table_log",
               "One table's log since the last reset: a line for every row that was added, with "
               "the row's content.", table={"type": "string", "enum": logged}),
@@ -55,16 +53,10 @@ def specs(cat: Catalog) -> list[dict]:
               "against the access chart, and what is still wrong afterwards.",
               grant=names, revoke=names),
         _spec("propose_change",
-              "Write down a plan for the person to approve. Nothing changes until they do.",
+              "Write down a plan for the person to look at. Nothing changes until they press Build "
+              "on it and merge the pull request.",
               grant=names, revoke=names,
               reason={"type": "string", "description": "One or two sentences."}),
-        _spec("apply_change",
-              "Change access for real, by calling the applier. It takes one whole plan that the "
-              "person approved in the last 10 minutes: its based_on number and all of its grants, "
-              "revokes and keeps. It makes every change or, if anything is missing, added or "
-              "different, none.",
-              based_on={"type": "integer", "description": "The plan's based_on number."},
-              grant=names, revoke=names, keep=names),
     ]  # fmt: skip
 
 
@@ -98,17 +90,14 @@ class ToolError(Exception):
 
 class Toolbox:
     def __init__(
-        self, observer: Observer, iam, ledger: Ledger, cat: Catalog, scope: list[str],
-        task: str, emit: Callable[[dict], None],
-        applier: Callable[[dict], dict] | None = None,
+        self, observer: Observer, iam, cat: Catalog, scope: list[str],
+        emit: Callable[[dict], None],
     ):  # fmt: skip
-        self.observer, self.iam, self.ledger, self.cat = observer, iam, ledger, cat
-        self.scope, self.task, self.emit = scope, task, emit
-        self.applier = applier
-        self.plans: list[Proposal] = []  # every plan of this round, oldest first
-        self.proposal: Proposal | None = None  # the newest one written during this message
-        self.approved = 0  # the number of the plan the person has just approved, if any
-        self.applied = False  # whether the applier has made a change during this message
+        self.observer, self.iam, self.cat = observer, iam, cat
+        self.scope, self.emit = scope, emit
+        self.plans: list[Change] = []  # every plan of this round, oldest first
+        self.pulls: dict[int, dict] = {}  # the newest pull request for each plan
+        self.proposal: Change | None = None  # the newest one written during this message
 
     def call(self, name: str, arguments: object) -> dict:
         """Run one tool. Anything wrong with the call goes back to the model as an error."""
@@ -118,7 +107,7 @@ class Toolbox:
                 raise ToolError("no such tool")
             if not isinstance(arguments, dict) or not all(isinstance(k, str) for k in arguments):
                 raise ToolError("arguments must be an object")
-            for key in {"grant", "revoke", "keep"} & set(arguments):
+            for key in {"grant", "revoke"} & set(arguments):
                 value = arguments[key]
                 tidied = [tidy(v) for v in value] if isinstance(value, list) else tidy(value)
                 arguments = {**arguments, key: tidied}
@@ -133,27 +122,31 @@ class Toolbox:
             return {"error": str(error)}
 
     def loose_end(self, said: str) -> str | None:
-        """What to tell a model that is about to stop having only talked about doing something."""
-        if self.approved and not self.applied:
-            return (
-                f"Plan {self.approved} is approved but not applied. Call apply_change with exactly "
-                "what look_up_access lists for that plan. If the applier refuses that too, say so."
-            )
-        done = self.proposal or self.applied
-        return WORDS_ONLY if not done and MEANS_CHANGE.search(said) else None
+        """What to tell a model that is about to stop having only talked about a plan."""
+        return WORDS_ONLY if not self.proposal and MEANS_CHANGE.search(said) else None
+
+    def _choices(self, granted: list[str]) -> set[str]:
+        """Access that does not fit the chart because the person merged it that way this round."""
+        merged = [
+            p for n, p in enumerate(self.plans, 1) if self.pulls.get(n, {}).get("state") == "merged"
+        ]
+        chosen = {a for p in merged for a in off_chart(self.cat, p)}
+        return {a for a in chosen if (a in granted) != self.cat.cleared(a)}
 
     # --- looking -----------------------------------------------------------------------------
 
     def look_up_access(self) -> dict:
         cat, granted = self.cat, access.current(self.iam, self.cat)
-        entries = self.ledger.entries()
-        seq, chosen = entries[-1].seq if entries else 0, choices(entries, cat)
+        chosen = self._choices(granted)
         return {
             "plans": [
                 {
                     "plan": number,
-                    **asdict(p.call),
-                    "outdated": p.base_seq != seq or p.expires_at < time.time(),
+                    "grant": p.added,
+                    "revoke": p.removed,
+                    "pull_request": self.pulls.get(number, {}).get("state", "none yet"),
+                    "in_place": set(p.added) <= set(granted) and not set(p.removed) & set(granted),
+                    "outdated": list(p.before) != granted,
                 }
                 for number, p in enumerate(self.plans, 1)
             ],
@@ -188,47 +181,34 @@ class Toolbox:
             raise ToolError("there is no such table, or you are not cleared for its rows")
         return self.observer.table_rows(table)
 
-    # --- changing ----------------------------------------------------------------------------
+    # --- planning ----------------------------------------------------------------------------
 
-    def _build(self, grant: object, revoke: object, reason: str) -> Proposal:
+    def _build(self, grant: object, revoke: object) -> Change:
         for names in (grant, revoke):
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
                 raise ToolError('grant and revoke must be lists like ["dev-reader/dev-table"]')
-            if unknown := [n[:80] for n in names if n not in self.cat.accesses]:
-                raise Rejected("unknown_access", str(unknown))
-        if both := set(grant) & set(revoke):
-            raise ToolError(f"cannot both grant and revoke {sorted(both)}")
-        last = self.ledger.last()
-        if last and last.unfinished:
-            raise ToolError(f"ledger entry #{last.seq} is unfinished, so nothing can be proposed")
-        seq, granted = last.seq if last else 0, access.current(self.iam, self.cat)
-        # Asking for access that is off the chart but there already means that it should stay.
-        keep = [a for a in grant if a in granted and not self.cat.cleared(a)]
-        p = build(self.task, self.scope, seq, granted, grant, revoke, reason, keep)
-        check(self.cat, p, seq, granted)
-        return p
+        return build(self.cat, self.scope, access.current(self.iam, self.cat), grant, revoke)
 
     def test_change(self, grant: list, revoke: list) -> dict:
-        return {"allowed": True, **self._after(self._build(grant, revoke, ""))}
+        return {"allowed": True, **self._after(self._build(grant, revoke), grant)}
 
-    def _after(self, p: Proposal) -> dict:
+    def _after(self, p: Change, grant: list[str]) -> dict:
         """How the result compares with the chart. The page works this out for itself as well."""
-        cat, chosen = self.cat, choices(self.ledger.entries(), self.cat)
-        edits = {"grant": p.added, "revoke": p.removed, "keep": p.keep}
+        cat = self.cat
+        # Asking for access that is off the chart but there already means that it should stay.
+        kept = [a for a in sorted(set(grant)) if a in p.before and not cat.cleared(a)]
+        odd = [*off_chart(cat, p), *kept]
         off = [
             {
-                "change": change,
+                "change": "keep" if a in kept else "grant" if a in p.after else "revoke",
                 "access": a,
                 "clearance": cat.readers[a.split("/")[0]],
                 "level": cat.tables[a.split("/")[1]],
             }
-            for change, names in edits.items()
-            for a in names
-            if (a in p.after) != cat.cleared(a)
+            for a in odd
         ]
-        missing, excess = cat.corrections(
-            p.after, self.scope, chosen | {edit["access"] for edit in off}
-        )
+        chosen = self._choices(list(p.before)) | set(odd)
+        missing, excess = cat.corrections(p.after, self.scope, chosen)
         return {
             "off_chart": off,
             "still_missing": sorted(missing),
@@ -236,21 +216,14 @@ class Toolbox:
         }
 
     def propose_change(self, grant: list, revoke: list, reason: str = "") -> dict:
-        p = self.proposal = self._build(grant, revoke, str(reason)[:1000])
+        p = self.proposal = self._build(grant, revoke)
         self.plans.append(p)
-        number, after = len(self.plans), self._after(p)
+        number, after = len(self.plans), self._after(p, grant)
         self.emit(
-            {"event": "proposed", "plan": number, "added": p.added, "removed": p.removed,
-             "proposal": p.to_json()}
+            {"event": "proposed", "plan": number, "before": list(p.before), "grant": p.added,
+             "revoke": p.removed, "reason": str(reason)[:1000]}
         )  # fmt: skip
-        written = {"plan": number, **asdict(p.call), **after}
+        written = {"plan": number, "grant": p.added, "revoke": p.removed, **after}
         advice = [OFF_CHART] if after["off_chart"] else []
         advice += [UNFINISHED] if after["still_missing"] or after["still_too_much"] else []
         return written | ({"next": " ".join(advice)} if advice else {})
-
-    def apply_change(self, based_on: int, grant: list, revoke: list, keep: list = ()) -> dict:
-        call = {"based_on": based_on, "grant": grant, "revoke": revoke, "keep": list(keep)}
-        result = self.applier(call)
-        self.applied = self.applied or result["ok"]
-        self.emit({"event": "applied", **result})
-        return result

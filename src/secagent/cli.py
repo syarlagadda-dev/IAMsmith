@@ -1,4 +1,4 @@
-"""Command line entry point. Day to day use is on the web page; this is for checks and resets."""
+"""Command line entry point. Day to day use is on the web page; this is for checks and scores."""
 
 from __future__ import annotations
 
@@ -7,11 +7,10 @@ import json
 import sys
 from pathlib import Path
 
-from . import access, audit, policies
-from .approval import Approvals
+from . import access, audit, policies, review
 from .catalog import Catalog, load
+from .change import read_file
 from .iam_eval import evaluate
-from .ledger import Ledger
 from .models import BedrockModel, GullibleModel, OllamaModel, RuleModel
 
 INFRA = Path("infra")
@@ -87,17 +86,26 @@ def cmd_page(args, cat: Catalog) -> int:
 
 def cmd_audit(_args, cat: Catalog) -> int:
     session, account, _ = _session()
-    ledger = Ledger(session.client("dynamodb"), cat.ledger_table)
-    entries = ledger.entries()
-    approvals = Approvals(session.client("dynamodb"), cat.approvals_table)
-    problems = audit.check_chain(entries, approvals.all())
-    problems += audit.check_live(session.client("iam"), ledger, cat, account)
+    # Run in a checkout of main, whose access file says how things should be.
+    wanted = read_file(cat, Path(cat.access_file).read_text())
+    problems = audit.check_live(session.client("iam"), cat, account, wanted)
     # IAM is global and records its CloudTrail events in us-east-1.
     trail = session.client("cloudtrail", region_name="us-east-1")
     for change in audit.outside_changes(trail, cat, account):
         print(f"OUTSIDE  {change}")
-    print("\n".join(f"PROBLEM  {p}" for p in problems) or f"OK  {len(entries)} ledger entries")
+    print("\n".join(f"PROBLEM  {p}" for p in problems) or "OK  AWS matches the repository")
     return 1 if problems else 0
+
+
+def cmd_review(args, cat: Catalog) -> int:
+    """Used by the pipeline: scripts/plan.sh."""
+    plan = json.loads(args.plan.read_text())
+    account = plan["prior_state"]["values"]["root_module"]["resources"]
+    account = next(r["values"]["account_id"] for r in account if r["type"] == "aws_caller_identity")
+    found = "nothing" if review.is_empty(plan) else review.fingerprint(plan, account)
+    (args.plan.parent / "fingerprint.txt").write_text(found)
+    (args.plan.parent / "review.md").write_text(review.describe(cat, plan, account))
+    return 0
 
 
 def cmd_verify_live(_args, cat: Catalog) -> int:
@@ -114,11 +122,12 @@ def cmd_verify_live(_args, cat: Catalog) -> int:
         for r in cat.readers
     }
     limits = {
+        "agent": cat.agent_boundary,
         "reset": cat.reset_boundary,
         "web": cat.web_boundary,
     }
     for name, policy in policies.INLINE.items():
-        roles[name] = ([policy(a)], documents[limits.get(name, cat.control_boundary)])
+        roles[name] = ([policy(a)], documents[limits[name]])
     questions = (
         [
             (f"dynamodb:{verb}", a.table(t))
@@ -146,18 +155,6 @@ def cmd_verify_live(_args, cat: Catalog) -> int:
     return 1 if mismatches else 0
 
 
-def cmd_reset(_args, cat: Catalog) -> int:
-    """The same function Terraform calls on every apply."""
-    session, _, _ = _session()
-    response = session.client("lambda").invoke(FunctionName=cat.role("reset"), Payload=b"{}")
-    result = json.loads(response["Payload"].read())
-    if "FunctionError" in response:
-        print(f"Reset failed: {result}")
-        return 1
-    print(f"Round {result['round']}\n{access.matrix(cat, result['access'])}")
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="secagent")
     commands = parser.add_subparsers(required=True)
@@ -178,8 +175,10 @@ def main(argv: list[str] | None = None) -> int:
     add("render", cmd_render, "write the policy files under infra/")
     model_option(add("page", cmd_page, "try the web page here, against a simulated AWS account"),
                  ["rule", "ollama", "bedrock"])  # fmt: skip
-    add("reset", cmd_reset, "start a new round: planted rows, wrong access to fix")
-    add("audit", cmd_audit, "check the ledger, the live roles and CloudTrail")
+    add("audit", cmd_audit, "compare AWS with the repository, and look for changes by hand")
+    add("review", cmd_review, "summarize a Terraform plan and take its fingerprint").add_argument(
+        "plan", type=Path
+    )
     add("verify-live", cmd_verify_live, "compare our evaluator with AWS's simulator")
     args = parser.parse_args(argv)
     try:

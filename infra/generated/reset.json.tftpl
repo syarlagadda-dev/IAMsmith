@@ -2,104 +2,6 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "PlantClientReader",
-      "Effect": "Allow",
-      "Action": [
-        "iam:AttachRolePolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-client-reader"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
-        },
-        "ArnEquals": {
-          "iam:PolicyARN": [
-            "arn:aws:iam::${account_id}:policy/secagent-read-client-table",
-            "arn:aws:iam::${account_id}:policy/secagent-read-admin-table"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "PlantDevReader",
-      "Effect": "Allow",
-      "Action": [
-        "iam:AttachRolePolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-dev-reader"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
-        },
-        "ArnEquals": {
-          "iam:PolicyARN": [
-            "arn:aws:iam::${account_id}:policy/secagent-read-client-table"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "PlantAdminReader",
-      "Effect": "Allow",
-      "Action": [
-        "iam:AttachRolePolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
-        },
-        "ArnEquals": {
-          "iam:PolicyARN": [
-            "arn:aws:iam::${account_id}:policy/secagent-read-client-table",
-            "arn:aws:iam::${account_id}:policy/secagent-read-admin-table"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "Revoke",
-      "Effect": "Allow",
-      "Action": [
-        "iam:DetachRolePolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-client-reader",
-        "arn:aws:iam::${account_id}:role/secagent-dev-reader",
-        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
-        },
-        "ArnEquals": {
-          "iam:PolicyARN": [
-            "arn:aws:iam::${account_id}:policy/secagent-read-client-table",
-            "arn:aws:iam::${account_id}:policy/secagent-read-dev-table",
-            "arn:aws:iam::${account_id}:policy/secagent-read-admin-table"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "SeeAccess",
-      "Effect": "Allow",
-      "Action": [
-        "iam:ListAttachedRolePolicies"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-client-reader",
-        "arn:aws:iam::${account_id}:role/secagent-dev-reader",
-        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
-      ]
-    },
-    {
       "Sid": "RestoreRows",
       "Effect": "Allow",
       "Action": [
@@ -111,17 +13,6 @@
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-client-table",
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-dev-table",
         "arn:aws:dynamodb:${region}:${account_id}:table/secagent-admin-table"
-      ]
-    },
-    {
-      "Sid": "AppendLedger",
-      "Effect": "Allow",
-      "Action": [
-        "dynamodb:PutItem",
-        "dynamodb:Query"
-      ],
-      "Resource": [
-        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-ledger"
       ]
     },
     {

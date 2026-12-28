@@ -6,26 +6,29 @@ oversteps its role fails here the way it would there. Needs the dev dependencies
 
 from __future__ import annotations
 
+import base64
 import functools
+import hashlib
 import json
 import os
 import time
+import uuid
 from contextlib import AbstractContextManager
+from datetime import UTC, datetime
 
 import boto3
 from botocore.exceptions import ClientError
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from moto import mock_aws
 
-from . import access, agent, applier, policies, reader, reset
-from .approval import Approvals
+from . import access, agent, policies, reader, reset, scenario
 from .catalog import Catalog
+from .change import Change, read_file, write_file
+from .github import GitHub
 from .iam_eval import ALLOWED, evaluate
-from .ledger import Ledger
 from .models import RuleModel
-from .proposal import Proposal, Rejected
-from .signin import SignIn, encode
+from .signin import SignIn, decode, encode
 from .tools import Toolbox
 from .web import Web
 
@@ -74,6 +77,102 @@ def user_pool() -> UserPool:
     return UserPool()
 
 
+@functools.cache
+def app_key() -> rsa.RSAPrivateKey:
+    return rsa.generate_private_key(65537, 2048)
+
+
+class FakeGitHub:
+    """The parts of GitHub's API that the App uses, with the rule on main and the App's rights."""
+
+    def __init__(self, cat: Catalog, main: list[str]):
+        self.cat, self.home = cat, f"/repos/{cat.repository}"
+        first = self._commit(write_file(cat, main), None)
+        self.commits, self.trees = {first["sha"]: first}, {}
+        self.refs, self.pulls, self.calls = {"main": first["sha"]}, [], []
+        self.down = False
+
+    @staticmethod
+    def _commit(text: str, parent: str | None, changed: tuple = ()) -> dict:
+        sha = hashlib.sha1(f"{text}{parent}{uuid.uuid4()}".encode()).hexdigest()  # noqa: S324
+        return {"sha": sha, "text": text, "parent": parent, "changed": changed}
+
+    def file(self, ref: str) -> str:
+        return self.commits[self.refs.get(ref, ref)]["text"]
+
+    def access(self, ref: str = "main") -> list[str]:
+        return read_file(self.cat, self.file(ref))
+
+    def send(self, method: str, path: str, token: str, body: dict | None) -> tuple[int, object]:
+        self.calls.append((method, path))
+        if self.down:
+            return 503, None
+        if path in (f"{self.home}/installation", "/app/installations/7/access_tokens"):
+            head, claims, signature = token.split(".")
+            app_key().public_key().verify(
+                decode(signature), f"{head}.{claims}".encode(), padding.PKCS1v15(), hashes.SHA256()
+            )
+            if method == "GET":
+                return 200, {"id": 7}
+            return 201, {"token": "installation"}
+        if token != "installation":  # noqa: S105
+            return 401, None
+        return self._answer(method, path.removeprefix(self.home), body or {})
+
+    def _answer(self, method: str, path: str, body: dict) -> tuple[int, object]:
+        path, _, query = path.partition("?")
+        if (method, path) == ("GET", f"/contents/{self.cat.access_file}"):
+            text = self.file(query.removeprefix("ref="))
+            return 200, {"content": base64.encodebytes(text.encode()).decode()}
+        if (method, path) == ("GET", "/git/ref/heads/main"):
+            return 200, {"object": {"sha": self.refs["main"]}}
+        if method == "GET" and path.startswith("/git/commits/"):
+            return 200, {"tree": {"sha": "tree-" + path.split("/")[-1]}}
+        if (method, path) == ("POST", "/git/trees"):
+            self.trees[name := f"new-{len(self.trees)}"] = body["tree"]
+            return 201, {"sha": name}
+        if (method, path) == ("POST", "/git/commits"):
+            files = self.trees[body["tree"]]
+            new = self._commit(files[0]["content"], body["parents"][0],
+                               tuple(f["path"] for f in files))  # fmt: skip
+            self.commits[new["sha"]] = new
+            return 201, {"sha": new["sha"]}
+        if (method, path) == ("POST", "/git/refs"):
+            self.refs[body["ref"].removeprefix("refs/heads/")] = body["sha"]
+            return 201, {}
+        if method == "DELETE" and path.startswith("/git/refs/heads/agent/"):
+            del self.refs[path.removeprefix("/git/refs/heads/")]
+            return 204, None
+        if path == "/pulls" and method == "POST":
+            number = len(self.pulls) + 1
+            now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            pull = {
+                "number": number, "title": body["title"], "body": body["body"], "state": "open",
+                "merged_at": None, "created_at": now, "html_url": f"/github/pull/{number}",
+                "user": {"type": "Bot"},
+                "head": {"ref": body["head"], "sha": self.refs[body["head"]]},
+            }  # fmt: skip
+            self.pulls.insert(0, pull)
+            return 201, pull
+        if path == "/pulls":
+            return 200, self.pulls
+        if method == "PATCH" and path.startswith("/pulls/"):
+            self.pull(int(path.split("/")[-1])).update(body)
+            return 200, {}
+        return 403, None  # merging and approving included
+
+    def pull(self, number: int) -> dict:
+        return next(p for p in self.pulls if p["number"] == number)
+
+    def merge(self, number: int) -> None:
+        """What a person does on GitHub."""
+        pull = self.pull(number)
+        if pull["state"] != "open":
+            raise ValueError("only an open pull request can be merged")
+        self.refs["main"] = pull["head"]["sha"]
+        pull |= {"state": "closed", "merged_at": pull["created_at"]}
+
+
 class World(AbstractContextManager):
     def __init__(self, cat: Catalog, planted: bool = False, model=None):
         self.cat, self.planted, self.model = cat, planted, model
@@ -86,8 +185,8 @@ class World(AbstractContextManager):
         self.iam = boto3.client("iam", region_name=REGION)
         self.ddb = boto3.client("dynamodb", region_name=REGION)
         self.logs = boto3.client("logs", region_name=REGION)
+        self.github = FakeGitHub(self.cat, sorted(scenario.START))
         self._deploy()
-        self.ledger = Ledger(self.ddb, self.cat.ledger_table)
         return self
 
     def __exit__(self, *_exc) -> None:
@@ -97,8 +196,8 @@ class World(AbstractContextManager):
         cat, a = self.cat, policies.Arns(self.cat, ACCOUNT, REGION)
         for name, document in policies.managed(a).items():
             self.iam.create_policy(PolicyName=name, PolicyDocument=json.dumps(document))
-        for name in (*cat.readers, "agent", "applier", "reset", "web"):
-            limit = cat.reader_boundary if name in cat.readers else cat.control_boundary
+        for name in (*cat.readers, "agent", "reset", "web"):
+            limit = cat.reader_boundary if name in cat.readers else cat.agent_boundary
             own = {"reset": cat.reset_boundary, "web": cat.web_boundary}
             limit = own.get(name, limit)
             self.iam.create_role(
@@ -119,8 +218,20 @@ class World(AbstractContextManager):
             )
         for table in cat.tables:
             self._table(cat.table_name(table), [("id", "S", "HASH")])
-        self._table(cat.ledger_table, [("pk", "S", "HASH"), ("seq", "N", "RANGE")])
-        self._table(cat.approvals_table, [("pk", "S", "HASH"), ("id", "S", "RANGE")])
+        self.iam.create_role(RoleName=cat.role("deploy"), AssumeRolePolicyDocument="{}")
+        for name in ("plan", "deploy", "deploy-page"):
+            self.iam.attach_role_policy(
+                RoleName=cat.role("deploy"), PolicyArn=a.policy(cat.role(name))
+            )
+        key = app_key().private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )  # fmt: skip
+        boto3.client("ssm", region_name=REGION).put_parameter(
+            Name=cat.github_identity, Type="SecureString",
+            Value=json.dumps({"client_id": "simulated", "private_key": key.decode()}),
+        )  # fmt: skip
+        self.deploy()
         self.reset()
 
     def _table(self, name: str, keys: list[tuple[str, str, str]]) -> None:
@@ -155,6 +266,8 @@ class World(AbstractContextManager):
             stream = params.get("logStreamName")
             tail = f"log-stream:{stream}" if stream else ""
             resource = f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:{params['logGroupName']}:{tail}"
+        elif service == "ssm":
+            resource = policies.Arns(self.cat, ACCOUNT, REGION).parameter(params["Name"])
         elif service == "bedrock-agentcore":
             resource = policies.Arns(self.cat, ACCOUNT, REGION).runtime("x1")
         elif service == "lambda":
@@ -189,10 +302,35 @@ class World(AbstractContextManager):
     # --- the deployed pieces -----------------------------------------------------------------
 
     def reset(self) -> dict:
+        logs, group = self.client("reset", "logs"), self.cat.log_group("reset")
+        time.sleep(0.002)  # so that the round starts after everything that came before
         return reset.reset(
-            *(self.client("reset", service) for service in ("iam", "dynamodb", "logs")),
-            self.cat, ACCOUNT, self.planted, settle_seconds=0,
+            self.client("reset", "dynamodb"), logs, self.cat,
+            lambda line: write_log(logs, group, line), self.planted,
         )  # fmt: skip
+
+    def deploy(self) -> None:
+        """What Terraform does on main, limited to the deployment's role."""
+        iam, a = self.client("deploy", "iam"), policies.Arns(self.cat, ACCOUNT, REGION)
+        live, wanted = set(self.access()), set(self.github.access())
+        for change, names in (("detach", live - wanted), ("attach", wanted - live)):
+            for reader_name, table in (name.split("/") for name in sorted(names)):
+                getattr(iam, f"{change}_role_policy")(
+                    RoleName=self.cat.role(reader_name), PolicyArn=a.read_policy(table)
+                )
+
+    def press_build(self, plan: Change, number: int = 1) -> int:
+        """What the page does with a plan. Gives the number of the pull request."""
+        body = {"plan": number, "before": plan.before, "grant": plan.added,
+                "revoke": plan.removed, "reason": ""}  # fmt: skip
+        status, answer = self.web().respond("POST", "/api/build", self.session(), json.dumps(body))
+        if status != 200:
+            raise RuntimeError(answer["error"])
+        return answer["number"]
+
+    def merge(self, number: int) -> None:
+        self.github.merge(number)
+        self.deploy()
 
     def run_reader(self, name: str, key: str = "1") -> dict:
         logs, group = self.client(name, "logs"), self.cat.log_group(name)
@@ -205,35 +343,11 @@ class World(AbstractContextManager):
         for name in self.cat.readers:
             self.run_reader(name)
 
-    def approve(self, text: str) -> None:
-        """What the page's server does when a signed-in person presses the button."""
-        approvals = Approvals(self.client("web", "dynamodb"), self.cat.approvals_table)
-        approvals.record(Proposal.from_json(text), PERSON)
-
-    def approvals(self) -> dict:
-        return Approvals(self.ddb, self.cat.approvals_table).all()
-
-    def apply(self, plan: str | dict) -> dict:
-        """Calls the applier with everything in a plan, or with exactly this call."""
-        call = json.loads(Proposal.from_json(plan).call.text()) if isinstance(plan, str) else plan
-        return applier.apply(
-            self.client("applier", "iam"), self.client("applier", "dynamodb"), self.cat,
-            ACCOUNT, call, settle_seconds=0,
-        )  # fmt: skip
-
     def _calls(self, caller: str, action: str, **params) -> None:
         """Stop unless `caller` may start another piece of the project."""
         decision = self.decide(self.cat.role(caller), action, params)
         if decision != ALLOWED:
             raise PermissionError(f"{caller}: {action}: {decision}")
-
-    def _applier(self, call: dict) -> dict:
-        """The applier's Lambda, called with the agent's role."""
-        self._calls("agent", "lambda:InvokeFunction", FunctionName=self.cat.role("applier"))
-        try:
-            return self.apply(call)
-        except Rejected as error:
-            return {"ok": False, "rule": error.rule, "detail": str(error)}
 
     def ask(
         self, request: str | dict, model=None,
@@ -249,7 +363,7 @@ class World(AbstractContextManager):
         return agent.answer(
             model or RuleModel(), {"text": request} if isinstance(request, str) else request,
             self.client("agent", "iam"), self.client("agent", "dynamodb"), logs, self.cat,
-            emit, self._applier, scope,
+            emit, scope,
         )  # fmt: skip
 
     def session(self) -> str:
@@ -266,9 +380,19 @@ class World(AbstractContextManager):
             self.ask(request, self.model)
             return {"ok": True}
 
-        clients = (self.client("web", s) for s in ("iam", "dynamodb", "logs"))
+        def start_over() -> bool:
+            self._calls("web", "lambda:InvokeFunction", FunctionName=self.cat.role("reset"))
+            return self.reset()["ok"]
+
+        def identity() -> dict:
+            name = self.cat.github_identity
+            found = self.client("web", "ssm").get_parameter(Name=name, WithDecryption=True)
+            return json.loads(found["Parameter"]["Value"])
+
+        github = GitHub(self.cat, identity, self.github.send, keep_seconds=0)
+        clients = (self.client("web", s) for s in ("iam", "logs"))
         sign_in = SignIn(UserPool.issuer, self.cat.page_scope, user_pool().keys)
-        return Web(self.cat, ACCOUNT, sign_in, *clients, run_reader, ask_agent)
+        return Web(self.cat, ACCOUNT, sign_in, github, *clients, run_reader, ask_agent, start_over)
 
     def access(self) -> list[str]:
         return access.current(self.iam, self.cat)

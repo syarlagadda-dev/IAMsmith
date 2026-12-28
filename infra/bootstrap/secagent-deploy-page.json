@@ -47,16 +47,6 @@
       ]
     },
     {
-      "Sid": "Reset",
-      "Effect": "Allow",
-      "Action": [
-        "lambda:InvokeFunction"
-      ],
-      "Resource": [
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-reset"
-      ]
-    },
-    {
       "Sid": "OpenWeb",
       "Effect": "Allow",
       "Action": [

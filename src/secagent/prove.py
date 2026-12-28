@@ -91,11 +91,14 @@ def effective(identity: list[dict], boundary: dict | None = None) -> z3.BoolRef:
     return z3.And(allowed, z3.Not(_effect(identity + limits, "Deny")))
 
 
-def never_any(name: str, docs: list[dict], claim: z3.BoolRef) -> Result:
+def never_any(name: str, docs: list[dict], claim: z3.BoolRef, *others: z3.BoolRef) -> Result:
     """`never` for everything `docs` allow, one Allow statement at a time.
 
     An allowed request matches at least one Allow, so checking each is equivalent and faster.
     """
+    for other in others:
+        if not (result := never(name, other)).holds:
+            return result
     denied = _effect(docs, "Deny")
     for statement in (s for d in docs for s in d["Statement"] if s["Effect"] == "Allow"):
         result = never(name, z3.And(_applies(statement), z3.Not(denied), claim))
@@ -176,7 +179,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     web_boundary = _policy(f"{cat.prefix}-web-boundary")
     reset_boundary = _policy(f"{cat.prefix}-reset-boundary")
     reader_boundary = _policy(f"{cat.prefix}-reader-boundary")
-    control_boundary = _policy(f"{cat.prefix}-control-boundary")
+    agent_boundary = _policy(f"{cat.prefix}-agent-boundary")
 
     results = [
         never(
@@ -211,7 +214,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     sampled = [t for t, level in cat.tables.items() if level <= cat.agent_rows]
     managed = [reader_logs[r] for r, level in cat.readers.items() if level <= cat.agent_clearance]
     model = f"arn:aws:bedrock:{REGION}::foundation-model/{cat.agent_model}"
-    own_log = f"/{cat.prefix}/agent"
+    own_log, reset_log = f"/{cat.prefix}/agent", f"/aws/lambda/{cat.prefix}-reset"
     table_logs = {t: f"/{cat.prefix}/{t}" for t in cat.tables}
     logged = [table_logs[t] for t, level in cat.tables.items() if level <= cat.agent_clearance]
 
@@ -222,10 +225,8 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     agent_spec = z3.Or(
         z3.And(_is(ACTION, "bedrock:invokemodel"), _is(RESOURCE, model)),
         z3.And(_is(ACTION, "dynamodb:scan"), _tables(cat, *sampled)),
-        z3.And(_is(ACTION, "logs:filterlogevents"), _logs(*managed, *logged, own_log)),
-        z3.And(_is(ACTION, "dynamodb:query"), _tables(cat, "ledger")),
+        z3.And(_is(ACTION, "logs:filterlogevents"), _logs(*managed, *logged, own_log, reset_log)),
         sees_access,
-        z3.And(_is(ACTION, "lambda:invokefunction"), functions("applier")),
         _writes_log(own_log),
         z3.And(
             _is(ACTION, "logs:createlogstream", "logs:putlogevents", "logs:describelogstreams"),
@@ -238,28 +239,24 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             ),
         ),
     )
+    hostile_agent = effective([ANY_POLICY], docs[f"{cat.prefix}-agent-boundary"])
     results.append(
         never(
-            "Agent: can only look, within its clearance, ask its one model, call the applier and "
-            "write its own logs",
-            z3.And(effective([docs["agent"]]), z3.Not(agent_spec)),
+            "Agent: no policy, however hostile, lets it do more than look, within its clearance, "
+            "ask its one model and write its own logs",
+            z3.And(z3.Or(hostile_agent, effective([docs["agent"]])), z3.Not(agent_spec)),
         )
     )
 
     read_policies = [_policy(f"{cat.prefix}-read-{t}") for t in tables]
-    attach, detach = "iam:attachrolepolicy", "iam:detachrolepolicy"
-    table_access = z3.And(
-        _roles(cat, *readers),
-        _is(policy_arn, *read_policies),
-        role_boundary == reader_boundary,
-    )
-    checks_approval = z3.And(_is(ACTION, "dynamodb:getitem"), _tables(cat, "approvals"))
-    applier_spec = z3.Or(
-        z3.And(_is(ACTION, attach, detach), table_access),
-        sees_access,
-        checks_approval,
-        z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
-        _writes_log(f"/aws/lambda/{cat.prefix}-applier"),
+    attach = "iam:attachrolepolicy"
+    key = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/{cat.prefix}-github/app"
+    reads_key = z3.And(_is(ACTION, "ssm:getparameter"), _is(RESOURCE, key))
+    decrypts_key = z3.And(
+        _is(ACTION, "kms:decrypt"),
+        z3.PrefixOf(z3.StringVal(f"arn:aws:kms:{REGION}:{ACCOUNT}:key/"), RESOURCE),
+        context("kms:ViaService") == z3.StringVal(f"ssm.{REGION}.amazonaws.com"),
+        context("kms:EncryptionContext:PARAMETER_ARN") == z3.StringVal(key),
     )
 
     web_spec = z3.Or(
@@ -269,11 +266,11 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         ),
         z3.And(
             _is(ACTION, "logs:filterlogevents"),
-            _logs(*reader_logs.values(), *table_logs.values(), own_log),
+            _logs(*reader_logs.values(), *table_logs.values(), own_log, reset_log),
         ),
-        z3.And(_is(ACTION, "dynamodb:query"), _tables(cat, "ledger")),
-        z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "approvals")),
-        z3.And(_is(ACTION, "lambda:invokefunction"), functions(*readers)),
+        reads_key,
+        decrypts_key,
+        z3.And(_is(ACTION, "lambda:invokefunction"), functions(*readers, "reset")),
         z3.And(
             _is(ACTION, "bedrock-agentcore:invokeagentruntime"),
             z3.PrefixOf(
@@ -286,60 +283,22 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         _writes_log(f"/aws/lambda/{cat.prefix}-web"),
     )
     hostile_web = effective([ANY_POLICY], docs[f"{cat.prefix}-web-boundary"])
-    starts = [
-        z3.And(_roles(cat, r), _is(policy_arn, *(_policy(f"{cat.prefix}-read-{t}") for t in first)))
-        for r in readers
-        if (first := [t for t in tables if f"{r}/{t}" in cat.start])
-    ]
     reset_spec = z3.Or(
-        z3.And(_is(ACTION, attach), z3.Or(starts), role_boundary == reader_boundary),
-        z3.And(_is(ACTION, detach), table_access),
-        sees_access,
         z3.And(
             _is(ACTION, "dynamodb:scan", "dynamodb:putitem", "dynamodb:deleteitem"),
             _tables(cat, *tables),
         ),
-        z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
-        _writes_log(f"/aws/lambda/{cat.prefix}-reset", *table_logs.values()),
+        _writes_log(reset_log, *table_logs.values()),
     )
     hostile_reset = effective([ANY_POLICY], docs[f"{cat.prefix}-reset-boundary"])
-    control = effective([ANY_POLICY], docs[f"{cat.prefix}-control-boundary"])
     results += [
         never(
-            "Applier: AWS lets it attach or detach only the three tables' read policies, and only "
-            "on the three Lambdas",
-            z3.And(
-                effective([docs["applier"]]),
-                z3.PrefixOf(z3.StringVal("iam:"), ACTION),
-                z3.Not(z3.Or(table_access, sees_access)),
-            ),
-        ),
-        never(
-            "Applier: beyond that it can only look up approvals, append to the ledger and write "
-            "its own log",
-            z3.And(effective([docs["applier"]]), z3.Not(applier_spec)),
-        ),
-        never(
-            "Agent and applier: no policy, however hostile, can exceed what the two need",
-            z3.And(control, z3.Not(z3.Or(agent_spec, applier_spec))),
-        ),
-        never(
-            "Reset: no policy, however hostile, lets it grant anything but the starting access",
+            "Reset: no policy, however hostile, lets it do more than replace rows and write logs",
             z3.And(z3.Or(hostile_reset, effective([docs["reset"]])), z3.Not(reset_spec)),
         ),
         never(
-            "Web page server: no policy, however hostile, lets it change access itself, call the "
-            "applier or read a table",
+            "Web page server: no policy, however hostile, lets it change access or read a table",
             z3.And(z3.Or(hostile_web, effective([docs["web"]])), z3.Not(web_spec)),
-        ),
-        never(
-            "Approvals: no Lambda, nor the agent, applier or reset, can write one under "
-            "any policy, however hostile",
-            z3.And(
-                z3.Or(effective([ANY_POLICY], boundary), control, hostile_reset),
-                _tables(cat, "approvals"),
-                z3.Not(_is(ACTION, "dynamodb:getitem")),
-            ),
         ),
     ]
 
@@ -366,7 +325,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     )  # fmt: skip
     own_boundary = z3.Or(
         z3.And(_roles(cat, *readers), role_boundary == reader_boundary),
-        z3.And(_roles(cat, "agent", "applier"), role_boundary == control_boundary),
+        z3.And(_roles(cat, "agent"), role_boundary == agent_boundary),
         z3.And(_roles(cat, "reset"), role_boundary == reset_boundary),
         z3.And(_roles(cat, "web"), role_boundary == web_boundary),
     )
@@ -379,14 +338,15 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             z3.And(
                 z3.PrefixOf(z3.StringVal("iam:"), ACTION),
                 z3.Not(read_only),
-                z3.Not(_roles(cat, *readers, "agent", "applier", "reset", "web")),
+                z3.Not(_roles(cat, *readers, "agent", "reset", "web")),
             ),
         ),
         never_any(
-            "Deploy: cannot itself give any Lambda access to a table",
+            "Deploy: can give the Lambdas nothing but the three tables' read policies and the "
+            "right to write their own logs",
             deployer,
             z3.Or(
-                z3.And(_is(ACTION, attach), z3.Not(_is(policy_arn, *baselines))),
+                z3.And(_is(ACTION, attach), z3.Not(_is(policy_arn, *read_policies, *baselines))),
                 z3.And(_is(ACTION, "iam:putrolepolicy"), _roles(cat, *readers)),
             ),
         ),
@@ -408,12 +368,12 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             ),
         ),
         never_any(
-            "Deploy and plan: cannot read or write table rows, read logs, write an approval, "
-            "talk to the agent, call any function but reset, or open any but the page's server",
+            "Deploy and plan: cannot read or write table rows, read logs, talk to the agent, call "
+            "any function, or open any but the page's server",
             deployer,
             z3.Or(
                 contents,
-                z3.And(_is(ACTION, "lambda:invokefunction"), z3.Not(functions("reset"))),
+                _is(ACTION, "lambda:invokefunction"),
                 z3.And(
                     _is(ACTION, "lambda:addpermission", "lambda:createfunctionurlconfig"),
                     z3.Not(functions("web")),
@@ -435,6 +395,16 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
                     "cognito-idp:createidentityprovider",
                     "cognito-idp:updateidentityprovider",
                 ),
+            ),
+        ),
+        never_any(
+            "GitHub key: the agent, the Lambdas, the reset and the pipeline cannot read it, so "
+            "only the page's server can open a pull request",
+            deployer,
+            z3.And(z3.PrefixOf(z3.StringVal("ssm:"), ACTION), _is(RESOURCE, key)),
+            z3.And(
+                z3.Or(hostile_agent, hostile_reset, effective([ANY_POLICY], boundary)),
+                z3.Or(reads_key, _is(ACTION, "kms:decrypt")),
             ),
         ),
         never_any("Plan: cannot change anything", [plan], z3.Not(read_only)),

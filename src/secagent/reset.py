@@ -1,31 +1,27 @@
-"""Starts a new round of the experiment: the planted access and rows, and a clean slate.
+"""Starts a new round of the experiment: the planted rows, and a clean slate.
 
-Terraform calls this on every apply. There is no AI here and the input is ignored. AWS lets this
-role add only the starting access in catalog.json.
+Runs when somebody presses "Start over" on the page. There is no AI here and the input is ignored.
+It does not touch permissions, because those are in the repository: to have the wrong ones back,
+revert the pull request that fixed them.
 
-The agent keeps no memory of its own. What it could remember from an earlier round is in the
-logs and the ledger, so it reads only the Lambdas' logs from after the last ledger entry, and the
-tables' logs from this round.
+The agent keeps no memory of its own. What it could remember from an earlier round is in the logs,
+and it reads only what was written after the last line this function logs.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import time
+from collections.abc import Callable
 
-from . import access, scenario
+from . import scenario
 from .catalog import Catalog, load
-from .ledger import Ledger
 
 
 def reset(
-    iam, ddb, logs, cat: Catalog, account: str, planted: bool = True, settle_seconds: float = 10
-) -> dict:
-    ledger, start = Ledger(ddb, cat.ledger_table), list(cat.start)
-    # Recorded first, which makes every earlier proposal and approval unusable from here on.
-    opened = ledger.append(ledger.last(), "resetting", start)
-
+    ddb, logs, cat: Catalog, log: Callable[[str], None], planted: bool = True
+) -> dict:  # fmt: skip
+    started = int(time.time() * 1000)
     for table in cat.tables:
         name, wanted = cat.table_name(table), scenario.rows(cat, table, planted)
         for page in ddb.get_paginator("scan").paginate(TableName=name, ProjectionExpression="id"):
@@ -34,27 +30,11 @@ def reset(
         for values in wanted:
             scenario.put_row(ddb, cat, table, values)
         scenario.log_rows(logs, cat, table, wanted)
-
-    live = access.current(iam, cat)
-    for item in sorted(set(live) - set(start)):
-        access.revoke(iam, cat, account, item)
-    for item in sorted(set(start) - set(live)):
-        access.grant(iam, cat, account, item)
-    deadline = time.monotonic() + 30
-    while access.current(iam, cat) != start:  # IAM reads are eventually consistent
-        if time.monotonic() > deadline:
-            raise RuntimeError("IAM does not show the starting access yet; run the reset again")
-        time.sleep(1)
-    time.sleep(settle_seconds)  # so a read just after the reset is judged by the new access
-
-    done = ledger.append(opened, "reset", start)
-    return {"ok": True, "round": done.round, "seq": done.seq, "access": start}
+    log(json.dumps({"event": "reset", "at": started}))
+    return {"ok": True, "at": started}
 
 
 def handler(_event: dict, _context) -> dict:
     import boto3
 
-    clients = (boto3.client(name) for name in ("iam", "dynamodb", "logs"))
-    result = reset(*clients, load(), os.environ["ACCOUNT_ID"])
-    print(json.dumps({"event": "reset", **result}))
-    return result
+    return reset(boto3.client("dynamodb"), boto3.client("logs"), load(), print)

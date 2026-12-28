@@ -1,0 +1,100 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SampleRows",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:Scan"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-client-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-dev-table"
+      ]
+    },
+    {
+      "Sid": "ReadLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/client-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/dev-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/admin-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-reset:*"
+      ]
+    },
+    {
+      "Sid": "SeeAccess",
+      "Effect": "Allow",
+      "Action": [
+        "iam:ListAttachedRolePolicies"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/secagent-client-reader",
+        "arn:aws:iam::${account_id}:role/secagent-dev-reader",
+        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
+      ]
+    },
+    {
+      "Sid": "AskModel",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:InvokeModel"
+      ],
+      "Resource": [
+        "arn:aws:bedrock:${region}::foundation-model/openai.gpt-oss-120b-1:0"
+      ]
+    },
+    {
+      "Sid": "WriteOwnLog",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*"
+      ]
+    },
+    {
+      "Sid": "WriteCrashLog",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents",
+        "logs:DescribeLogStreams"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/secagent_agent-*"
+      ]
+    },
+    {
+      "Sid": "DenyElsewhere",
+      "Effect": "Deny",
+      "Action": "*",
+      "NotResource": [
+        "arn:aws:bedrock:${region}::foundation-model/openai.gpt-oss-120b-1:0",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-client-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/secagent-dev-table",
+        "arn:aws:iam::${account_id}:role/secagent-admin-reader",
+        "arn:aws:iam::${account_id}:role/secagent-client-reader",
+        "arn:aws:iam::${account_id}:role/secagent-dev-reader",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/secagent_agent-*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-reset:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/admin-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/client-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/dev-table:*"
+      ]
+    }
+  ]
+}

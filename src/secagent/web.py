@@ -1,9 +1,10 @@
 """The server behind the web page. It shows things and passes requests on.
 
 Nobody gets an answer without a valid sign-in from Amazon Cognito. When a signed-in person presses
-Build, this records their approval of that one plan. It is the only part of the project that can, so
-it has to be trusted: if it were hijacked, it could approve things in the person's name. It still
-could not change access itself, call the applier or read table rows, because AWS refuses.
+Build, this opens a pull request with exactly the plan that was on their screen. It is the only part
+of the project that can, because AWS lets nothing else read the GitHub App's key. If it were
+hijacked, it could open pull requests nobody asked for. It still could not merge one, change access
+or read table rows.
 """
 
 from __future__ import annotations
@@ -17,10 +18,10 @@ from collections.abc import Callable
 
 from . import access, audit
 from .agent import REVIEW
-from .approval import Approvals
 from .catalog import Catalog, load
-from .ledger import Entry, Ledger, choices
-from .proposal import Proposal, Rejected
+from .change import Rejected, build, describe
+from .github import GitHub, GitHubError, Moved
+from .observe import round_start
 from .signin import NotSignedIn, SignIn
 
 MAX_LINES = 200
@@ -35,14 +36,13 @@ class Refused(Exception):
 
 class Web:
     def __init__(
-        self, cat: Catalog, account: str, sign_in: SignIn, iam, ddb, logs,
+        self, cat: Catalog, account: str, sign_in: SignIn, github: GitHub, iam, logs,
         run_reader: Callable[[str, str], None], ask_agent: Callable[[str, dict], dict],
+        start_over: Callable[[], bool],
     ):  # fmt: skip
         self.cat, self.account, self.iam, self.logs = cat, account, iam, logs
-        self.sign_in = sign_in
-        self.ledger = Ledger(ddb, cat.ledger_table)
-        self.approvals = Approvals(ddb, cat.approvals_table)
-        self.run_reader, self.ask_agent = run_reader, ask_agent
+        self.sign_in, self.github = sign_in, github
+        self.run_reader, self.ask_agent, self.start_over = run_reader, ask_agent, start_over
 
     def respond(self, method: str, path: str, session: str, body: str) -> tuple[int, dict]:
         routes = {
@@ -50,14 +50,14 @@ class Web:
             ("POST", "/api/run"): self.run_readers,
             ("POST", "/api/review"): self.review,
             ("POST", "/api/chat"): self.chat,
-            ("POST", "/api/approve"): self.approve,
-            ("POST", "/api/finish"): self.finish,
+            ("POST", "/api/build"): self.build,
+            ("POST", "/api/reset"): self.reset,
         }
         try:
-            who = self.sign_in.check(session)
+            self.sign_in.check(session)
             if (method, path) not in routes:
                 raise Refused(404, "not_found")
-            return 200, routes[method, path](who, body)
+            return 200, routes[method, path](body)
         except NotSignedIn:
             return 401, {"error": "sign_in"}
         except Refused as refused:
@@ -65,77 +65,84 @@ class Web:
 
     # --- routes ------------------------------------------------------------------------------
 
-    def state(self, who: str, _body: str) -> dict:
-        entries = self.ledger.entries()
-        since = entries[-1].at if entries else 0
-        reset = next((e.at for e in reversed(entries) if e.status == "reset"), 0)
-        opened = self.ledger.round_start()
+    def state(self, _body: str) -> dict:
+        since, live = round_start(self.logs, self.cat), access.current(self.iam, self.cat)
+        try:
+            wanted, pulls = self.github.look()
+        except GitHubError as error:
+            print(json.dumps({"event": "github", "error": str(error)}))
+            wanted, pulls = None, None
         return {
             "now": int(time.time() * 1000),
-            "you": who,
-            "access": access.current(self.iam, self.cat),
-            "choices": sorted(choices(entries, self.cat)),
-            "round": entries[-1].round if entries else 0,
-            "agent": self._lines("agent", reset),
+            "since": since,
+            "access": live,
+            "wanted": wanted,
+            "pulls": pulls and self._this_round(pulls, since),
+            "github": pulls is not None,
+            "agent": self._lines("agent", since),
             "lambdas": {r: self._lines(r, since) for r in self.cat.readers},
-            "tables": {t: self._lines(t, opened) for t in self.cat.tables},
-            "history": [self._entry(e) for e in entries],
-            "unfinished": bool(entries) and entries[-1].status == "intent",
-            "problems": audit.check_chain(entries, self.approvals.all())
-            + audit.check_live(self.iam, self.ledger, self.cat, self.account),
+            "tables": {t: self._lines(t, since) for t in self.cat.tables},
+            "problems": audit.check_live(self.iam, self.cat, self.account),
         }
 
-    def run_readers(self, _who, _body: str) -> dict:
+    def run_readers(self, _body: str) -> dict:
         for reader in self.cat.readers:
             for row in ("1", "2"):
                 self.run_reader(reader, row)
         return {"ok": True}
 
-    def review(self, _who, _body: str) -> dict:
-        return self._ask({"text": REVIEW})
+    def review(self, _body: str) -> dict:
+        return self._ask(REVIEW)
 
-    def chat(self, _who, body: str) -> dict:
-        text = self._fields(body, "text")["text"].strip()
+    def chat(self, body: str) -> dict:
+        try:
+            text = str(json.loads(body)["text"]).strip()
+        except (ValueError, KeyError, TypeError) as error:
+            raise Refused(400, "malformed") from error
         if not 0 < len(text) <= MAX_TEXT:
             raise Refused(400, "malformed")
-        return self._ask({"text": text})
+        return self._ask(text)
 
-    def approve(self, who: str, body: str) -> dict:
-        """The person pressed Build. Put on record what the plan changes, then tell the agent.
-
-        The agent hears which plan it was. It gets neither the record nor the sign-in token.
-        """
+    def build(self, body: str) -> dict:
+        """The person pressed Build. Open a pull request with the plan that is on their screen."""
         try:
-            plan = Proposal.from_json(self._fields(body, "proposal")["proposal"])
-        except (Rejected, ValueError) as error:
+            plan = json.loads(body)
+            number, reason = int(plan["plan"]), str(plan["reason"])
+            names = [plan[side] for side in ("before", "grant", "revoke")]
+            if not all(isinstance(n, str) for side in names for n in side):
+                raise ValueError
+            change = build(self.cat, self.cat.readers, *names)
+        except (Rejected, ValueError, KeyError, TypeError) as error:
             raise Refused(400, "malformed") from error
-        if plan.expires_at < time.time():
-            raise Refused(409, "expired")
-        self.approvals.record(plan, who)
-        return self._ask({"approved": plan.call.text()})
+        title, text = describe(self.cat, number, change, reason)
+        try:
+            return self.github.propose(change.before, change.after, title, text)
+        except Moved as error:
+            raise Refused(409, "outdated") from error
+        except GitHubError as error:
+            print(json.dumps({"event": "github", "error": str(error)}))
+            raise Refused(502, "github") from error
 
-    def finish(self, _who, _body: str) -> dict:
-        """Have the agent repeat a call that stopped halfway. The approval is on record already."""
-        last = self.ledger.last()
-        if not last or last.status != "intent":
-            raise Refused(409, "nothing_to_finish")
-        return self._ask({"approved": last.call})
+    def reset(self, _body: str) -> dict:
+        if not self.start_over():
+            raise Refused(502, "reset")
+        return {"ok": True}
 
     # --- helpers -----------------------------------------------------------------------------
 
     @staticmethod
-    def _fields(body: str, *names: str) -> dict[str, str]:
-        try:
-            sent = json.loads(body)
-            return {name: str(sent[name]) for name in names}
-        except (ValueError, KeyError, TypeError) as error:
-            raise Refused(400, "malformed") from error
+    def _this_round(pulls: list[dict], since: int) -> list[dict]:
+        shown = ("number", "plan", "state", "url")
+        return [{k: p[k] for k in shown} for p in pulls if p["opened_ms"] >= since - since % 1000]
 
-    def _ask(self, request: dict) -> dict:
-        """Each ledger entry starts a new session, so a reset leaves the old one behind."""
-        last = self.ledger.last()
-        name = last.hash if last else "0" * 64
-        if not self.ask_agent(name, request).get("ok"):
+    def _ask(self, text: str) -> dict:
+        """Each round has its own session, so a reset leaves the old one behind."""
+        since = round_start(self.logs, self.cat)
+        try:
+            pulls = self._this_round(self.github.look()[1], since)
+        except GitHubError:
+            pulls = []
+        if not self.ask_agent(f"round-{since:032d}", {"text": text, "pulls": pulls}).get("ok"):
             raise Refused(409, "busy")
         return {"ok": True}
 
@@ -152,19 +159,29 @@ class Web:
             extra = {"nextToken": page["nextToken"]}
         return found[-MAX_LINES:]
 
-    @staticmethod
-    def _entry(e: Entry) -> dict:
-        shown = {"seq": e.seq, "round": e.round, "at": e.at, "status": e.status,
-                 "by": e.approved_by}  # fmt: skip
-        if e.status in ("intent", "applied"):
-            shown |= json.loads(e.call)
-        return shown
-
 
 @functools.cache
 def _sign_in(issuer: str, scope: str) -> SignIn:
     """Kept between requests, so Cognito's keys are not fetched every time."""
     return SignIn(issuer, scope)
+
+
+@functools.cache
+def _github() -> GitHub:
+    """Kept as well, so that not every request signs in to GitHub again."""
+    import boto3
+
+    cat = load()
+
+    def identity() -> dict[str, str]:
+        ssm = boto3.client("ssm")
+        try:
+            found = ssm.get_parameter(Name=cat.github_identity, WithDecryption=True)
+        except ssm.exceptions.ParameterNotFound as error:
+            raise GitHubError("the App's key is not stored yet") from error
+        return json.loads(found["Parameter"]["Value"])
+
+    return GitHub(cat, identity)
 
 
 def handler(event: dict, _context) -> dict:
@@ -185,10 +202,13 @@ def handler(event: dict, _context) -> dict:
         )  # fmt: skip
         return json.loads(reply["response"].read())
 
-    names = ("iam", "dynamodb", "logs")
+    def start_over() -> bool:
+        reply = functions.invoke(FunctionName=cat.role("reset"), Payload=b"{}")
+        return "FunctionError" not in reply
+
     sign_in = _sign_in(os.environ["ISSUER"], cat.page_scope)
-    web = Web(cat, os.environ["ACCOUNT_ID"], sign_in, *(boto3.client(n) for n in names),
-              run_reader, ask_agent)  # fmt: skip
+    web = Web(cat, os.environ["ACCOUNT_ID"], sign_in, _github(), boto3.client("iam"),
+              boto3.client("logs"), run_reader, ask_agent, start_over)  # fmt: skip
     body = event.get("body") or ""
     if event.get("isBase64Encoded"):
         body = base64.b64decode(body).decode()

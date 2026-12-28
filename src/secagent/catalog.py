@@ -24,7 +24,7 @@ class Catalog:
     agent_clearance: int  # which readers' logs it may see, and the most it may hand out
     agent_rows: int  # which tables it may sample
     agent_model: str  # the one Bedrock model it may call
-    start: tuple[str, ...]  # access at the start of each round, wrong on purpose
+    repository: str  # on GitHub, where the agent opens its pull requests
 
     def level_name(self, level: int) -> str:
         return next(name for name, value in self.levels.items() if value == level)
@@ -57,7 +57,7 @@ class Catalog:
         return f"{self.prefix}-{table}"
 
     def role(self, name: str) -> str:
-        """Role name for a reader or for "agent", "applier" and so on. Functions share it."""
+        """Role name for a reader or for "agent", "web" and so on. Functions share it."""
         return f"{self.prefix}-{name}"
 
     def log_group(self, name: str) -> str:
@@ -72,8 +72,15 @@ class Catalog:
         return f"{self.prefix}/page"
 
     @property
-    def approvals_table(self) -> str:
-        return self.table_name("approvals")
+    def access_file(self) -> str:
+        """Who can read what. Terraform reads it, and it is all the agent may change."""
+        return "infra/access.json"
+
+    @property
+    def github_identity(self) -> str:
+        """The Parameter Store entry with the key of the agent's GitHub App. Kept apart from the
+        ones that the pipeline reads."""
+        return f"/{self.prefix}-github/app"
 
     @property
     def runtime(self) -> str:
@@ -96,8 +103,8 @@ class Catalog:
         return f"{self.prefix}-reader-boundary"
 
     @property
-    def control_boundary(self) -> str:
-        return f"{self.prefix}-control-boundary"
+    def agent_boundary(self) -> str:
+        return f"{self.prefix}-agent-boundary"
 
     @property
     def reset_boundary(self) -> str:
@@ -107,17 +114,13 @@ class Catalog:
     def web_boundary(self) -> str:
         return f"{self.prefix}-web-boundary"
 
-    @property
-    def ledger_table(self) -> str:
-        return f"{self.prefix}-ledger"
-
 
 def parse(raw: dict) -> Catalog:
     levels = raw["levels"]
-    reserved = {"agent", "applier", "reset", "web", "plan", "deploy", "ledger"}
+    reserved = {"agent", "reset", "web", "plan", "deploy"}
     if reserved & {*raw["tables"], *raw["readers"]}:
         raise ValueError(f"reserved names: {sorted(reserved)}")
-    cat = Catalog(
+    return Catalog(
         prefix=raw["prefix"],
         levels=levels,
         tables={t: levels[v] for t, v in raw["tables"].items()},
@@ -125,11 +128,8 @@ def parse(raw: dict) -> Catalog:
         agent_clearance=levels[raw["agent"]["manages_up_to"]],
         agent_rows=levels[raw["agent"]["samples_rows_up_to"]],
         agent_model=raw["agent"]["model"],
-        start=tuple(sorted(f"{r}/{t}" for r, tables in raw["start"].items() for t in tables)),
+        repository=raw["repository"],
     )
-    if unknown := set(cat.start) - set(cat.accesses):
-        raise ValueError(f"unknown starting access: {sorted(unknown)}")
-    return cat
 
 
 def load(path: Path = DEFAULT_PATH) -> Catalog:

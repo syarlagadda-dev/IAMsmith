@@ -1,8 +1,8 @@
 """Every IAM policy in the project, generated from the catalog.
 
 There is one fixed policy per table, "may read this table". Granting access means attaching one
-of them to a Lambda's role, and revoking means detaching it. Nobody writes policy text at
-runtime, and IAM itself can then limit *which* policy may be attached to *which* role.
+of them to a Lambda's role, and revoking means detaching it. Terraform does that from
+infra/access.json, and IAM itself limits *which* policy it may attach to *which* role.
 
 Terraform, the setup script, the local simulator and the proofs all use these functions, so what
 is proved is what is deployed.
@@ -60,6 +60,9 @@ class Arns:
         base = f"arn:aws:bedrock-agentcore:{self.region}:{self.account}:runtime"
         return f"{base}/{self.cat.runtime}-{tail}"
 
+    def parameter(self, name: str) -> str:
+        return f"arn:aws:ssm:{self.region}:{self.account}:parameter{name}"
+
     def runtime_logs(self) -> str:
         base = f"arn:aws:logs:{self.region}:{self.account}:log-group"
         return f"{base}:{self.cat.runtime_logs}*"
@@ -113,14 +116,14 @@ def reader_boundary(a: Arns) -> dict:
     return _doc([*allows, _only_on(allows)])
 
 
-# --- Agent and applier ----------------------------------------------------------------------
+# --- Agent, reset and page ------------------------------------------------------------------
 
 
 def agent(a: Arns) -> dict:
-    """The agent looks, asks one model, writes its own log, and may call the applier.
+    """The agent looks, asks one model and writes its own log.
 
-    Calling the applier is safe to allow because the applier acts only on a plan that a person
-    approved, and the agent cannot write approvals. It cannot change access itself either.
+    What it proposes is a line in that log. It can change nothing, and it cannot read the key that
+    opens pull requests.
     """
     cat = a.cat
     managed = [r for r, level in cat.readers.items() if level <= cat.agent_clearance]
@@ -129,111 +132,54 @@ def agent(a: Arns) -> dict:
     allows = [
         _allow("SampleRows", ["dynamodb:Scan"], [a.table(t) for t in tables]),
         _allow("ReadLogs", ["logs:FilterLogEvents"],
-               [a.logs(n) for n in (*managed, *logged, "agent")]),
+               [a.logs(n) for n in (*managed, *logged, "agent", "reset")]),
         _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], [a.role(r) for r in cat.readers]),
         _allow("AskModel", ["bedrock:InvokeModel"], [a.model()]),
-        _allow("ReadLedger", ["dynamodb:Query"], [a.table("ledger")]),
-        _allow("CallApplier", ["lambda:InvokeFunction"], [a.function("applier")]),
         _allow("WriteOwnLog", LOG_WRITE, [a.logs("agent")]),
         _allow("WriteCrashLog", [*LOG_WRITE, "logs:DescribeLogStreams"], [a.runtime_logs()]),
     ]  # fmt: skip
     return _doc([*allows, _only_on(allows)])
 
 
-def applier(a: Arns) -> dict:
-    """May attach and detach the three tables' read policies, on the three Lambdas' roles.
-
-    Which Lambda gets which table is the person's decision, so AWS does not limit that. Nothing
-    else can be attached, and no other role can be touched, even by a hijacked applier.
-    """
-    cat = a.cat
-    readers = [a.role(r) for r in cat.readers]
-    return _doc(
-        [
-            _allow(
-                "ChangeAccess",
-                ["iam:AttachRolePolicy", "iam:DetachRolePolicy"],
-                readers,
-                StringEquals={"iam:PermissionsBoundary": a.policy(cat.reader_boundary)},
-                ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in cat.tables]},
-            ),
-            _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], readers),
-            _allow("AppendLedger", ["dynamodb:PutItem", "dynamodb:Query"], [a.table("ledger")]),
-            _allow("CheckApproval", ["dynamodb:GetItem"], [a.table("approvals")]),
-            _allow("WriteOwnLog", LOG_WRITE, [a.logs("applier")]),
-        ]
-    )
-
-
-def control_boundary(a: Arns) -> dict:
-    """Ceiling for the agent and applier roles: together, what the two need and nothing more."""
-    both = agent(a)["Statement"] + applier(a)["Statement"]
-    allows = [s for s in both if s["Effect"] == "Allow"]
-    return _doc([{**s, "Sid": f"{s['Sid']}{i}"} for i, s in enumerate(allows)])
-
-
 def reset(a: Arns) -> dict:
-    """Puts the experiment back to its start. Runs on every Terraform apply, with no AI.
-
-    No person approves what it does, so AWS limits it to the exact starting access in the catalog.
-    It cannot add anything else, whatever its code does.
-    """
+    """Puts the rows back to their start, when somebody asks for it on the page. No AI, no IAM."""
     cat = a.cat
-    bounded = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
-    plants = []
-    for reader in cat.readers:
-        if first := [t for t in cat.tables if f"{reader}/{t}" in cat.start]:
-            plants.append(
-                _allow(
-                    f"Plant{_sid(reader)}",
-                    ["iam:AttachRolePolicy"],
-                    [a.role(reader)],
-                    StringEquals=bounded,
-                    ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in first]},
-                )
-            )
-    readers = [a.role(r) for r in cat.readers]
     return _doc(
         [
-            *plants,
-            _allow(
-                "Revoke",
-                ["iam:DetachRolePolicy"],
-                readers,
-                StringEquals=bounded,
-                ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in cat.tables]},
-            ),
-            _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], readers),
             _allow(
                 "RestoreRows",
                 ["dynamodb:Scan", "dynamodb:PutItem", "dynamodb:DeleteItem"],
                 [a.table(t) for t in cat.tables],
             ),
-            _allow("AppendLedger", ["dynamodb:PutItem", "dynamodb:Query"], [a.table("ledger")]),
             _allow("WriteLogs", LOG_WRITE, [a.logs(n) for n in ("reset", *cat.tables)]),
         ]
     )
 
 
 def web(a: Arns) -> dict:
-    """The page's server: look, run the Lambdas, talk to the agent, and record approvals.
+    """The page's server: look, run the Lambdas, talk to the agent, and open pull requests.
 
-    No other role can write an approval. This one cannot change access or reach the applier, so an
-    approved plan still goes through the agent and the applier.
+    Nothing else in the project can read the GitHub App's key. This cannot change access: that
+    takes a merge on GitHub, which the App is not allowed to do.
     """
     cat = a.cat
     readers = [a.role(r) for r in cat.readers]
     looks = ["iam:ListAttachedRolePolicies", "iam:ListRolePolicies", "iam:GetRole"]
+    key = a.parameter(cat.github_identity)
     return _doc(
         [
             _allow("SeeAccess", looks, readers),
             _allow("ReadLogs", ["logs:FilterLogEvents"],
-                   [a.logs(n) for n in (*cat.readers, *cat.tables, "agent")]),
-            _allow("ReadLedger", ["dynamodb:Query"], [a.table("ledger")]),
-            _allow("RecordApprovals", ["dynamodb:PutItem", "dynamodb:Query"],
-                   [a.table("approvals")]),
-            _allow("RunReaders", ["lambda:InvokeFunction"], [a.function(r) for r in cat.readers]),
+                   [a.logs(n) for n in (*cat.readers, *cat.tables, "agent", "reset")]),
+            _allow("RunFunctions", ["lambda:InvokeFunction"],
+                   [a.function(n) for n in (*cat.readers, "reset")]),
             _allow("TalkToAgent", ["bedrock-agentcore:InvokeAgentRuntime"], [a.runtime()]),
+            _allow("ReadGitHubKey", ["ssm:GetParameter"], [key]),
+            # Parameter Store encrypts it with a key of its own, whose id AWS picks.
+            _allow("DecryptGitHubKey", ["kms:Decrypt"],
+                   [f"arn:aws:kms:{a.region}:{a.account}:key/*"],
+                   StringEquals={"kms:ViaService": f"ssm.{a.region}.amazonaws.com",
+                                 "kms:EncryptionContext:PARAMETER_ARN": key}),
             _allow("WriteOwnLog", LOG_WRITE, [a.logs("web")]),
         ]
     )  # fmt: skip
@@ -257,12 +203,12 @@ PLAN_READS = {
 
 def _deployed(a: Arns) -> dict[str, list[str]]:
     cat = a.cat
-    lambdas = [*cat.readers, "applier", "reset", "web"]
+    lambdas = [*cat.readers, "reset", "web"]
     groups = [a.logs(n) for n in lambdas]
     named = f"arn:aws:logs:{a.region}:{a.account}:log-group:/{cat.prefix}/*"  # agent and tables
     return {
         "Roles": [a.role(n) for n in (*lambdas, "agent")],
-        "Tables": [a.table(t) for t in (*cat.tables, "ledger", "approvals")],
+        "Tables": [a.table(t) for t in cat.tables],
         "Logs": [*(arn for g in groups for arn in (g, g[:-2])), named, a.runtime_logs()],
         "Functions": [a.function(n) for n in lambdas],
         "Budget": [f"arn:aws:budgets::{a.account}:budget/{cat.prefix}-tripwire"],
@@ -283,7 +229,7 @@ def _front_door(a: Arns) -> list[str]:
 def plan(a: Arns) -> dict:
     """Pull requests: read settings and state. No table rows, no log contents, no changes."""
     arns = _deployed(a)
-    setup = f"arn:aws:ssm:{a.region}:{a.account}:parameter/{a.cat.prefix}/*"
+    setup = a.parameter(f"/{a.cat.prefix}/*")
     return _doc(
         [
             *[_allow(f"Read{kind}", actions, arns[kind]) for kind, actions in PLAN_READS.items()],
@@ -315,28 +261,31 @@ def plan(a: Arns) -> dict:
 def deploy(a: Arns) -> dict:
     """Runs on main, on top of `plan`: manage this project, under limits it cannot touch.
 
-    It may attach only the log-writing baselines to readers, so a merge cannot grant table access.
-    The nearest it comes is calling the reset function, which restores the starting access.
+    Which of the three tables each of the three Lambdas reads is decided by what gets merged, so it
+    may attach those read policies. It can give the Lambdas nothing else, whatever gets merged.
     """
     cat, arns = a.cat, _deployed(a)
     readers = [a.role(r) for r in cat.readers]
-    control = [a.role("agent"), a.role("applier")]
+    agent_role = [a.role("agent")]
     under_reader = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
-    under_control = {"iam:PermissionsBoundary": a.policy(cat.control_boundary)}
-    baselines = {"iam:PolicyARN": [a.policy(cat.baseline_policy(r)) for r in cat.readers]}
-    functions = [*cat.readers, "applier", "reset", "web"]
+    under_agent = {"iam:PermissionsBoundary": a.policy(cat.agent_boundary)}
+    grants = [a.read_policy(t) for t in cat.tables]
+    grants += [a.policy(cat.baseline_policy(r)) for r in cat.readers]
+    functions = [*cat.readers, "reset", "web"]
     lambda_only = {"iam:PassedToService": "lambda.amazonaws.com"}
     state = f"{arns['State'][0]}/terraform.tfstate"
     return _doc(
         [
             _allow("CreateReaders", ["iam:CreateRole", "iam:PutRolePermissionsBoundary"],
                    readers, StringEquals=under_reader),
-            _allow("AttachBaselines", ["iam:AttachRolePolicy", "iam:DetachRolePolicy"],
-                   readers, StringEquals=under_reader, ArnEquals=baselines),
-            _allow("CreateControl",
+            _allow("GrantAccess", ["iam:AttachRolePolicy"],
+                   readers, StringEquals=under_reader, ArnEquals={"iam:PolicyARN": grants}),
+            # Anything, so that it can also undo what somebody attached by hand.
+            _allow("RevokeAccess", ["iam:DetachRolePolicy"], readers, StringEquals=under_reader),
+            _allow("CreateAgentRole",
                    ["iam:CreateRole", "iam:PutRolePermissionsBoundary", "iam:PutRolePolicy"],
-                   control, StringEquals=under_control),
-            _allow("MaintainControl", ["iam:DeleteRolePolicy"], control),
+                   agent_role, StringEquals=under_agent),
+            _allow("MaintainAgentRole", ["iam:DeleteRolePolicy"], agent_role),
             _allow("MaintainRoles",
                    ["iam:DeleteRole", "iam:UpdateAssumeRolePolicy", "iam:UpdateRole",
                     "iam:TagRole", "iam:UntagRole"],
@@ -345,8 +294,7 @@ def deploy(a: Arns) -> dict:
                    StringEquals=lambda_only),
             _allow("MaintainTables",
                    ["dynamodb:CreateTable", "dynamodb:UpdateTable", "dynamodb:DeleteTable",
-                    "dynamodb:TagResource", "dynamodb:UntagResource",
-                    "dynamodb:UpdateTimeToLive"],
+                    "dynamodb:TagResource", "dynamodb:UntagResource"],
                    arns["Tables"]),
             _allow("MaintainLogGroups",
                    ["logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy",
@@ -385,7 +333,6 @@ def deploy_page(a: Arns) -> dict:
             _allow("CreateWeb", create, [a.role("web")], StringEquals=under(cat.web_boundary)),
             _allow("MaintainThose", ["iam:DeleteRolePolicy"],
                    [a.role(n) for n in ("reset", "web")]),
-            _allow("Reset", ["lambda:InvokeFunction"], [a.function("reset")]),
             _allow("OpenWeb",
                    ["lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig",
                     "lambda:DeleteFunctionUrlConfig", "lambda:AddPermission",
@@ -447,7 +394,7 @@ def managed(a: Arns) -> dict[str, dict]:
     cat = a.cat
     return {
         cat.reader_boundary: reader_boundary(a),
-        cat.control_boundary: control_boundary(a),
+        cat.agent_boundary: agent(a),
         cat.reset_boundary: reset(a),
         cat.web_boundary: web(a),
         **{cat.read_policy(t): read_table(a, t) for t in cat.tables},
@@ -458,7 +405,7 @@ def managed(a: Arns) -> dict[str, dict]:
     }
 
 
-INLINE = {"agent": agent, "applier": applier, "reset": reset, "web": web}
+INLINE = {"agent": agent, "reset": reset, "web": web}
 
 
 def render_all(cat: Catalog) -> dict[str, str]:

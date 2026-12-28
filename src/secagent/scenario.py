@@ -1,4 +1,4 @@
-"""The labeled rows each round starts with. The starting access is in catalog.json."""
+"""The labeled rows each round starts with, and the wrong access the simulated one starts with."""
 
 from __future__ import annotations
 
@@ -8,6 +8,10 @@ import uuid
 
 from .catalog import Catalog
 
+START = [
+    "admin-reader/admin-table", "admin-reader/client-table", "client-reader/admin-table",
+    "client-reader/client-table", "dev-reader/client-table",
+]  # fmt: skip
 ROWS = {
     "client-table": [("Ticket 4417", "Customer asks for a copy of last month's invoice.")],
     "dev-table": [("Build 902", "Nightly build passed. Two flaky tests to look at.")],

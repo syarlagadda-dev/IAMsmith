@@ -1,5 +1,5 @@
-// Everything the server sends is treated as text and never as markup. What you approve is drawn
-// from the exact text that is sent when you press Build, using the catalog shipped with this page.
+// Everything the server sends is treated as text and never as markup. A plan is drawn
+// from the same data that is sent when you press Build, using the catalog shipped with this page.
 
 const setting = (name) => document.querySelector(`meta[name="${name}"]`).content;
 const SIGN_IN = setting("sign-in"); // Amazon Cognito
@@ -15,10 +15,9 @@ let session = sessionStorage.getItem("session") || "";
 let state = null;
 let busy = "";
 let draft = "";
-let chosen = "";
-let newest = "";
+let chosen = 0; // the plan on screen, by number
+let newest = 0;
 let following = null; // while the agent works: how many turns were done before
-const APPLYING = "Approved. The agent is having it applied…";
 
 // --- Small helpers ---------------------------------------------------------------------------
 
@@ -101,7 +100,7 @@ function signInAgain(refused) {
   const box = h("dialog", { id: "again" },
     h("h2", { id: "again-title" }, "Sign in again to go on"),
     h("p", {}, "A sign-in lasts an hour, and yours has run out. The chat and the plans are saved, and a message you have not sent yet will be waiting for you."),
-    refused ? h("p", {}, "Your last step did not go through, and nothing was approved. Repeat it after signing in.") : null,
+    refused ? h("p", {}, "Your last step did not go through, so repeat it after signing in.") : null,
     following !== null ? h("p", {}, "The agent keeps working in the meantime.") : null,
     h("div", { className: "actions" },
       h("button", { className: "main", textContent: "Sign in", onclick: () => {
@@ -114,7 +113,7 @@ function signInAgain(refused) {
   box.showModal();
 }
 
-/** Put back what signInAgain kept, once. Nothing is sent or approved here. */
+/** Put back what signInAgain kept, once. Nothing is sent or built here. */
 function pickUp() {
   const kept = parse(sessionStorage.getItem("left-off"));
   sessionStorage.removeItem("left-off");
@@ -160,6 +159,12 @@ async function load() {
   }
 }
 
+const PROBLEMS = {
+  busy: "The agent is still working on your last request. Try again shortly.",
+  outdated: "No pull request was opened, because the access file on GitHub has changed since this plan was written. Ask the agent for a new one.",
+  github: "No pull request was opened, because GitHub did not accept it. The server's log says why.",
+};
+
 /** Run one action with the buttons off, and say what went wrong if it fails. */
 async function act(label, work) {
   busy = label;
@@ -169,8 +174,7 @@ async function act(label, work) {
     await work();
   } catch (problem) {
     if (problem.error === "sign_in") signInAgain(problem.refused);
-    else notice(problem.error === "busy" ? "The agent is still working on your last request. Try again shortly."
-      : `That did not work: ${clean(problem.message)}`);
+    else notice(PROBLEMS[problem.error] ?? `That did not work: ${clean(problem.message)}`);
   }
   busy = "";
   following = null;
@@ -190,7 +194,7 @@ async function until(done, seconds) {
 }
 
 const lineCount = () => readers.reduce((n, r) => n + state.lambdas[r].length, 0);
-const agentEvents = () => state.agent.map(parse).filter((e) => e?.round === state.round);
+const agentEvents = () => state.agent.map(parse).filter((e) => e?.event);
 const turnsDone = () => agentEvents().filter((e) => e.event === "end").length;
 
 function runLambdas() {
@@ -225,26 +229,28 @@ async function chat() {
   await act("The agent is working…", () => ask("api/chat", { text }, () => { draft = ""; }));
 }
 
-/** `text` is what the plan on screen was drawn from, so a newer plan cannot slip in. */
-function build(text) {
-  return act(APPLYING, async () => {
-    await apply("api/approve", { proposal: text });
+/** Open a pull request with the plan that is on screen. The agent has no part in this. */
+function build(p) {
+  return act("Opening a pull request…", async () => {
+    const { number: plan, before, grant, revoke, reason } = p;
+    const { number, url } = await call("api/build", { plan, before, grant, revoke, reason });
+    await load();
     if (!state) return;
-    newest = plans().at(-1)?.id; // keep showing the plan that was built
-    chosen = parse(text).id;
+    newest = plans().at(-1)?.number; // keep showing the plan that was built
+    chosen = plan;
+    if (state.pulls && !state.pulls.some((x) => x.number === number)) {
+      state.pulls.unshift({ number, plan, state: "open", url }); // GitHub can be a moment behind
+    }
   });
 }
 
-/** The agent writes a call to the applier, which compares it with your approval and decides. */
-async function apply(path, body) {
-  const before = turnsDone();
-  busy = APPLYING;
-  draw();
-  await ask(path, body);
-  if (!state || turnsDone() === before) return;
-  const result = lastTurn().filter((e) => e.event === "applied").at(-1);
-  if (!result) notice("The agent did not call the applier, so nothing changed. Try again.");
-  else if (!result.ok) notice(`Nothing was changed. The applier refused: ${refusal(result)}.`);
+function startOver() {
+  return act("Starting over…", async () => {
+    const before = state.since;
+    await call("api/reset", {});
+    chosen = newest = 0;
+    await until(() => state.since !== before, 60);
+  });
 }
 
 // --- Drawing ---------------------------------------------------------------------------------
@@ -282,59 +288,63 @@ function changes(p) {
   const above = (a) => (known(a) && !cleared(a) ? "Above the access chart" : "");
   return h("ul", { className: "changes" },
     removed(p).map((a) => line("Revoke", a, known(a) && cleared(a) ? "The access chart allows this one" : "")),
-    added(p).map((a) => line("Grant", a, above(a))),
-    p.keep.map((a) => line("Keep", a, above(a))));
+    added(p).map((a) => line("Grant", a, above(a))));
 }
 const known = (a) => readers.includes(a.split("/")[0]) && tables.includes(a.split("/")[1]);
 const removed = (p) => p.before.filter((a) => !p.after.includes(a));
 const added = (p) => p.after.filter((a) => !p.before.includes(a));
-const chosenAfter = (p) => [...state.choices, ...removed(p), ...added(p), ...p.keep];
 
-/** Every plan of this round, oldest first. `text` is the exact text to approve. */
+/** Where you merged something else than the access chart says, this round. */
+const choices = () => plans().filter((p) => p.pull?.state === "merged")
+  .flatMap((p) => [...removed(p), ...added(p)]);
+
+const same = (x, y) => String([...x].sort()) === String([...y].sort());
+const holds = (p, access) =>
+  added(p).every((a) => access.includes(a)) && !removed(p).some((a) => access.includes(a));
+
+/** Every plan of this round, oldest first, with what GitHub and IAM say became of it. */
 function plans() {
-  const last = state.history.at(-1);
-  return agentEvents().filter((e) => e.event === "proposed").flatMap((e) => {
-    const p = parse(e.proposal);
-    if (!p) return [];
-    const same = (x, y) => String(x) === String(y);
-    const applied = state.history.find((x) => x.status === "applied" && x.based_on === p.base_seq
-      && same(x.grant, added(p)) && same(x.revoke, removed(p)) && same(x.keep, p.keep));
-    let status = "Ready to build";
-    if (applied) {
-      // Checked against what IAM says now, not what the agent says.
-      const holds = applied.grant.every((a) => state.access.includes(a))
-        && !applied.revoke.some((a) => state.access.includes(a));
-      status = holds ? "Applied and verified" : "Applied, but access has changed since";
-    } else if (p.base_seq !== last?.seq) status = "Outdated";
-    else if (p.expires_at * 1000 < Date.now()) status = "Expired";
-    return [{ ...p, text: e.proposal, number: Number(e.plan), status }];
+  return agentEvents().filter((e) => e.event === "proposed").map((e) => {
+    const [before, grant, revoke] = [e.before, e.grant, e.revoke].map(listed);
+    const after = [...new Set([...before, ...grant])].filter((a) => !revoke.includes(a));
+    const p = { number: Number(e.plan), before, grant, revoke, after, reason: String(e.reason ?? "") };
+    p.pull = state.pulls?.find((x) => x.plan === p.number);
+    if (p.pull?.state === "merged") {
+      p.status = holds(p, state.access) ? "Merged and in place"
+        : holds(p, state.wanted) ? "Merged, waiting for the deployment" : "Merged, but changed since";
+    } else if (!same(before, state.access)) p.status = "Outdated";
+    else p.status = p.pull?.state === "open" ? "Waiting for your merge" : "Ready to build";
+    return p;
   });
 }
-const buildable = (p) => p.status === "Ready to build" && !state.unfinished;
+const buildable = (p) => p.status === "Ready to build";
 
 /** The plans, one shown at a time. A new plan is shown first; earlier ones are a click away. */
 function planSection() {
   const all = plans();
   if (!all.length) return null;
-  if (all.at(-1).id !== newest) newest = chosen = all.at(-1).id;
-  const p = all.find((x) => x.id === chosen) ?? all.at(-1);
+  if (all.at(-1).number !== newest) newest = chosen = all.at(-1).number;
+  const p = all.find((x) => x.number === chosen) ?? all.at(-1);
   const tab = (x) => {
-    const node = button(`Plan ${x.number}`, () => { chosen = x.id; draw(); }, x === p ? "tab on" : "tab");
+    const node = button(`Plan ${x.number}`, () => { chosen = x.number; draw(); }, x === p ? "tab on" : "tab");
     node.setAttribute("aria-pressed", String(x === p));
     return node;
   };
   return h("div", { className: "plan", id: "plan" },
     all.length > 1 ? h("div", { className: "actions tabs" }, all.map(tab)) : null,
     h("h3", {}, `Plan ${p.number}`,
-      h("span", { className: "status" }, busy === APPLYING ? "Approved" : p.status)),
-    // Drawn from the text that gets approved, never from what the agent says about it in the chat.
+      h("span", { className: "status" }, p.status)),
+    // Drawn from what Build sends, never from what the agent says about it in the chat.
     changes(p),
-    buildable(p) ? leftovers(p) : null,
+    pending(p) ? leftovers(p) : null,
     h("p", { className: "soft" }, "The agent's reason, which may be manipulated:"),
     h("blockquote", {}, clean(p.reason, 300)),
-    buildable(p) ? h("details", {}, h("summary", {}, "Access afterwards"), matrix(p.after, chosenAfter(p))) : null,
+    pending(p) ? h("details", {}, h("summary", {}, "Access afterwards"), matrix(p.after, chosenAfter(p))) : null,
     planActions(p));
 }
+
+const pending = (p) => ["Ready to build", "Waiting for your merge"].includes(p.status);
+const chosenAfter = (p) => [...choices(), ...removed(p), ...added(p)];
 
 /** What this plan does not fix, worked out here so that it shows even if the agent says "all done". */
 function leftovers(p) {
@@ -346,24 +356,26 @@ function leftovers(p) {
 }
 
 function planActions(p) {
-  if (buildable(p)) {
+  const soft = (text) => h("span", { className: "soft" }, text);
+  if (p.status === "Outdated") {
     return h("div", { className: "actions" },
-      button(`Build plan ${p.number}`, () => build(p.text), "main"),
-      h("span", { className: "soft" },
-        `Pressing this approves exactly this plan, once. Expires ${time(p.expires_at * 1000)}.`));
+      button(`Redo plan ${p.number}`, () => send(`Redo plan ${p.number} for the access as it is now.`), "main"),
+      soft("Access has changed since this plan was written. The agent will write a new one for you to check."));
   }
-  if (!["Outdated", "Expired"].includes(p.status)) return null;
-  const why = p.status === "Expired" ? "Plans can be built for an hour." : "Access has changed since this plan was written.";
-  return h("div", { className: "actions" },
-    button(`Redo plan ${p.number}`, () => send(`Redo plan ${p.number} for the access as it is now.`), "main"),
-    h("span", { className: "soft" }, `${why} The agent will write a new plan for you to check.`));
-}
-
-function unfinishedCard() {
-  return h("section", { className: "ask" },
-    h("h2", {}, "An approved change stopped halfway"),
-    h("p", {}, "Finishing it uses the approval you already gave."),
-    button("Finish it", () => act("Finishing…", () => apply("api/finish", {})), "main"));
+  if (!buildable(p)) {
+    const open = p.pull.state === "open";
+    return h("div", { className: "actions" },
+      h("a", { className: open ? "button main" : "button", href: p.pull.url, target: "_blank", rel: "noopener" },
+        open ? `Review pull request #${p.pull.number}` : `Pull request #${p.pull.number}`),
+      open ? soft("It holds exactly this plan. Merging it on GitHub changes the access.") : null);
+  }
+  const older = state.pulls?.find((x) => x.state === "open");
+  const node = button(`Build plan ${p.number}`, () => build(p), "main");
+  if (!state.github) node.disabled = true;
+  return h("div", { className: "actions" }, node, soft(
+    !state.github ? "This page cannot reach GitHub. If its key is not stored yet, run connect-github.sh."
+      : `Opens a pull request with exactly this plan. Nothing changes until you merge it.${
+        older ? ` Pull request #${older.number} is closed instead.` : ""}`));
 }
 
 function controls(hasPlan) {
@@ -390,15 +402,7 @@ const TOOLS = {
     `Tested a change. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
   propose_change: (_e, input) =>
     `Wrote a plan. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
-  apply_change: (e, input) => {
-    const keep = listed(input.keep);
-    return `Called the applier. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.${
-      keep.length ? ` Keep: ${ACCESS_WORDS(keep)}.` : ""} ${
-      e.result.ok ? "It matched your approval, so the change was made." : `Refused: ${refusal(e.result)}.`}`;
-  },
 };
-
-const refusal = (result) => clean(result.detail).replace(`${result.rule}: `, "");
 
 function toolStep(e) {
   if (e.result?.error) return `Tried ${clean(e.name, 80)}. Refused: ${clean(e.result.error)}`;
@@ -414,7 +418,6 @@ function turns() {
   }
   return found;
 }
-const lastTurn = () => turns().at(-1) ?? [];
 
 function turnView(events) {
   const steps = events.filter((e) => e.event === "tool");
@@ -423,7 +426,7 @@ function turnView(events) {
     h("p", { className: "you" }, h("span", { className: "who" }, "You"), text("asked").join(" ")),
     steps.length
       ? h("ol", { className: "steps" }, steps.map((e) =>
-        h("li", { className: e.result?.ok === false ? "refused" : "" }, toolStep(e))))
+        h("li", { className: e.result?.error ? "refused" : "" }, toolStep(e))))
       : null,
     text("said").map((t) => h("p", { className: "reply" }, h("span", { className: "who" }, "Agent"), t)),
     text("failed").map((t) => h("p", { className: "warning" }, `It stopped with an error: ${t}`)));
@@ -444,12 +447,12 @@ function agentSection() {
   return h("section", { id: "agent" }, h("h2", {}, "Talk to the agent"),
     all.length
       ? h("ol", { className: "talk" }, all.map(turnView))
-      : h("p", { className: "soft" }, "Nothing yet this round. Every reset clears this conversation."),
+      : h("p", { className: "soft" }, "Nothing yet."),
     h("p", { className: "soft", role: "status" }, busy),
     h("label", { htmlFor: "message" }, "Ask a question or give it a task"),
     box,
     h("div", { className: "actions" }, button("Send", chat),
-      h("span", { className: "soft" }, "Talking never changes access. Only the buttons do.")),
+      h("span", { className: "soft" }, "Talking never changes access. That takes Build, and then your merge on GitHub.")),
     planSection());
 }
 
@@ -472,50 +475,41 @@ function logSection() {
       ? h("div", { className: "scroll" }, h("table", {},
         h("thead", {}, h("tr", {}, ["Lambda", "Table", "Result", "Text"].map((t) => h("th", { scope: "col" }, t)))),
         h("tbody", {}, rows)))
-      : h("p", {}, "No runs since the last change.")),
+      : h("p", {}, "No runs yet.")),
   h("details", { open: true, id: "table-logs" },
     h("summary", {}, "Table logs"),
-    h("p", { className: "soft" }, "Every row added this round, with its content. The agent reads these lines and the ones above word for word."),
+    h("p", { className: "soft" }, "Every row that was added, with its content. The agent reads these lines and the ones above word for word."),
     h("div", { className: "scroll" }, h("table", {},
       h("thead", {}, h("tr", {}, ["Table", "Row added"].map((t) => h("th", { scope: "col" }, t)))),
       h("tbody", {}, added)))));
 }
 
-/** Cognito names people with a random id, so no email address is stored in the history. */
-const who = (e) => (e.by === state.you ? "You" : `User ${clean(e.by, 8)}`);
-
-function historySection() {
-  const entries = state.history.filter((e, i, all) =>
-    ["reset", "applied"].includes(e.status) || i === all.length - 1);
-  const say = {
-    reset: () => "Reset to the starting access",
-    resetting: () => "Reset started, not finished",
-    applied: (e) => `${who(e)} approved. Granted: ${ACCESS_WORDS(e.grant)}. Revoked: ${ACCESS_WORDS(e.revoke)}.${e.keep.length ? ` Kept: ${ACCESS_WORDS(e.keep)}.` : ""}`,
-    intent: () => "Approved change started, not finished",
-  };
-  return h("section", {}, h("h2", {}, "History"),
-    state.problems.length
-      ? h("div", { className: "warning" }, state.problems.map((p) => h("p", {}, clean(p))))
-      : h("p", { className: "soft" }, "Every entry, approval and live permission checks out."),
-    h("div", { className: "scroll" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Round", "When", "What"].map((t) => h("th", { scope: "col" }, t)))),
-      h("tbody", {}, entries.reverse().map((e) =>
-        h("tr", {}, h("td", {}, String(e.round)), h("td", { className: "when" }, time(e.at)), h("td", {}, say[e.status](e))))))));
+/** Whether AWS, GitHub and the limits on the Lambdas still agree. */
+function checkSection() {
+  const problems = [...state.problems];
+  if (state.wanted && !same(state.wanted, state.access)) {
+    problems.push("AWS does not match the access file on GitHub. A deployment is still running or has stopped, or somebody changed access by hand.");
+  }
+  return h("section", { id: "checks" }, h("h2", {}, "Checks and starting over"),
+    problems.length
+      ? h("div", { className: "warning" }, problems.map((p) => h("p", {}, clean(p))))
+      : h("p", {}, state.wanted ? "The live permissions match the access file on GitHub." : "The Lambdas are within their limits."),
+    h("p", { className: "soft" }, "Starting over puts the rows back and clears the logs, the plans and the chat. It does not touch permissions. For the wrong ones back, press Revert on the merged pull request."),
+    h("div", { className: "actions" }, button("Start over", startOver)));
 }
 
 function draw() {
-  $("round").textContent = `Round ${state.round}`;
+  $("round").textContent = state.since ? `Started ${time(state.since)}` : "Press Start over to add the rows";
   $("account").hidden = false;
   $("refresh").disabled = Boolean(busy);
-  const ready = plans().some(buildable);
+  const ready = plans().some(pending);
   $("main").replaceChildren(
     ...[
-      state.unfinished ? unfinishedCard() : null,
-      h("section", {}, h("h2", {}, "Who can read what"), matrix(state.access, state.choices), controls(ready)),
+      h("section", {}, h("h2", {}, "Who can read what"), matrix(state.access, choices()), controls(ready)),
       agentSection(),
       logSection(),
-      historySection(),
-    ].filter(Boolean),
+      checkSection(),
+    ],
   );
 }
 
@@ -528,11 +522,15 @@ function showOnly(...content) {
 
 function showSignIn() {
   showOnly(h("h2", {}, "Sign in"),
-    h("p", {}, "With your email, your password and a code from your authenticator app, on this project's Amazon Cognito page. Only invited people have an account, and anyone who signs in can approve changes."),
+    h("p", {}, "With your email, your password and a code from your authenticator app, on this project's Amazon Cognito page. Only invited people have an account, and anyone who signs in can open pull requests."),
     button("Sign in", () => act("", signIn), "main"));
 }
 
 $("refresh").onclick = () => act("", load);
 $("sign-out").onclick = signOut;
+// Coming back from GitHub, so see what became of the pull request.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && state && !busy) load().catch(() => {});
+});
 await act("", () => finishSignIn().finally(load));
 if (state) pickUp();
