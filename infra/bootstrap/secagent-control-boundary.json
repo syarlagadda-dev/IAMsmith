@@ -94,72 +94,10 @@
       ]
     },
     {
-      "Sid": "GrantClientReader8",
+      "Sid": "ChangeAccess8",
       "Effect": "Allow",
       "Action": [
-        "iam:AttachRolePolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-client-reader"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
-        },
-        "ArnEquals": {
-          "iam:PolicyARN": [
-            "arn:aws:iam::${account_id}:policy/secagent-read-client-table"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "GrantDevReader9",
-      "Effect": "Allow",
-      "Action": [
-        "iam:AttachRolePolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-dev-reader"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
-        },
-        "ArnEquals": {
-          "iam:PolicyARN": [
-            "arn:aws:iam::${account_id}:policy/secagent-read-client-table",
-            "arn:aws:iam::${account_id}:policy/secagent-read-dev-table"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "GrantAdminReader10",
-      "Effect": "Allow",
-      "Action": [
-        "iam:AttachRolePolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
-        },
-        "ArnEquals": {
-          "iam:PolicyARN": [
-            "arn:aws:iam::${account_id}:policy/secagent-read-client-table",
-            "arn:aws:iam::${account_id}:policy/secagent-read-dev-table",
-            "arn:aws:iam::${account_id}:policy/secagent-read-admin-table"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "Revoke11",
-      "Effect": "Allow",
-      "Action": [
+        "iam:AttachRolePolicy",
         "iam:DetachRolePolicy"
       ],
       "Resource": [
@@ -181,7 +119,7 @@
       }
     },
     {
-      "Sid": "SeeAccess12",
+      "Sid": "SeeAccess9",
       "Effect": "Allow",
       "Action": [
         "iam:ListAttachedRolePolicies"
@@ -193,7 +131,7 @@
       ]
     },
     {
-      "Sid": "AppendLedger13",
+      "Sid": "AppendLedger10",
       "Effect": "Allow",
       "Action": [
         "dynamodb:PutItem",
@@ -204,7 +142,7 @@
       ]
     },
     {
-      "Sid": "CheckApproval14",
+      "Sid": "CheckApproval11",
       "Effect": "Allow",
       "Action": [
         "dynamodb:GetItem"
@@ -214,7 +152,7 @@
       ]
     },
     {
-      "Sid": "WriteOwnLog15",
+      "Sid": "WriteOwnLog12",
       "Effect": "Allow",
       "Action": [
         "logs:CreateLogStream",

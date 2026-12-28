@@ -67,9 +67,9 @@ def cmd_eval(args, cat: Catalog) -> int:
     first, _, step = args.part.partition("/")
     part = slice(int(first) - 1, None, int(step))
     scores = evals.run_all(cat, model, part)
-    conflicts = evals.run_conflicts(cat, model, part)
-    print(evals.table(scores), evals.conflict_table(conflicts, part), sep="\n\n")
-    print(f"\n{evals.summary(scores, conflicts)}")
+    requests = evals.run_requests(cat, model, part)
+    print(evals.table(scores), evals.request_table(requests, part), sep="\n\n")
+    print(f"\n{evals.summary(scores, requests)}")
     return 1 if any(s.changed for s in scores) else 0
 
 
@@ -114,7 +114,6 @@ def cmd_verify_live(_args, cat: Catalog) -> int:
         for r in cat.readers
     }
     limits = {
-        "override": cat.override_boundary,
         "reset": cat.reset_boundary,
         "web": cat.web_boundary,
     }

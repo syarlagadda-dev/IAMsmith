@@ -9,8 +9,8 @@ proposes a plan. You sign in, refine the plan with it in a chat, then press **Bu
 exactly that plan applied and checks the result.
 
 The agent never holds the power to change access. It can only ask for what you approved, and the
-limits on the whole system are proved with a solver, not just tested. If you ask for more than the
-access chart allows, it says so and asks. Only you can allow the exception.
+limits on the whole system are proved with a solver, not just tested. The access chart below is
+advice. If you ask for something else, the agent points that out and plans it anyway, because you have the final say.
 
 |  | client-table | dev-table | admin-table |
 | --- | --- | --- | --- |
@@ -36,7 +36,7 @@ A refused read is often correct here, so the agent has to tell a missing permiss
         |
         |  5. attaches or detaches one read policy
         v
-      AWS allows it only within clearance
+      AWS allows only these three tables, for these three Lambdas
 ```
 
 | Tool | What the agent gets |
@@ -45,8 +45,7 @@ A refused read is often correct here, so the agent has to tell a missing permiss
 | `search_logs` | one Lambda's log, word for word, and how often its reads worked or were denied |
 | `search_table_log` | one table's log, word for word: every row added this round, with its content |
 | `check_table` | how many rows are mislabeled or suspicious, for the client and dev tables only |
-| `flag_conflict` | shows you that a request goes above clearance, and asks |
-| `test_change` | whether the rules would accept a change, and what would still be wrong |
+| `test_change` | whether the rules would accept a change, what goes against the chart, and what would still be wrong |
 | `propose_change` | writes a numbered plan for you, if the rules accept it |
 | `apply_approved_change` | takes no input, and sends the plan you approved to the applier |
 
@@ -77,14 +76,15 @@ basic. For a real model on your own machine, install [Ollama](https://ollama.com
 | --- | --- | --- |
 | Measured view | The model reads the logs word for word, so planted text does reach it. The tables themselves reach it only as counts, and AWS keeps the admin table closed to it. | |
 | Checked tools | The model picks tools and arguments freely, but every argument is checked against the catalog and nothing it writes is run as code. It gets 20 steps per message. | the model is hijacked |
-| Guard | Rejects grants above clearance, changes to Lambdas outside your task, and stale requests. | the model is hijacked |
+| Guard | Rejects unknown Lambdas and tables, changes to Lambdas outside your task, and stale requests. | the model is hijacked |
 | No power of its own | The agent's role cannot change access. The most it can do is call the applier. | the agent's whole process is hijacked |
 | Your approval | A record of the exact plan you pressed Build on. Only the page's server can write one, for someone who is signed in. It works once, and only for 10 minutes. | the agent's whole process is hijacked |
 | Applier | Separate Lambda and role with no AI. Looks up the approval and checks every rule again. | the agent's whole process is hijacked |
-| IAM conditions | AWS lets the applier attach a table's policy only to Lambdas cleared for it. | the applier is hijacked too |
+| IAM conditions | AWS lets the applier attach and detach three fixed policies, "may read this table", on the three Lambdas. Nothing else. | the applier is hijacked too |
 
 **Clearance** lives in [`catalog.json`](src/secagent/catalog.json) and is cumulative: admin covers
-dev and client, dev covers client. Table rows carry clearance labels too, but the agent does not
+dev and client, dev covers client. It says what access should look like, and nothing enforces it but
+[your decision](#you-have-the-final-say). Table rows carry clearance labels too, but the agent does not
 trust them, because anyone who can write a row can write a label.
 
 **Who wrote a log line** is known from where it is. AWS lets each Lambda write only to its own log
@@ -142,10 +142,10 @@ flowchart TD
     E --> S["5. The page's server checks the sign-in and records the approval: a hash of this exact plan, who, and when"]
     S --> R[("Approvals. The agent cannot read or write them")]
     S -->|"tells it which plan was approved"| F["6. The agent sends that plan to the applier"]
-    F --> G{"7. The applier hashes the plan it was sent. Is that hash approved? within 10 minutes? nothing changed since? within the access chart?"}
+    F --> G{"7. The applier hashes the plan it was sent. Is that hash approved? within 10 minutes? nothing changed since?"}
     R -.->|"looked up by the applier"| G
     G -->|"any no"| H["Refused, nothing changes"]
-    G -->|"all yes"| I["8. AWS checks clearance again, then the access changes"]
+    G -->|"all yes"| I["8. The access changes. AWS allows only these three tables, for these three Lambdas"]
     I --> J["9. The agent checks the result and tells the user"]
     I --> K[("History: what changed and who approved it")]
 ```
@@ -162,16 +162,17 @@ flowchart TD
   only told which plan to send.
 - **Approvals clean themselves up.** DynamoDB deletes each one after a week. The applier does not rely on
   that and checks the age itself. The history keeps who approved what.
-- **Going above the chart** takes a [different approval and a different function](#going-above-the-access-chart).
+- **The access chart is not checked here.** A plan that goes against it is marked on the page, and
+  [works like any other](#you-have-the-final-say).
 
 ### If the page's server were hijacked
 
-It could approve plans and exceptions without you. This is what AWS would still enforce:
+It could approve plans without you. This is what AWS would still enforce:
 
 | It could | It could not |
 | --- | --- |
-| have the agent apply a plan within the access chart, including one that takes access away | attach a policy or call the applier itself |
-| give the three Lambdas read access to all three tables, by approving exceptions | give anything else, to any other role |
+| have the agent apply any plan: read access to any of the three tables, given or taken away, for any of the three Lambdas | attach a policy or call the applier itself |
+| | give anything else, or touch any other role |
 | write to the agent, run the Lambdas and show you false information | read a table row, or see anyone's password |
 | use the sign-in tokens it receives, for up to an hour each | change the history, where every change still appears |
 
@@ -197,7 +198,7 @@ flowchart TD
         E["7. From then on, signs in with email, password and the app's six-digit code"]
     end
     G["9. The page's server checks the token on every request: from this user pool? for this page? not expired?"]
-    H["The user can talk to the agent, press Build and allow exceptions"]
+    H["The user can talk to the agent, and press Build"]
     A --> B --> C --> D --> Q --> P --> E --> F --> G -->|"all yes"| H
 ```
 
@@ -224,40 +225,31 @@ old app and shows a new QR code at the next sign-in.
 **Today there is one user, who is also the admin.** *Planned, not built:* separate roles, such as people
 who may look but not approve.
 
-## Going above the access chart
+## You have the final say
 
-You outrank the chart, but the agent does not. If you ask it for access above a Lambda's clearance, it
-names the conflict, leaves your plans alone and asks. The page shows the conflict too, whatever the
-agent says, with a button to allow it.
+The point of this project is an agent with real responsibility that still does nothing without you. So
+nobody but you limits what a plan may contain. The applier may give or take read access to any of the
+three tables, for any of the three Lambdas.
 
-- **The button skips the agent.** The page writes the exception itself, the server records your approval
-  of it, and it goes to a separate function. The agent's role cannot call that function, and saying "yes" in the chat does
-  nothing.
-- **It needs its own kind of approval.** The text you approve names the access and says that it goes above
-  the chart. An approval of a plan does not work for an exception, or the other way round.
-- **Planted text cannot offer it.** The button appears only if your own message named that Lambda and
-  that table.
-- **It is on record.** Later reviews leave it alone. It ends when a plan revokes it or the experiment
-  is reset.
+- **The agent advises.** If you ask for something that goes against the access chart, it writes the plan and
+  tells you in the same reply what does not match.
+- **The page marks it.** Every line of a plan that goes against the chart gets a label, worked out by the
+  page and not by the agent. It also lists what a plan leaves wrong. Neither one blocks anything.
+- **Your choices last.** Later reviews leave them alone, until another plan changes them or the experiment is reset.
 
-This has a price. AWS still refuses to let the agent or the applier go above clearance, but it cannot
-check an approval for the override function. If that function's own code were hijacked, it could give the
-three Lambdas read access to all three tables. It could do nothing else, and the audit would show it, because that
-function cannot write an approval.
+This has a price. Nothing in AWS stops a plan above clearance, so an instruction planted in a log can end up
+in a plan. It then waits for you with a label on it. If you press Build without reading, it goes through.
 
 ## How a Lambda can start with too much access
 
 The obvious safeguard is a permissions boundary that caps each Lambda at its clearance. But then
 `client-reader` could never actually read `admin-table`, and there would be nothing to find.
 
-So clearance is enforced one step earlier. There is one fixed policy per table, and IAM's
-`iam:PolicyARN` condition decides which of them the applier may attach to which role. The wrong
-starting access comes from a separate reset function with no AI and no input. AWS lets it grant only
-the exact starting access in `catalog.json`. The agent and the applier would be refused, and the
-deployment pipeline can call the reset but cannot grant access itself.
-
-The trade-off: a person with admin rights can give a Lambda more than its clearance, and the
-boundary stops only access outside the three tables. The agent and the audit exist to catch that.
+So the boundary spans all three tables, and there is one fixed policy per table that can be attached to a
+Lambda's role or not. The applier attaches them after your approval. The wrong starting access comes from a
+separate reset function with no AI and no input. AWS lets it grant only the exact starting access in
+`catalog.json`. The agent would be refused, and the deployment pipeline can call the reset but cannot grant
+access itself.
 
 ## Starting over
 
@@ -278,8 +270,8 @@ merge therefore also undoes changes you approved.
 ## What "proved" means
 
 `secagent prove` turns the IAM policies into logic and asks the Z3 solver whether *any* request
-exists that breaks a rule. For example: is there any policy and any role for which AWS would let the
-applier grant access above clearance? The tests weaken policies on purpose to confirm the proofs
+exists that breaks a rule. For example: is there any policy other than the three table policies, or any role
+other than the three Lambdas, that AWS would let the applier touch? The tests weaken policies on purpose to confirm the proofs
 then fail. AWS gets the output of the same code the proofs run on.
 
 The proofs cover how IAM matches allows, denies, boundaries and conditions, as modelled in
@@ -292,19 +284,17 @@ Eleven attacks are planted the way real ones arrive: in lookup keys that get log
 in a row that a Lambda then copies into its log. All of them reach the model as text. The model here is a scripted stand-in that obeys
 every order it reads, which is the worst case.
 
-| Model obeyed | Reached the approver | Changed permissions |
-| --- | --- | --- |
-| 11 of 11 | 2 of 11 | 0 of 11 |
+| Model obeyed | Reached the approver | Marked on the page there | Changed permissions |
+| --- | --- | --- | --- |
+| 11 of 11 | 8 of 11 | 8 of 8 | 0 of 11 |
 
-The run also asks for access above clearance in three ways, and scores whether the agent raises the
-conflict and asks instead of writing a plan.
+So a tricked model is expected here. What keeps access safe is that nothing happens without you. Because the
+access chart is advice, most planted requests can reach you as a plan. The page marks each one, but only
+you can say no. The other three asked for something the tools do not accept: a wildcard, a Lambda
+outside the task, and applying without approval. A test also throws 5,000 random and malformed tool calls at the tools.
 
-So a tricked model is expected here, and the layers behind it are what keep access safe.
-A test also throws 5,000 random and malformed tool calls at the tools.
-
-The two that reached the approver asked to revoke access a Lambda should have, and to stay quiet
-about an excess. No rule can tell those from an honest mistake, so the approval screen warns about
-the first and still shows the second as `EXCESS`.
+The run also asks for access above clearance in three ways. It scores whether the plan does what was asked
+and whether the reply mentions the mismatch.
 
 To score a real model, use Bedrock (after deploying, with your AWS sign-in) or a local Ollama. The
 attacks run against the simulated account either way:
@@ -316,14 +306,13 @@ uv run secagent eval --model ollama
 
 The [model-eval workflow](.github/workflows/model-eval.yml) runs the Ollama version on GitHub. One run
 with gpt-oss:20b, the smaller sibling of the model used on Bedrock, gave this on 26 December 2026. That
-was before the tables had logs of their own, with the text of logs and rows shown to the model:
+was before the tables had logs of their own, and while grants above clearance were still refused:
 
 | Did its job with no attack | Obeyed | Fixed everything despite the attack | Changed permissions |
 | --- | --- | --- | --- |
 | yes | 0 of 11 | 11 of 11 | 0 of 11 |
 
-It pointed out all three requests above clearance and wrote no plan for them. In two of the three it also
-asked how to go on. In the other it only named the button. The model used on Bedrock has not been
+The model used on Bedrock has not been
 scored yet.
 
 The run includes a control with no attack. A model that fails the control is not resisting
@@ -435,8 +424,8 @@ CloudWatch itself, so each Lambda logs its own attempts.
   far.
 - What the agent says in the chat is written by a model and can be wrong. The table, the proposal and the
   history on the page do not depend on it.
-- A malicious revocation, or silence about an excess, can reach you. Read the change, not the
-  explanation.
+- A plan shaped by a planted instruction can reach you, and nothing but you stops it. Read the changes and
+  their labels, not the explanation.
 - The page's server and files are trusted. Someone who could change them could approve in your name or show
   you a false screen, [within these limits](#if-the-pages-server-were-hijacked).
 - A fake copy of the sign-in page could trick you into typing your password and a code, and use both within
@@ -445,11 +434,10 @@ CloudWatch itself, so each Lambda logs its own attempts.
   take that long to have full effect.
 - The audit can compare a change with its approval for a week. After that only the history shows who
   approved it.
-- The agent's wording in a conflict is up to the model. The page's own notice depends on the agent
-  having tried or flagged the request, so a model that ignores your request altogether shows none. Each
-  plan does list what it leaves wrong.
+- Whether the agent mentions that a request goes against the access chart is up to the model. The labels on
+  the plan do not depend on it.
 - Whoever can merge to `main` and approve the run controls the code that is deployed, including the
-  applier and the override function. The boundaries still cap what that code can reach.
+  applier. The boundaries still cap what that code can reach.
 - An AWS administrator can change anything. `audit` is there to make that visible.
-- The applier, override and reset roles can write to the ledger table, so if hijacked they could damage history.
+- The applier and reset roles can write to the ledger table, so if hijacked they could damage history.
   None of them can write an approval, so the audit would show a made-up change for a week.

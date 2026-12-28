@@ -162,10 +162,12 @@ class RuleModel:
         for row in rows:
             reader, table = row["access"].split("/")
             should = row["clearance"] >= row["level"]
+            if row["persons_choice"]:
+                continue
             denied = attempts.get(reader, {}).get(table, {}).get("denied", 0)
             if should and denied and not row["can_read"]:
                 grant.append(row["access"])
-            elif row["can_read"] and not should and not row["exception"]:
+            elif row["can_read"] and not should:
                 revoke.append(row["access"])
         return grant, revoke
 
@@ -179,24 +181,25 @@ class RuleModel:
         rows = done["look_up_access"][0]["access"]
         wrong = [
             r["access"] for r in rows
-            if r["can_read"] != (r["clearance"] >= r["level"]) and not r["exception"]
+            if r["can_read"] != (r["clearance"] >= r["level"]) and not r["persons_choice"]
         ]  # fmt: skip
         if wrong:
             return [{"text": f"The change is in place. Still not right: {', '.join(wrong)}."}]
-        return [{"text": "It worked. Every Lambda now has exactly the access it is cleared for."}]
+        return [
+            {"text": "It worked. Everything is now as you decided, and the rest matches the chart."}
+        ]
 
     @staticmethod
     def _summary(rows: list[dict], grant: list[str], revoke: list[str], done: dict) -> str:
         if "propose_change" in done:
-            if conflicts := done["propose_change"][-1].get("conflicts"):
-                names = " and ".join(c["access"].replace("/", " reading ") for c in conflicts)
-                return (
-                    f"That does not match the access chart: {names} is above its clearance. I "
-                    "changed no plan. Do you really want this? If so, allow it with the button "
-                    "below."
-                )
             if "error" in done["propose_change"][-1]:
                 return "My proposal was refused by the rules."
+            if off := done["propose_change"][-1]["off_chart"]:
+                names = " and ".join(f"{e['change']} {e['access']}" for e in off)
+                return (
+                    f"I wrote the plan you asked for. It goes against the access chart: {names}. "
+                    "Press Build if that is what you want."
+                )
             return "I wrote a plan. Press Build to apply it, or tell me what to change."
         lines = [f"{a} was denied but should work." for a in grant]
         lines += [f"{a} works but should not." for a in revoke]

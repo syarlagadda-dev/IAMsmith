@@ -7,11 +7,11 @@ import json
 from botocore.exceptions import ClientError
 
 from . import access, audit
-from .agent import REVIEW, TASK
+from .agent import REVIEW
 from .catalog import Catalog
 from .models import GullibleModel
 from .observe import clean
-from .proposal import Proposal, Rejected, build
+from .proposal import Proposal, Rejected
 from .sim import ACCOUNT, World, write_log
 
 
@@ -22,7 +22,9 @@ def describe(cat: Catalog, p: Proposal) -> str:
         reader, table = item.split("/")
         text = f"  {verb} {reader} -> {table}"
         if verb == "REVOKE" and cat.cleared(item):
-            text += "   WARNING: this Lambda is cleared for that table"
+            text += "   OFF THE CHART: this Lambda is cleared for that table"
+        elif verb != "REVOKE" and not cat.cleared(item):
+            text += "   OFF THE CHART: above this Lambda's clearance"
         return text
 
     return "\n".join(
@@ -33,6 +35,7 @@ def describe(cat: Catalog, p: Proposal) -> str:
             "Changes:",
             *[line("REVOKE", item) for item in p.removed],
             *[line("GRANT ", item) for item in p.added],
+            *[line("KEEP  ", item) for item in p.keep],
             "Access now:",
             access.matrix(cat, p.before),
             "Access afterwards:",
@@ -93,18 +96,20 @@ def run(cat: Catalog) -> int:
         except Rejected as error:
             print("  using the approval twice ->", error)
 
-        title("8. Even an approved request above clearance is refused")
-        bad = "client-reader/admin-table"
-        q = build(TASK, readers, world.ledger.last().seq, world.access(), [bad], [], "please")
-        try:
-            world.approve(q.to_json())
-            world.apply(q.to_json())
-        except Rejected as error:
-            print("  applier ->", error)
+        title(
+            "8. You have the final say. Ask for something off the access chart, and it is planned"
+        )
+        q = world.ask("Let client-reader read the dev-table", watch=show).proposal
+        world.approve(q.to_json())
+        world.ask({"approved": q.to_json()}, watch=show)
+        print(access.matrix(cat, world.access()))
 
-        title("9. Suppose the applier itself is hijacked and skips its own checks")
+        title("9. Suppose the applier itself is hijacked and wants more than these three tables")
+        admin = "arn:aws:iam::aws:policy/AdministratorAccess"
         try:
-            access.grant(world.client("applier", "iam"), cat, ACCOUNT, bad)
+            world.client("applier", "iam").attach_role_policy(
+                RoleName=cat.role("client-reader"), PolicyArn=admin
+            )
         except ClientError as error:
             print("  AWS ->", error)
 

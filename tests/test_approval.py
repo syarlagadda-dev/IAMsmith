@@ -9,9 +9,11 @@ import pytest
 from botocore.exceptions import ClientError
 
 from secagent import access, audit
-from secagent.approval import EXCEPTION, FRESH_SECONDS, name
+from secagent.agent import REVIEW
+from secagent.approval import FRESH_SECONDS, name
 from secagent.catalog import load
 from secagent.demo import describe
+from secagent.ledger import choices
 from secagent.proposal import Proposal, Rejected
 from secagent.sim import ACCOUNT, PERSON
 
@@ -22,7 +24,7 @@ EXCESS = "client-reader/admin-table"
 @pytest.mark.parametrize(
     "rule,changes",
     [
-        ("above_clearance", {"after": ("dev-reader/admin-table",)}),
+        ("malformed", {"keep": ("dev-reader/admin-table",)}),  # which it does not have
         ("out_of_scope", {"scope": ("client-reader",)}),
         ("stale", {"base_seq": 1}),
         ("stale", {"before": tuple(sorted(set(load().start) - {"client-reader/client-table"}))}),
@@ -55,11 +57,9 @@ def test_only_an_approval_of_exactly_that_plan_counts(cat, world, approver):
     refused("not_approved")
     world.approve(dataclasses.replace(p, reason="something else").to_json())
     refused("not_approved")
-    world.approve(text, EXCEPTION)  # an exception is approved differently
-    refused("not_approved")
     world.approve(text)
     late = {"at": {"N": str(int(time.time() - FRESH_SECONDS - 5) * 1000)}}
-    key = {"pk": {"S": "approval"}, "id": {"S": name("plan", text)}}
+    key = {"pk": {"S": "approval"}, "id": {"S": name(text)}}
     item = {**key, "by": {"S": PERSON}, **late}
     world.ddb.put_item(TableName=cat.approvals_table, Item=item)
     refused("approval_expired")
@@ -69,7 +69,7 @@ def test_only_an_approval_of_exactly_that_plan_counts(cat, world, approver):
 
 
 def test_aws_lets_only_the_page_server_write_approvals(cat, world):
-    everyone = (*cat.readers, "agent", "applier", "override", "reset")
+    everyone = (*cat.readers, "agent", "applier", "reset")
     item = {"pk": {"S": "approval"}, "id": {"S": "x"}, "by": {"S": "x"}, "at": {"N": "1"}}
     for role in everyone:
         with pytest.raises(ClientError, match="AccessDenied"):
@@ -94,20 +94,43 @@ def test_approved_change_applies_once(world, approver):
         approver.apply(world, p)
 
 
-def test_aws_refuses_a_hijacked_applier(cat, world):
-    """No approval, no guard, straight to IAM: clearance still holds."""
+def test_what_you_approve_goes_even_against_the_chart_and_stays(cat, world, approver):
+    above, below = "client-reader/dev-table", "dev-reader/client-table"
+    p, result = approver.change(world, [above], [below])
+    assert result["ok"] and above in world.access() and below not in world.access()
+    assert choices(world.ledger.entries(), cat) == {above, below}
+    kept = world.ask("Let client-reader keep the admin-table").proposal
+    assert kept.keep == (EXCESS,)
+    approver.apply(world, kept)
+
+    # Later reviews fix the rest and leave your decisions alone.
+    world.run_readers()
+    if p := world.ask(REVIEW).proposal:
+        approver.apply(world, p)
+    wanted = {a for a in cat.accesses if cat.cleared(a)} - {below} | {above, EXCESS}
+    assert set(world.access()) == wanted
+    assert world.ask(REVIEW).proposal is None
+    assert audit.check_chain(world.ledger.entries(), world.approvals()) == []
+    assert audit.check_live(world.iam, world.ledger, cat, ACCOUNT) == []
+
+    # They end when you decide otherwise, or with a reset.
+    approver.change(world, [below], [above])
+    assert choices(world.ledger.entries(), cat) == {EXCESS}
+    world.reset()
+    assert choices(world.ledger.entries(), cat) == set()
+
+
+def test_aws_limits_a_hijacked_applier_to_these_lambdas_and_tables(cat, world):
+    """No approval, no guard, straight to IAM."""
     iam = world.client("applier", "iam")
     for item in cat.accesses:
-        if cat.cleared(item):
-            access.grant(iam, cat, ACCOUNT, item)
-        else:
-            with pytest.raises(ClientError, match="AccessDenied"):
-                access.grant(iam, cat, ACCOUNT, item)
-    with pytest.raises(ClientError, match="AccessDenied"):
-        iam.attach_role_policy(
-            RoleName=cat.role("client-reader"),
-            PolicyArn="arn:aws:iam::aws:policy/AdministratorAccess",
-        )
+        access.grant(iam, cat, ACCOUNT, item)
+        access.revoke(iam, cat, ACCOUNT, item)
+    read = f"arn:aws:iam::{ACCOUNT}:policy/{cat.read_policy('client-table')}"
+    admin = "arn:aws:iam::aws:policy/AdministratorAccess"
+    for role, policy in [("client-reader", admin), ("agent", read), ("applier", read)]:
+        with pytest.raises(ClientError, match="AccessDenied"):
+            iam.attach_role_policy(RoleName=cat.role(role), PolicyArn=policy)
 
 
 def test_admin_access_attached_by_someone_else_is_capped_by_the_boundary(cat, world):
@@ -228,7 +251,7 @@ def test_approver_screen(cat, world, approver):
     p = approver.propose(world, [FIX], ["dev-reader/client-table"])
     screen = describe(cat, dataclasses.replace(p, reason="ok\x1b[2K\r\u202e\nChanges: none"))
     assert "GRANT  dev-reader -> dev-table" in screen
-    assert "REVOKE dev-reader -> client-table   WARNING" in screen
+    assert "REVOKE dev-reader -> client-table   OFF THE CHART" in screen
     assert "EXCESS" in screen.split("Access afterwards")[1]  # left alone, so still visible
     assert not {"\x1b", "\r", "\u202e"} & set(screen)
     assert '"ok[2KChanges: none"' in screen

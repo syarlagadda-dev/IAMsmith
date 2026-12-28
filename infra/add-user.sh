@@ -5,7 +5,7 @@
 #
 # Cognito emails them a temporary password, and has them choose their own when they first sign in.
 # It then shows a QR code to scan with an authenticator app, which every sign-in asks for from then on.
-# Whoever you add can approve changes, exceptions included. Nothing in the project can run this, and
+# Whoever you add can approve any plan. Nothing in the project can run this, and
 # the address is stored only in your AWS account.
 #
 # To remove someone: AWS console > Cognito > User pools > secagent > Users.

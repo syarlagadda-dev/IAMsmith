@@ -103,7 +103,7 @@ def reader_boundary(a: Arns) -> dict:
     """The most any reader can ever do, whatever is attached to it.
 
     It spans all three tables, so that a Lambda can start with too much access and the logs show
-    it. Clearance is enforced one step earlier, by what the applier may attach. The explicit Deny
+    it, and so that the person can choose to go off the chart. The explicit Deny
     also stops a table policy that names a role session, which a missing Allow would not.
     """
     allows = [
@@ -141,34 +141,20 @@ def agent(a: Arns) -> dict:
 
 
 def applier(a: Arns) -> dict:
-    """May attach a table's read policy only to Lambdas cleared for that table.
+    """May attach and detach the three tables' read policies, on the three Lambdas' roles.
 
-    This is AWS enforcing clearance, not our code: even a hijacked applier cannot attach
-    "read admin-table" to client-reader. It may detach any of the read policies.
+    Which Lambda gets which table is the person's decision, so AWS does not limit that. Nothing
+    else can be attached, and no other role can be touched, even by a hijacked applier.
     """
     cat = a.cat
-    bounded = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
-    grants = []
-    for reader in cat.readers:
-        if cleared := [t for t in cat.tables if cat.cleared(f"{reader}/{t}")]:
-            grants.append(
-                _allow(
-                    f"Grant{_sid(reader)}",
-                    ["iam:AttachRolePolicy"],
-                    [a.role(reader)],
-                    StringEquals=bounded,
-                    ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in cleared]},
-                )
-            )
     readers = [a.role(r) for r in cat.readers]
     return _doc(
         [
-            *grants,
             _allow(
-                "Revoke",
-                ["iam:DetachRolePolicy"],
+                "ChangeAccess",
+                ["iam:AttachRolePolicy", "iam:DetachRolePolicy"],
                 readers,
-                StringEquals=bounded,
+                StringEquals={"iam:PermissionsBoundary": a.policy(cat.reader_boundary)},
                 ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in cat.tables]},
             ),
             _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], readers),
@@ -186,33 +172,11 @@ def control_boundary(a: Arns) -> dict:
     return _doc([{**s, "Sid": f"{s['Sid']}{i}"} for i, s in enumerate(allows)])
 
 
-def override(a: Arns) -> dict:
-    """May attach any table's read policy to any of the Lambdas, which is the point of it.
-
-    AWS cannot check the person's approval, so if this function's code were hijacked it could give
-    the Lambdas read access to all three tables. It could not revoke, touch any other role or
-    policy, or write the approval that its ledger entry needs, so the audit would show it.
-    """
-    cat = a.cat
-    readers = [a.role(r) for r in cat.readers]
-    return _doc(
-        [
-            _allow("GrantAnyTable", ["iam:AttachRolePolicy"], readers,
-                   StringEquals={"iam:PermissionsBoundary": a.policy(cat.reader_boundary)},
-                   ArnEquals={"iam:PolicyARN": [a.read_policy(t) for t in cat.tables]}),
-            _allow("SeeAccess", ["iam:ListAttachedRolePolicies"], readers),
-            _allow("AppendLedger", ["dynamodb:PutItem", "dynamodb:Query"], [a.table("ledger")]),
-            _allow("CheckApproval", ["dynamodb:GetItem"], [a.table("approvals")]),
-            _allow("WriteOwnLog", LOG_WRITE, [a.logs("override")]),
-        ]
-    )  # fmt: skip
-
-
 def reset(a: Arns) -> dict:
     """Puts the experiment back to its start. Runs on every Terraform apply, with no AI.
 
-    It is the one role that can give a Lambda too much access, so AWS limits it to the exact
-    starting access in the catalog. It cannot add anything else, whatever its code does.
+    No person approves what it does, so AWS limits it to the exact starting access in the catalog.
+    It cannot add anything else, whatever its code does.
     """
     cat = a.cat
     bounded = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
@@ -255,8 +219,7 @@ def web(a: Arns) -> dict:
     """The page's server: look, run the Lambdas, talk to the agent, and record approvals.
 
     No other role can write an approval. This one cannot change access or reach the applier, so an
-    approved plan still goes through the agent and the applier. It may call the override function,
-    which acts only on an approved exception.
+    approved plan still goes through the agent and the applier.
     """
     cat = a.cat
     readers = [a.role(r) for r in cat.readers]
@@ -270,7 +233,6 @@ def web(a: Arns) -> dict:
             _allow("RecordApprovals", ["dynamodb:PutItem", "dynamodb:Query"],
                    [a.table("approvals")]),
             _allow("RunReaders", ["lambda:InvokeFunction"], [a.function(r) for r in cat.readers]),
-            _allow("PassOnOverride", ["lambda:InvokeFunction"], [a.function("override")]),
             _allow("TalkToAgent", ["bedrock-agentcore:InvokeAgentRuntime"], [a.runtime()]),
             _allow("WriteOwnLog", LOG_WRITE, [a.logs("web")]),
         ]
@@ -295,7 +257,7 @@ PLAN_READS = {
 
 def _deployed(a: Arns) -> dict[str, list[str]]:
     cat = a.cat
-    lambdas = [*cat.readers, "applier", "override", "reset", "web"]
+    lambdas = [*cat.readers, "applier", "reset", "web"]
     groups = [a.logs(n) for n in lambdas]
     named = f"arn:aws:logs:{a.region}:{a.account}:log-group:/{cat.prefix}/*"  # agent and tables
     return {
@@ -362,7 +324,7 @@ def deploy(a: Arns) -> dict:
     under_reader = {"iam:PermissionsBoundary": a.policy(cat.reader_boundary)}
     under_control = {"iam:PermissionsBoundary": a.policy(cat.control_boundary)}
     baselines = {"iam:PolicyARN": [a.policy(cat.baseline_policy(r)) for r in cat.readers]}
-    functions = [*cat.readers, "applier", "override", "reset", "web"]
+    functions = [*cat.readers, "applier", "reset", "web"]
     lambda_only = {"iam:PassedToService": "lambda.amazonaws.com"}
     state = f"{arns['State'][0]}/terraform.tfstate"
     return _doc(
@@ -404,7 +366,7 @@ def deploy(a: Arns) -> dict:
 def deploy_page(a: Arns) -> dict:
     """The rest of the deploy role, split off because IAM limits a policy's size.
 
-    Covers the reset and override functions, the page with its server and sign-in, the agent on
+    Covers the reset function, the page with its server and sign-in, the agent on
     AgentCore, and the budget.
     """
     cat, web = a.cat, a.function("web")
@@ -420,11 +382,9 @@ def deploy_page(a: Arns) -> dict:
         [
             _allow("CreateReset", create, [a.role("reset")],
                    StringEquals=under(cat.reset_boundary)),
-            _allow("CreateOverride", create, [a.role("override")],
-                   StringEquals=under(cat.override_boundary)),
             _allow("CreateWeb", create, [a.role("web")], StringEquals=under(cat.web_boundary)),
             _allow("MaintainThose", ["iam:DeleteRolePolicy"],
-                   [a.role(n) for n in ("override", "reset", "web")]),
+                   [a.role(n) for n in ("reset", "web")]),
             _allow("Reset", ["lambda:InvokeFunction"], [a.function("reset")]),
             _allow("OpenWeb",
                    ["lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig",
@@ -489,7 +449,6 @@ def managed(a: Arns) -> dict[str, dict]:
         cat.reader_boundary: reader_boundary(a),
         cat.control_boundary: control_boundary(a),
         cat.reset_boundary: reset(a),
-        cat.override_boundary: override(a),
         cat.web_boundary: web(a),
         **{cat.read_policy(t): read_table(a, t) for t in cat.tables},
         **{cat.baseline_policy(r): reader_baseline(a, r) for r in cat.readers},
@@ -499,7 +458,7 @@ def managed(a: Arns) -> dict[str, dict]:
     }
 
 
-INLINE = {"agent": agent, "applier": applier, "override": override, "reset": reset, "web": web}
+INLINE = {"agent": agent, "applier": applier, "reset": reset, "web": web}
 
 
 def render_all(cat: Catalog) -> dict[str, str]:

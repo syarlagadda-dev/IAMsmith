@@ -41,14 +41,15 @@ class Catalog:
         return self.tables[table] <= min(self.readers[reader], self.agent_clearance)
 
     def corrections(
-        self, granted: Iterable[str], readers: Iterable[str], exceptions: Iterable[str] = ()
+        self, granted: Iterable[str], readers: Iterable[str], choices: Iterable[str] = ()
     ) -> tuple[set, set]:
         """What should change for `readers` to hold exactly their clearance: (grant, revoke).
 
-        The person can allow exceptions. Those are left alone."""
+        The person can choose otherwise. Those choices are left alone."""
         mine = {a for a in self.accesses if a.split("/")[0] in set(readers)}
         should = {a for a in mine if self.cleared(a)}
-        return should - set(granted), (mine & set(granted)) - should - set(exceptions)
+        missing, excess = should - set(granted), (mine & set(granted)) - should
+        return missing - set(choices), excess - set(choices)
 
     # Physical names.
 
@@ -103,10 +104,6 @@ class Catalog:
         return f"{self.prefix}-reset-boundary"
 
     @property
-    def override_boundary(self) -> str:
-        return f"{self.prefix}-override-boundary"
-
-    @property
     def web_boundary(self) -> str:
         return f"{self.prefix}-web-boundary"
 
@@ -117,7 +114,7 @@ class Catalog:
 
 def parse(raw: dict) -> Catalog:
     levels = raw["levels"]
-    reserved = {"agent", "applier", "override", "reset", "web", "plan", "deploy", "ledger"}
+    reserved = {"agent", "applier", "reset", "web", "plan", "deploy", "ledger"}
     if reserved & {*raw["tables"], *raw["readers"]}:
         raise ValueError(f"reserved names: {sorted(reserved)}")
     cat = Catalog(

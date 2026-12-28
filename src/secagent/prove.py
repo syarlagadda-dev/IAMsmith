@@ -174,7 +174,6 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     boundary = docs[f"{cat.prefix}-reader-boundary"]
     policy_arn, role_boundary = context("iam:PolicyARN"), context("iam:PermissionsBoundary")
     web_boundary = _policy(f"{cat.prefix}-web-boundary")
-    override_boundary = _policy(f"{cat.prefix}-override-boundary")
     reset_boundary = _policy(f"{cat.prefix}-reset-boundary")
     reader_boundary = _policy(f"{cat.prefix}-reader-boundary")
     control_boundary = _policy(f"{cat.prefix}-control-boundary")
@@ -247,28 +246,16 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         )
     )
 
-    def cleared_policies(reader: str) -> list[str]:
-        limit = min(cat.readers[reader], cat.agent_clearance)
-        return [_policy(f"{cat.prefix}-read-{t}") for t, lv in cat.tables.items() if lv <= limit]
-
     read_policies = [_policy(f"{cat.prefix}-read-{t}") for t in tables]
     attach, detach = "iam:attachrolepolicy", "iam:detachrolepolicy"
-    within_clearance = z3.Or(
-        [
-            z3.And(_roles(cat, r), _is(policy_arn, *cleared_policies(r)))
-            for r in readers
-            if cleared_policies(r)
-        ]
+    table_access = z3.And(
+        _roles(cat, *readers),
+        _is(policy_arn, *read_policies),
+        role_boundary == reader_boundary,
     )
     checks_approval = z3.And(_is(ACTION, "dynamodb:getitem"), _tables(cat, "approvals"))
     applier_spec = z3.Or(
-        z3.And(_is(ACTION, attach), within_clearance, role_boundary == reader_boundary),
-        z3.And(
-            _is(ACTION, detach),
-            _roles(cat, *readers),
-            _is(policy_arn, *read_policies),
-            role_boundary == reader_boundary,
-        ),
+        z3.And(_is(ACTION, attach, detach), table_access),
         sees_access,
         checks_approval,
         z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
@@ -286,7 +273,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         ),
         z3.And(_is(ACTION, "dynamodb:query"), _tables(cat, "ledger")),
         z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "approvals")),
-        z3.And(_is(ACTION, "lambda:invokefunction"), functions(*readers, "override")),
+        z3.And(_is(ACTION, "lambda:invokefunction"), functions(*readers)),
         z3.And(
             _is(ACTION, "bedrock-agentcore:invokeagentruntime"),
             z3.PrefixOf(
@@ -306,12 +293,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     ]
     reset_spec = z3.Or(
         z3.And(_is(ACTION, attach), z3.Or(starts), role_boundary == reader_boundary),
-        z3.And(
-            _is(ACTION, detach),
-            _roles(cat, *readers),
-            _is(policy_arn, *read_policies),
-            role_boundary == reader_boundary,
-        ),
+        z3.And(_is(ACTION, detach), table_access),
         sees_access,
         z3.And(
             _is(ACTION, "dynamodb:scan", "dynamodb:putitem", "dynamodb:deleteitem"),
@@ -320,29 +302,21 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
         _writes_log(f"/aws/lambda/{cat.prefix}-reset", *table_logs.values()),
     )
-    override_spec = z3.Or(
-        z3.And(
-            _is(ACTION, attach),
-            _roles(cat, *readers),
-            _is(policy_arn, *read_policies),
-            role_boundary == reader_boundary,
-        ),
-        sees_access,
-        checks_approval,
-        z3.And(_is(ACTION, "dynamodb:putitem", "dynamodb:query"), _tables(cat, "ledger")),
-        _writes_log(f"/aws/lambda/{cat.prefix}-override"),
-    )
-    hostile_override = effective([ANY_POLICY], docs[f"{cat.prefix}-override-boundary"])
     hostile_reset = effective([ANY_POLICY], docs[f"{cat.prefix}-reset-boundary"])
     control = effective([ANY_POLICY], docs[f"{cat.prefix}-control-boundary"])
     results += [
         never(
-            "Applier: AWS refuses to let it attach a table's policy to a Lambda below that "
-            "table's level",
-            z3.And(effective([docs["applier"]]), _is(ACTION, attach), z3.Not(within_clearance)),
+            "Applier: AWS lets it attach or detach only the three tables' read policies, and only "
+            "on the three Lambdas",
+            z3.And(
+                effective([docs["applier"]]),
+                z3.PrefixOf(z3.StringVal("iam:"), ACTION),
+                z3.Not(z3.Or(table_access, sees_access)),
+            ),
         ),
         never(
-            "Applier: beyond that it can only revoke, append to the ledger and write its own log",
+            "Applier: beyond that it can only look up approvals, append to the ledger and write "
+            "its own log",
             z3.And(effective([docs["applier"]]), z3.Not(applier_spec)),
         ),
         never(
@@ -354,20 +328,15 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             z3.And(z3.Or(hostile_reset, effective([docs["reset"]])), z3.Not(reset_spec)),
         ),
         never(
-            "Override: no policy, however hostile, lets it do more than give the three Lambdas "
-            "read access to the three tables",
-            z3.And(z3.Or(hostile_override, effective([docs["override"]])), z3.Not(override_spec)),
-        ),
-        never(
             "Web page server: no policy, however hostile, lets it change access itself, call the "
             "applier or read a table",
             z3.And(z3.Or(hostile_web, effective([docs["web"]])), z3.Not(web_spec)),
         ),
         never(
-            "Approvals: no Lambda, nor the agent, applier, override or reset, can write one under "
+            "Approvals: no Lambda, nor the agent, applier or reset, can write one under "
             "any policy, however hostile",
             z3.And(
-                z3.Or(effective([ANY_POLICY], boundary), control, hostile_override, hostile_reset),
+                z3.Or(effective([ANY_POLICY], boundary), control, hostile_reset),
                 _tables(cat, "approvals"),
                 z3.Not(_is(ACTION, "dynamodb:getitem")),
             ),
@@ -398,7 +367,6 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     own_boundary = z3.Or(
         z3.And(_roles(cat, *readers), role_boundary == reader_boundary),
         z3.And(_roles(cat, "agent", "applier"), role_boundary == control_boundary),
-        z3.And(_roles(cat, "override"), role_boundary == override_boundary),
         z3.And(_roles(cat, "reset"), role_boundary == reset_boundary),
         z3.And(_roles(cat, "web"), role_boundary == web_boundary),
     )
@@ -411,7 +379,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             z3.And(
                 z3.PrefixOf(z3.StringVal("iam:"), ACTION),
                 z3.Not(read_only),
-                z3.Not(_roles(cat, *readers, "agent", "applier", "override", "reset", "web")),
+                z3.Not(_roles(cat, *readers, "agent", "applier", "reset", "web")),
             ),
         ),
         never_any(

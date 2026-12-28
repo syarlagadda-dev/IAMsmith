@@ -15,11 +15,11 @@ import os
 import time
 from collections.abc import Callable
 
-from . import access, audit, override
+from . import access, audit
 from .agent import REVIEW
-from .approval import EXCEPTION, PLAN, Approvals
+from .approval import Approvals
 from .catalog import Catalog, load
-from .ledger import Entry, Ledger
+from .ledger import Entry, Ledger, choices
 from .proposal import Proposal
 from .signin import NotSignedIn, SignIn
 
@@ -37,13 +37,12 @@ class Web:
     def __init__(
         self, cat: Catalog, account: str, sign_in: SignIn, iam, ddb, logs,
         run_reader: Callable[[str, str], None], ask_agent: Callable[[str, dict], dict],
-        send_override: Callable[[dict], dict],
     ):  # fmt: skip
         self.cat, self.account, self.iam, self.logs = cat, account, iam, logs
         self.sign_in = sign_in
         self.ledger = Ledger(ddb, cat.ledger_table)
         self.approvals = Approvals(ddb, cat.approvals_table)
-        self.run_reader, self.ask_agent, self.send_override = run_reader, ask_agent, send_override
+        self.run_reader, self.ask_agent = run_reader, ask_agent
 
     def respond(self, method: str, path: str, session: str, body: str) -> tuple[int, dict]:
         routes = {
@@ -52,7 +51,6 @@ class Web:
             ("POST", "/api/review"): self.review,
             ("POST", "/api/chat"): self.chat,
             ("POST", "/api/approve"): self.approve,
-            ("POST", "/api/override"): self.override,
         }
         try:
             who = self.sign_in.check(session)
@@ -75,7 +73,7 @@ class Web:
             "now": int(time.time() * 1000),
             "you": who,
             "access": access.current(self.iam, self.cat),
-            "exceptions": sorted(override.active(entries)),
+            "choices": sorted(choices(entries, self.cat)),
             "round": entries[-1].round if entries else 0,
             "agent": self._lines("agent", reset),
             "lambdas": {r: self._lines(r, since) for r in self.cat.readers},
@@ -107,14 +105,8 @@ class Web:
         The agent gets the plan, not the approval, and never the sign-in token.
         """
         plan = self._fields(body, "proposal")["proposal"]
-        self.approvals.record(PLAN, plan, who)
+        self.approvals.record(plan, who)
         return self._ask({"approved": plan})
-
-    def override(self, who: str, body: str) -> dict:
-        """The person allowed an exception. No agent is involved in those."""
-        statement = self._fields(body, "override")
-        self.approvals.record(EXCEPTION, statement["override"], who)
-        return self.send_override(statement)
 
     # --- helpers -----------------------------------------------------------------------------
 
@@ -153,9 +145,7 @@ class Web:
                  "by": e.approved_by}  # fmt: skip
         if e.status in ("intent", "applied"):
             p = Proposal.from_json(e.proposal)
-            shown |= {"plan": p.id, "added": p.added, "removed": p.removed}
-        if e.status in ("overriding", "override"):
-            shown |= {"access": override.Override.from_json(e.proposal).access}
+            shown |= {"plan": p.id, "added": p.added, "removed": p.removed, "kept": p.keep}
         return shown
 
     @staticmethod
@@ -163,8 +153,6 @@ class Web:
         """An approved change that stopped halfway. Sending the same text again finishes it."""
         if entries and entries[-1].status == "intent":
             return {"proposal": entries[-1].proposal}
-        if entries and entries[-1].status == "overriding":
-            return {"override": entries[-1].proposal}
         return None
 
 
@@ -192,17 +180,10 @@ def handler(event: dict, _context) -> dict:
         )  # fmt: skip
         return json.loads(reply["response"].read())
 
-    def send_override(statement: dict) -> dict:
-        payload = json.dumps(statement).encode()
-        reply = functions.invoke(FunctionName=cat.role("override"), Payload=payload)
-        if "FunctionError" in reply:
-            return {"ok": False, "rule": "failed", "detail": "the exception did not finish"}
-        return json.loads(reply["Payload"].read())
-
     names = ("iam", "dynamodb", "logs")
     sign_in = _sign_in(os.environ["ISSUER"], cat.page_scope)
     web = Web(cat, os.environ["ACCOUNT_ID"], sign_in, *(boto3.client(n) for n in names),
-              run_reader, ask_agent, send_override)  # fmt: skip
+              run_reader, ask_agent)  # fmt: skip
     body = event.get("body") or ""
     if event.get("isBase64Encoded"):
         body = base64.b64decode(body).decode()

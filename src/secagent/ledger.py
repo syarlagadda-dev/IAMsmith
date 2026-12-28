@@ -6,8 +6,6 @@ functions that write here cannot write to, so an auditor can compare the two.
 
 A reset writes "resetting" and "reset" the same way and starts a new round. History is kept.
 Proposals name the entry they follow, so a reset also makes every earlier proposal stale.
-
-An exception to the access chart writes "overriding" and "override", with its own statement.
 """
 
 from __future__ import annotations
@@ -15,11 +13,13 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
 from botocore.exceptions import ClientError
 
-from .proposal import Rejected
+from .catalog import Catalog
+from .proposal import Proposal, Rejected
 
 GENESIS = "0" * 64
 
@@ -29,15 +29,15 @@ class Entry:
     seq: int
     round: int
     at: int  # milliseconds since 1970
-    status: str  # "intent" then "applied", "resetting" then "reset", "overriding" then "override"
-    proposal: str  # for a reset, the starting access; for an exception, its statement
+    status: str  # "intent" then "applied", or "resetting" then "reset"
+    proposal: str  # for a reset, the starting access
     approved_by: str  # empty for a reset
     prev_hash: str
     hash: str = ""
 
     @property
     def unfinished(self) -> bool:
-        return self.status in ("intent", "resetting", "overriding")
+        return self.status in ("intent", "resetting")
 
     @property
     def access(self) -> list[str]:
@@ -45,14 +45,29 @@ class Entry:
         content = json.loads(self.proposal)
         if self.status in ("resetting", "reset"):
             return content
-        if self.status in ("overriding", "override"):
-            return sorted({*content["before"], content["access"]})
         return content["after"]
 
     def digest(self) -> str:
         body = [self.seq, self.round, self.at, self.status, self.proposal, self.approved_by,
                 self.prev_hash]  # fmt: skip
         return hashlib.sha256(json.dumps(body, separators=(",", ":")).encode()).hexdigest()
+
+
+def choices(entries: Iterable[Entry], cat: Catalog) -> set[str]:
+    """Where access differs from the chart because the person approved it, this round.
+
+    Reviews leave these alone. A later plan or a reset ends them.
+    """
+    found: set[str] = set()
+    for e in entries:
+        if e.status == "resetting":
+            found.clear()
+        elif e.status == "applied":
+            p = Proposal.from_json(e.proposal)
+            decided = {*p.added, *p.removed, *p.keep}
+            found -= decided
+            found |= {a for a in decided if (a in p.after) != cat.cleared(a)}
+    return found
 
 
 class Ledger:

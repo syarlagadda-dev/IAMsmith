@@ -65,16 +65,6 @@
       ]
     },
     {
-      "Sid": "PassOnOverride",
-      "Effect": "Allow",
-      "Action": [
-        "lambda:InvokeFunction"
-      ],
-      "Resource": [
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-override"
-      ]
-    },
-    {
       "Sid": "TalkToAgent",
       "Effect": "Allow",
       "Action": [

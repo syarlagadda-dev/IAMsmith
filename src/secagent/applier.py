@@ -1,8 +1,9 @@
 """The only code that can change permissions. No model, no free text, no judgement.
 
 Runs as a Lambda under its own role. It trusts neither the agent nor whoever invoked it:
-it needs a person's approval on record and re-runs every guard rule against live state. If this code
-were wrong, AWS would still refuse to attach a table's policy to a Lambda below its level.
+it needs a person's approval on record and re-runs every guard rule against live state. It does not
+judge the plan: what the person approved goes, on the access chart or not. If this code were wrong,
+AWS would still refuse anything but reading these three tables, for these three Lambdas.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import os
 import time
 
 from . import access
-from .approval import PLAN, Approvals
+from .approval import Approvals
 from .catalog import Catalog, load
 from .ledger import Ledger
 from .proposal import Proposal, Rejected, check
@@ -24,7 +25,7 @@ def apply(
     p = Proposal.from_json(proposal_json)
     canonical = p.to_json()
     approvals = Approvals(ddb, cat.approvals_table)
-    approvals.find(PLAN, canonical)
+    approvals.find(canonical)
 
     ledger = Ledger(ddb, cat.ledger_table)
     last = ledger.last()
@@ -34,15 +35,15 @@ def apply(
         # approved change may be completed; anything else waits.
         if last.proposal != canonical:
             raise Rejected("unfinished_change", f"entry #{last.seq} must be completed first")
-        # The catalog may have been tightened since the approval.
-        if refused := [a for a in p.added if a not in cat.accesses or not cat.cleared(a)]:
-            raise Rejected("above_clearance", str(refused))
+        # The catalog may have changed since the approval.
+        if unknown := [a for a in (*p.added, *p.removed) if a not in cat.accesses]:
+            raise Rejected("unknown_access", str(unknown))
         intent = last
     elif last and last.unfinished:
         raise Rejected("unfinished_change", f"entry #{last.seq} must be completed first")
     else:
         check(cat, p, last.seq if last else 0, live)
-        approval = approvals.find_fresh(PLAN, canonical)
+        approval = approvals.find_fresh(canonical)
         intent = ledger.append(last, "intent", canonical, approval.by)
 
     for item in p.removed:  # tighten before loosening

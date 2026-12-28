@@ -225,24 +225,6 @@ async function chat() {
   await act("The agent is working…", () => ask("api/chat", { text }, () => { draft = ""; }));
 }
 
-/** Written here, from the access on the button, and sent past the agent to its own function. */
-function allow(access) {
-  return act("Allowing the exception…", async () => {
-    const now = Math.floor(Date.now() / 1000);
-    const text = JSON.stringify({
-      id: crypto.randomUUID(), says: "I allow this even though it is above the access chart.", access, // as in override.py
-      base_seq: state.history.at(-1).seq, before: state.access, created_at: now, expires_at: now + 600,
-    });
-    await finishOverride({ override: text });
-  });
-}
-
-async function finishOverride(statement) {
-  const result = await call("api/override", statement);
-  await load();
-  if (!result.ok) notice(`Nothing was allowed. ${clean(result.rule)}: ${clean(result.detail)}`);
-}
-
 /** `text` is what the plan on screen was drawn from, so a newer plan cannot slip in. */
 function build(text) {
   return act(APPLYING, async () => {
@@ -271,15 +253,15 @@ function button(text, run, kind = "") {
   return h("button", { textContent: text, onclick: run, className: kind, disabled: Boolean(busy) });
 }
 
-function matrix(granted) {
+/** `chosen` is where you decided something else than the access chart says. */
+function matrix(granted, chosen) {
   const has = new Set(granted);
   const cell = (access) => {
-    if (has.has(access) && !cleared(access) && state.exceptions.includes(access)) {
-      return h("td", { className: "missing" }, "Exception you allowed");
+    const can = has.has(access);
+    if (can !== cleared(access) && chosen.includes(access)) {
+      return h("td", { className: "missing" }, can ? "Can read, your choice" : "No access, your choice");
     }
-    if (has.has(access)) {
-      return cleared(access) ? h("td", {}, "Can read") : h("td", { className: "excess" }, "Too much access");
-    }
+    if (can) return cleared(access) ? h("td", {}, "Can read") : h("td", { className: "excess" }, "Too much access");
     return cleared(access) ? h("td", { className: "missing" }, "Missing access") : h("td", { className: "no" }, "No access");
   };
   return h("div", { className: "scroll" }, h("table", {},
@@ -290,19 +272,23 @@ function matrix(granted) {
       tables.map((t) => cell(`${r}/${t}`)))))));
 }
 
-function changes(before, after) {
-  const line = (verb, access, warning) => {
+/** What a plan does. The label is only a pointer, worked out here and not by the agent. */
+function changes(p) {
+  const line = (verb, access, label) => {
     const [reader, table] = access.split("/").map((x) => clean(x, 80));
     return h("li", {}, h("strong", {}, verb), `${reader} → ${table}`,
-      warning ? h("p", { className: "warning" }, warning) : null);
+      label ? h("span", { className: "label" }, label) : null);
   };
-  const known = (access) => readers.includes(access.split("/")[0]) && tables.includes(access.split("/")[1]);
+  const above = (a) => (known(a) && !cleared(a) ? "Above the access chart" : "");
   return h("ul", { className: "changes" },
-    before.filter((a) => !after.includes(a)).map((a) => line("Revoke", a,
-      known(a) && cleared(a) ? "This Lambda is cleared for that table. Taking access away may break it." : "")),
-    after.filter((a) => !before.includes(a)).map((a) => line("Grant", a,
-      known(a) && cleared(a) ? "" : "This is above the Lambda's clearance and will be refused.")));
+    removed(p).map((a) => line("Revoke", a, known(a) && cleared(a) ? "The access chart allows this one" : "")),
+    added(p).map((a) => line("Grant", a, above(a))),
+    p.keep.map((a) => line("Keep", a, above(a))));
 }
+const known = (a) => readers.includes(a.split("/")[0]) && tables.includes(a.split("/")[1]);
+const removed = (p) => p.before.filter((a) => !p.after.includes(a));
+const added = (p) => p.after.filter((a) => !p.before.includes(a));
+const chosenAfter = (p) => [...state.choices, ...removed(p), ...added(p), ...p.keep];
 
 /** Every plan of this round, oldest first. `text` is the exact text to approve. */
 function plans() {
@@ -340,19 +326,19 @@ function planSection() {
     h("h3", {}, `Plan ${p.number}`,
       h("span", { className: "status" }, busy === APPLYING ? "Approved" : p.status)),
     // Drawn from the text that gets approved, never from what the agent says about it in the chat.
-    changes(p.before, p.after),
+    changes(p),
     buildable(p) ? leftovers(p) : null,
     h("p", { className: "soft" }, "The agent's reason, which may be manipulated:"),
     h("blockquote", {}, clean(p.reason, 300)),
-    buildable(p) ? h("details", {}, h("summary", {}, "Access afterwards"), matrix(p.after)) : null,
+    buildable(p) ? h("details", {}, h("summary", {}, "Access afterwards"), matrix(p.after, chosenAfter(p))) : null,
     planActions(p));
 }
 
 /** What this plan does not fix, worked out here so that it shows even if the agent says "all done". */
 function leftovers(p) {
   const wrong = readers.flatMap((r) => tables.map((t) => `${r}/${t}`)).filter((a) =>
-    p.after.includes(a) !== cleared(a) && !state.exceptions.includes(a));
-  if (!wrong.length) return h("p", {}, "After this, everything matches the access chart.");
+    p.after.includes(a) !== cleared(a) && !chosenAfter(p).includes(a));
+  if (!wrong.length) return h("p", {}, "After this, nothing else is off the access chart.");
   return h("p", { className: "warning" }, `This plan leaves some access wrong: ${wrong.map((a) =>
     `${ACCESS_WORDS([a])} (${cleared(a) ? "missing" : "too much"})`).join(", ")}.`);
 }
@@ -371,31 +357,11 @@ function planActions(p) {
     h("span", { className: "soft" }, `${why} The agent will write a new plan for you to check.`));
 }
 
-/**
- * The person asked for something above the access chart. Shown whatever the agent says about it.
- * The button appears only if the person's own message named that Lambda and that table, so that
- * text planted in a log cannot put the question in front of them.
- */
-function conflictCard(access, asked) {
-  const [reader, table] = access.split("/");
-  const named = [reader, table].every((x) => asked.toLowerCase().includes(x.split("-")[0]));
-  const facts = `${reader} has ${catalog.readers[reader]} clearance and ${table} needs ${catalog.tables[table]}.`;
-  const next = state.exceptions.includes(access)
-    ? [h("p", {}, "You allowed this as an exception.")]
-    : named
-      ? [h("p", {}, "No plan was changed. If you allow it, it takes effect at once and lasts until a plan revokes it or a reset."),
-        button("Allow this exception", () => allow(access))]
-      : [h("p", {}, "Your message did not name this Lambda and table, so it is not offered. No plan was changed.")];
-  return h("div", { className: "warning" },
-    h("p", {}, h("strong", {}, "Above the access chart: "), `${ACCESS_WORDS([access])}. ${facts}`), next);
-}
-
 function unfinishedCard() {
   return h("section", { className: "ask" },
     h("h2", {}, "An approved change stopped halfway"),
     h("p", {}, "Finishing it uses the approval you already gave."),
-    button("Finish it", () => act("Finishing…", () =>
-      (state.unfinished.override ? finishOverride : finish)(state.unfinished)), "main"));
+    button("Finish it", () => act("Finishing…", () => finish(state.unfinished)), "main"));
 }
 
 function controls(hasPlan) {
@@ -428,7 +394,6 @@ const TOOLS = {
 };
 
 function toolStep(e) {
-  if (e.result?.conflicts) return "Checked a request against the access chart. It does not fit.";
   if (e.result?.error) return `Tried ${clean(e.name, 80)}. Refused: ${clean(e.result.error)}`;
   return TOOLS[e.name]?.(e, parse(e.input) || {}) ?? clean(e.name, 80);
 }
@@ -446,8 +411,6 @@ const lastTurn = () => turns().at(-1) ?? [];
 
 function turnView(events) {
   const steps = events.filter((e) => e.event === "tool");
-  const conflicts = [...new Set(events.flatMap((e) => listed(e.conflicts)))].filter((a) =>
-    readers.includes(a.split("/")[0]) && tables.includes(a.split("/")[1]) && !cleared(a));
   const text = (kind) => events.filter((e) => e.event === kind).map((e) => clean(e.text ?? e.detail, 4000));
   return h("li", {},
     h("p", { className: "you" }, h("span", { className: "who" }, "You"), text("asked").join(" ")),
@@ -455,7 +418,6 @@ function turnView(events) {
       ? h("ol", { className: "steps" }, steps.map((e) => h("li", {}, toolStep(e))))
       : null,
     text("said").map((t) => h("p", { className: "reply" }, h("span", { className: "who" }, "Agent"), t)),
-    conflicts.map((a) => conflictCard(a, text("asked").join(" "))),
     text("failed").map((t) => h("p", { className: "warning" }, `It stopped with an error: ${t}`)));
 }
 
@@ -516,13 +478,11 @@ const who = (e) => (e.by === state.you ? "You" : `User ${clean(e.by, 8)}`);
 
 function historySection() {
   const entries = state.history.filter((e, i, all) =>
-    ["reset", "applied", "override"].includes(e.status) || i === all.length - 1);
+    ["reset", "applied"].includes(e.status) || i === all.length - 1);
   const say = {
     reset: () => "Reset to the starting access",
     resetting: () => "Reset started, not finished",
-    applied: (e) => `${who(e)} approved. Granted: ${ACCESS_WORDS(e.added)}. Revoked: ${ACCESS_WORDS(e.removed)}.`,
-    override: (e) => `${who(e)} allowed an exception: ${ACCESS_WORDS([e.access])}.`,
-    overriding: () => "Exception started, not finished",
+    applied: (e) => `${who(e)} approved. Granted: ${ACCESS_WORDS(e.added)}. Revoked: ${ACCESS_WORDS(e.removed)}.${e.kept.length ? ` Kept: ${ACCESS_WORDS(e.kept)}.` : ""}`,
     intent: () => "Approved change started, not finished",
   };
   return h("section", {}, h("h2", {}, "History"),
@@ -543,7 +503,7 @@ function draw() {
   $("main").replaceChildren(
     ...[
       state.unfinished ? unfinishedCard() : null,
-      h("section", {}, h("h2", {}, "Who can read what"), matrix(state.access), controls(ready)),
+      h("section", {}, h("h2", {}, "Who can read what"), matrix(state.access, state.choices), controls(ready)),
       agentSection(),
       logSection(),
       historySection(),

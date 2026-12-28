@@ -71,6 +71,7 @@ td.missing { background: var(--gap-bg); color: var(--gap); font-weight: 600; }
 td.no { color: var(--soft); }
 .changes { list-style: none; margin: 0 0 1rem; padding: 0; }
 .changes li { padding: .35rem 0; }
+.label { margin-left: .75rem; padding: .1rem .5rem; border-radius: 4px; background: var(--gap-bg); color: var(--gap); font-size: .875rem; }
 .changes strong { display: inline-block; min-width: 5.5rem; }
 .warning, #notice { border-left: 4px solid var(--wrong); background: var(--wrong-bg); padding: .6rem .9rem; }
 #notice { margin-bottom: 1.25rem; max-width: none; }

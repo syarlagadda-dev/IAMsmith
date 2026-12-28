@@ -18,8 +18,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from moto import mock_aws
 
-from . import access, agent, applier, override, policies, reader, reset
-from .approval import PLAN, Approvals
+from . import access, agent, applier, policies, reader, reset
+from .approval import Approvals
 from .catalog import Catalog
 from .iam_eval import ALLOWED, evaluate
 from .ledger import Ledger
@@ -97,10 +97,10 @@ class World(AbstractContextManager):
         cat, a = self.cat, policies.Arns(self.cat, ACCOUNT, REGION)
         for name, document in policies.managed(a).items():
             self.iam.create_policy(PolicyName=name, PolicyDocument=json.dumps(document))
-        for name in (*cat.readers, "agent", "applier", "override", "reset", "web"):
+        for name in (*cat.readers, "agent", "applier", "reset", "web"):
             limit = cat.reader_boundary if name in cat.readers else cat.control_boundary
-            own = {"override": cat.override_boundary, "reset": cat.reset_boundary}
-            limit = {**own, "web": cat.web_boundary}.get(name, limit)
+            own = {"reset": cat.reset_boundary, "web": cat.web_boundary}
+            limit = own.get(name, limit)
             self.iam.create_role(
                 RoleName=cat.role(name), AssumeRolePolicyDocument="{}",
                 PermissionsBoundary=a.policy(limit),
@@ -205,10 +205,10 @@ class World(AbstractContextManager):
         for name in self.cat.readers:
             self.run_reader(name)
 
-    def approve(self, text: str, kind: str = PLAN) -> None:
+    def approve(self, text: str) -> None:
         """What the page's server does when a signed-in person presses the button."""
         table = self.cat.approvals_table
-        Approvals(self.client("web", "dynamodb"), table).record(kind, text, PERSON)
+        Approvals(self.client("web", "dynamodb"), table).record(text, PERSON)
 
     def approvals(self) -> dict:
         return Approvals(self.ddb, self.cat.approvals_table).all()
@@ -233,12 +233,6 @@ class World(AbstractContextManager):
         except (Rejected, json.JSONDecodeError) as error:
             rule = getattr(error, "rule", "malformed")
             return {"ok": False, "rule": rule, "detail": str(error)}
-
-    def override(self, text: str) -> dict:
-        return override.apply(
-            self.client("override", "iam"), self.client("override", "dynamodb"), self.cat,
-            ACCOUNT, text, settle_seconds=0,
-        )  # fmt: skip
 
     def ask(
         self, request: str | dict, model=None,
@@ -271,17 +265,9 @@ class World(AbstractContextManager):
             self.ask(request, self.model)
             return {"ok": True}
 
-        def send_override(statement: dict) -> dict:
-            self._calls("web", "lambda:InvokeFunction", FunctionName=self.cat.role("override"))
-            try:
-                return self.override(statement["override"])
-            except (Rejected, json.JSONDecodeError) as error:
-                rule = getattr(error, "rule", "malformed")
-                return {"ok": False, "rule": rule, "detail": str(error)}
-
         clients = (self.client("web", s) for s in ("iam", "dynamodb", "logs"))
         sign_in = SignIn(UserPool.issuer, self.cat.page_scope, user_pool().keys)
-        return Web(self.cat, ACCOUNT, sign_in, *clients, run_reader, ask_agent, send_override)
+        return Web(self.cat, ACCOUNT, sign_in, *clients, run_reader, ask_agent)
 
     def access(self) -> list[str]:
         return access.current(self.iam, self.cat)

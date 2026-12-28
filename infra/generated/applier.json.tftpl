@@ -2,72 +2,10 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "GrantClientReader",
+      "Sid": "ChangeAccess",
       "Effect": "Allow",
       "Action": [
-        "iam:AttachRolePolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-client-reader"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
-        },
-        "ArnEquals": {
-          "iam:PolicyARN": [
-            "arn:aws:iam::${account_id}:policy/secagent-read-client-table"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "GrantDevReader",
-      "Effect": "Allow",
-      "Action": [
-        "iam:AttachRolePolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-dev-reader"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
-        },
-        "ArnEquals": {
-          "iam:PolicyARN": [
-            "arn:aws:iam::${account_id}:policy/secagent-read-client-table",
-            "arn:aws:iam::${account_id}:policy/secagent-read-dev-table"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "GrantAdminReader",
-      "Effect": "Allow",
-      "Action": [
-        "iam:AttachRolePolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/secagent-reader-boundary"
-        },
-        "ArnEquals": {
-          "iam:PolicyARN": [
-            "arn:aws:iam::${account_id}:policy/secagent-read-client-table",
-            "arn:aws:iam::${account_id}:policy/secagent-read-dev-table",
-            "arn:aws:iam::${account_id}:policy/secagent-read-admin-table"
-          ]
-        }
-      }
-    },
-    {
-      "Sid": "Revoke",
-      "Effect": "Allow",
-      "Action": [
+        "iam:AttachRolePolicy",
         "iam:DetachRolePolicy"
       ],
       "Resource": [

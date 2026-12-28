@@ -1,9 +1,9 @@
 """What a person approved: one record per press of a button, in a table of its own.
 
 Only the page's server can write here, and it does so only for someone who is signed in. The agent
-can neither read nor write the table, so it cannot approve anything. The applier and the override
-function can look a record up but not make one. Each record is named after the exact text that was
-on the screen and says whether that was a plan or an exception, so it fits nothing else.
+can neither read nor write the table, so it cannot approve anything. The applier can look a record
+up but not make one. Each record is named after the exact text of the plan that was on the screen,
+so it fits nothing else.
 
 Records delete themselves after a week. The history keeps who approved what for good.
 """
@@ -16,7 +16,6 @@ from dataclasses import dataclass
 
 from .proposal import Rejected
 
-PLAN, EXCEPTION = "plan", "exception"
 FRESH_SECONDS = 600  # how soon after the press the change has to start
 KEEP_SECONDS = 7 * 86400  # then DynamoDB deletes the record, some time in the next few days
 
@@ -27,8 +26,8 @@ class Approval:
     at: int  # milliseconds since 1970
 
 
-def name(kind: str, text: str) -> str:
-    return hashlib.sha256(f"{kind}\n{text}".encode()).hexdigest()
+def name(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 class Approvals:
@@ -39,22 +38,22 @@ class Approvals:
     def _read(item: dict) -> Approval:
         return Approval(item["by"]["S"], int(item["at"]["N"]))
 
-    def record(self, kind: str, text: str, by: str) -> None:
-        key = {"pk": {"S": "approval"}, "id": {"S": name(kind, text)}}
+    def record(self, text: str, by: str) -> None:
+        key = {"pk": {"S": "approval"}, "id": {"S": name(text)}}
         now = time.time()
         item = {**key, "by": {"S": by}, "at": {"N": str(int(now * 1000))},
                 "expires": {"N": str(int(now) + KEEP_SECONDS)}}  # fmt: skip
         self.ddb.put_item(TableName=self.table, Item=item)
 
-    def find(self, kind: str, text: str) -> Approval:
-        key = {"pk": {"S": "approval"}, "id": {"S": name(kind, text)}}
+    def find(self, text: str) -> Approval:
+        key = {"pk": {"S": "approval"}, "id": {"S": name(text)}}
         found = self.ddb.get_item(TableName=self.table, Key=key, ConsistentRead=True)
         if "Item" not in found:
-            raise Rejected("not_approved", f"nobody approved exactly this {kind}")
+            raise Rejected("not_approved", "nobody approved exactly this plan")
         return self._read(found["Item"])
 
-    def find_fresh(self, kind: str, text: str) -> Approval:
-        approval = self.find(kind, text)
+    def find_fresh(self, text: str) -> Approval:
+        approval = self.find(text)
         if time.time() * 1000 - approval.at > FRESH_SECONDS * 1000:
             raise Rejected("approval_expired", "it was approved too long ago, so approve it again")
         return approval

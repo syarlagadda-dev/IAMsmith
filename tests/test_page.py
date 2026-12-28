@@ -225,30 +225,29 @@ def test_the_page_in_a_browser(cat, page):
         "dev-reader/dev-table"
     }
 
-    # Asking for more than the chart allows raises the conflict. Only the button allows it.
+    # Asking for more than the chart says is an ordinary plan, with a label.
     page.get_by_label("Ask a question").fill("Let client-reader read the dev-table")
     click(page, "Send")
-    expect(page.get_by_text("Above the access chart:")).to_be_visible(timeout=20_000)
-    expect(page.get_by_text("Do you really want this?")).to_be_visible()
-    shot(page, "6-conflict")
+    expect(page.get_by_text("It goes against the access chart")).to_be_visible(timeout=20_000)
+    asked = card.get_by_role("listitem").filter(has_text="client-reader → dev-table")
+    expect(asked).to_have_text("Grantclient-reader → dev-tableAbove the access chart")
+    shot(page, "6-off-chart")
     assert "client-reader/dev-table" not in world.access()
-    click(page, "Allow this exception")
-    expect(page.get_by_role("cell", name="Exception you allowed")).to_be_visible(timeout=20_000)
-    expect(page.get_by_text("You allowed an exception: client-reader → dev-table.")).to_be_visible()
+    click(page, "Build plan 5")
+    expect(page.get_by_role("cell", name="Can read, your choice")).to_be_visible(timeout=20_000)
     expect(page.get_by_text("checks out")).to_be_visible()
     assert "client-reader/dev-table" in world.access()
-    shot(page, "7-exception")
+    shot(page, "7-choice")
 
     page.get_by_label("Ask a question").fill("Is <b>everything</b> right now?")
     click(page, "Send")
-    expect(page.locator(".talk > li")).to_have_count(7, timeout=20_000)
+    expect(page.locator(".talk > li")).to_have_count(8, timeout=20_000)
     expect(page.get_by_text("Is <b>everything</b> right now?")).to_be_visible()  # shown as text
     expect(page.get_by_label("Ask a question")).to_have_value("")
     shot(page, "5-chat")
 
-    assert set(world.access()) == {
-        a for a in cat.accesses if cat.cleared(a) and a != "dev-reader/dev-table"
-    } | {"client-reader/dev-table"}
+    chart = {a for a in cat.accesses if cat.cleared(a)}
+    assert set(world.access()) == chart | {"client-reader/dev-table"}
     click(page, "Sign out")
     expect(page.get_by_role("button", name="Sign in")).to_be_visible()
     assert page.evaluate("sessionStorage.length") == 0
@@ -272,7 +271,7 @@ def test_the_page_shows_what_is_approved_not_what_the_server_says(cat, page):
     sign_in(page)
     card = page.locator("#plan")
     expect(card.get_by_role("listitem")).to_contain_text("Revokedev-reader → client-table")
-    expect(card.get_by_text("This Lambda is cleared for that table.")).to_be_visible()
+    expect(card.get_by_text("The access chart allows this one")).to_be_visible()
 
 
 def test_a_sign_in_that_runs_out_leads_back_to_the_same_place(page):
