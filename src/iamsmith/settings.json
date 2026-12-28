@@ -1,0 +1,7 @@
+{
+  "window_days": 30,
+  "recent_days": 7,
+  "denials_in_a_day": 3,
+  "volume_times_average": 3,
+  "volume_at_least": 20
+}

@@ -1,0 +1,86 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RestoreRows",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:Scan",
+        "dynamodb:PutItem",
+        "dynamodb:DeleteItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-client-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-dev-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-admin-table"
+      ]
+    },
+    {
+      "Sid": "WriteNotes",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:PutItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-state"
+      ]
+    },
+    {
+      "Sid": "WriteOwnLog",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-reset:*"
+      ]
+    },
+    {
+      "Sid": "StartStream",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/client-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/dev-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/admin-table:*"
+      ]
+    },
+    {
+      "Sid": "WritePast",
+      "Effect": "Allow",
+      "Action": [
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/client-table:log-stream:made-up/*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/dev-table:log-stream:made-up/*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/admin-table:log-stream:made-up/*"
+      ]
+    },
+    {
+      "Sid": "SeeThemArrive",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/client-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/dev-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/admin-table:*"
+      ]
+    },
+    {
+      "Sid": "StartCheck",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:InvokeFunction"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector"
+      ]
+    }
+  ]
+}

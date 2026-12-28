@@ -1,5 +1,13 @@
 {
-  "client-reader": ["admin-table", "client-table"],
-  "dev-reader": ["client-table"],
-  "admin-reader": ["admin-table", "client-table"]
+  "allow": {
+    "client-reader": ["admin-table", "client-table"],
+    "dev-reader": ["client-table"],
+    "admin-reader": ["admin-table", "client-table"]
+  },
+  "deny": {
+    "client-table": [],
+    "dev-table": ["client-reader"],
+    "admin-table": ["client-reader", "dev-reader"]
+  },
+  "confirmed": {}
 }

@@ -1,7 +1,7 @@
 import pytest
 
-from secagent import catalog
-from secagent.sim import World
+from iamsmith import catalog
+from iamsmith.sim import World
 
 
 @pytest.fixture

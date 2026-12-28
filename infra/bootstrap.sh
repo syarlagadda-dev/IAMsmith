@@ -4,7 +4,7 @@
 #   git clone https://github.com/syarlagadda-dev/Security-Agent.git
 #   bash Security-Agent/infra/bootstrap.sh
 #
-# It creates, all named secagent-*:
+# It creates, all named iamsmith-*:
 #   - trust between AWS and GitHub Actions, so no access key is ever stored
 #   - a read-only "plan" role for pull requests, and a "deploy" role for main,
 #     both usable only by this one repository
@@ -28,7 +28,7 @@ cd "$(dirname "$0")/bootstrap"
 HERE=$(dirname "$PWD")
 export AWS_DEFAULT_REGION=$REGION AWS_PAGER=""
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
-BUCKET="secagent-tfstate-$ACCOUNT"
+BUCKET="iamsmith-tfstate-$ACCOUNT"
 TAG=(Key=Project,Value=Security-Agent-Project Key=Component,Value=setup) # the same tag as in main.tf
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -88,12 +88,12 @@ for file in *.json; do
 done
 
 echo "3/5 Deployment roles"
-put_role secagent-plan pull_request "" secagent-plan
+put_role iamsmith-plan pull_request "" iamsmith-plan
 # Both must hold: the job runs in the "production" environment, and it runs on main. Nothing reaches
 # main without a merged pull request. A pull request or another branch fails the second test even
 # if it edits the workflow.
-put_role secagent-deploy environment:production \
-  ",\"$ISSUER:ref\":\"refs/heads/main\"" secagent-plan secagent-deploy secagent-deploy-page
+put_role iamsmith-deploy environment:production \
+  ",\"$ISSUER:ref\":\"refs/heads/main\"" iamsmith-plan iamsmith-deploy iamsmith-deploy-page
 
 # AgentCore keeps its agents' identities under this role of its own. Made here, once per account, so
 # that the pipeline needs no right to create roles outside the project.
@@ -112,9 +112,9 @@ aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" --lifecycle-conf
   '{"Rules":[{"ID":"trim-old-state","Status":"Enabled","Filter":{},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}' >/dev/null
 
 echo "5/5 Alert address"
-if ! aws ssm get-parameter --name /secagent/alert-email >/dev/null 2>&1; then
-  read -rp "Email for the 25-cent cost alert: " EMAIL
-  aws ssm put-parameter --type String --name /secagent/alert-email --value "$EMAIL" \
+if ! aws ssm get-parameter --name /iamsmith/alert-email >/dev/null 2>&1; then
+  read -rp "Email for alerts (new findings, and costs over 25 cents): " EMAIL
+  aws ssm put-parameter --type String --name /iamsmith/alert-email --value "$EMAIL" \
     --tags "${TAG[@]}" >/dev/null
 fi
 

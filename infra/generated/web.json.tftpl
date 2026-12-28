@@ -10,9 +10,31 @@
         "iam:GetRole"
       ],
       "Resource": [
-        "arn:aws:iam::${account_id}:role/secagent-client-reader",
-        "arn:aws:iam::${account_id}:role/secagent-dev-reader",
-        "arn:aws:iam::${account_id}:role/secagent-admin-reader"
+        "arn:aws:iam::${account_id}:role/iamsmith-client-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-dev-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-admin-reader"
+      ]
+    },
+    {
+      "Sid": "SeeDenies",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetResourcePolicy"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-client-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-dev-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-admin-table"
+      ]
+    },
+    {
+      "Sid": "ReadNotes",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-state"
       ]
     },
     {
@@ -22,14 +44,10 @@
         "logs:FilterLogEvents"
       ],
       "Resource": [
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-client-reader:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-dev-reader:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-admin-reader:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/client-table:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/dev-table:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/admin-table:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/secagent/agent:*",
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-reset:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/client-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/dev-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/admin-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/agent:*"
       ]
     },
     {
@@ -39,10 +57,11 @@
         "lambda:InvokeFunction"
       ],
       "Resource": [
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-client-reader",
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-dev-reader",
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-admin-reader",
-        "arn:aws:lambda:${region}:${account_id}:function:secagent-reset"
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-client-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-dev-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-admin-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-reset",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector"
       ]
     },
     {
@@ -52,7 +71,7 @@
         "bedrock-agentcore:InvokeAgentRuntime"
       ],
       "Resource": [
-        "arn:aws:bedrock-agentcore:${region}:${account_id}:runtime/secagent_agent-*"
+        "arn:aws:bedrock-agentcore:${region}:${account_id}:runtime/iamsmith_agent-*"
       ]
     },
     {
@@ -62,7 +81,7 @@
         "ssm:GetParameter"
       ],
       "Resource": [
-        "arn:aws:ssm:${region}:${account_id}:parameter/secagent-github/app"
+        "arn:aws:ssm:${region}:${account_id}:parameter/iamsmith-github/app"
       ]
     },
     {
@@ -77,7 +96,7 @@
       "Condition": {
         "StringEquals": {
           "kms:ViaService": "ssm.${region}.amazonaws.com",
-          "kms:EncryptionContext:PARAMETER_ARN": "arn:aws:ssm:${region}:${account_id}:parameter/secagent-github/app"
+          "kms:EncryptionContext:PARAMETER_ARN": "arn:aws:ssm:${region}:${account_id}:parameter/iamsmith-github/app"
         }
       }
     },
@@ -89,7 +108,7 @@
         "logs:PutLogEvents"
       ],
       "Resource": [
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/secagent-web:*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-web:*"
       ]
     }
   ]

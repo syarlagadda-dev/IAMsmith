@@ -15,13 +15,13 @@ bundle() { # folder, packages
   uv pip install --quiet --target "build/$1" --python-version 3.13 \
     --python-platform aarch64-manylinux2014 --only-binary :all: \
     --constraint build/versions.txt "${@:2}"
-  cp -R src/secagent "build/$1/"
+  cp -R src/iamsmith "build/$1/"
   rm -rf "build/$1/bin" "build/$1/.lock"
   find "build/$1" -name __pycache__ -prune -exec rm -rf {} +
   # Not needed in AWS, and they import development-only packages.
-  rm -f "build/$1"/secagent/{sim,evals,demo,prove,cli,local}.py
+  rm -f "build/$1"/iamsmith/{sim,evals,demo,prove,cli,local}.py
 }
 
 bundle lambda "cryptography>=45"
 bundle agent "cryptography>=45" "boto3>=1.45"
-printf 'from secagent.runtime import main\n\nmain()\n' >build/agent/main.py
+printf 'from iamsmith.runtime import main\n\nmain()\n' >build/agent/main.py

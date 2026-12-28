@@ -65,7 +65,7 @@ th, td { text-align: left; padding: .55rem .75rem; border-bottom: 1px solid var(
 tr:last-child > * { border-bottom: 0; }
 thead th, .soft { color: var(--soft); font-weight: 400; }
 tbody th { font-weight: 600; white-space: nowrap; }
-.level { display: block; color: var(--soft); font-size: .875rem; font-weight: 400; }
+.note { display: block; color: var(--soft); font-size: .875rem; font-weight: 400; }
 td.excess { background: var(--wrong-bg); color: var(--wrong); font-weight: 600; }
 td.missing { background: var(--gap-bg); color: var(--gap); font-weight: 600; }
 td.no { color: var(--soft); }
@@ -73,10 +73,17 @@ td.no { color: var(--soft); }
 .changes li { padding: .35rem 0; }
 .label { margin-left: .75rem; padding: .1rem .5rem; border-radius: 4px; background: var(--gap-bg); color: var(--gap); font-size: .875rem; }
 .changes strong { display: inline-block; min-width: 5.5rem; }
+.label.quiet { background: transparent; color: var(--soft); border: 1px solid var(--line); }
+.findings { list-style: none; margin: 0; padding: 0; }
+.findings li { padding: .6rem 0; border-bottom: 1px solid var(--line); }
+.findings .label { margin: 0 .75rem 0 0; }
+.findings p { margin: .25rem 0 0; }
+#findings > .soft { margin-top: .75rem; }
+.question { border-left: 4px solid var(--gap); background: var(--gap-bg); padding: .6rem .9rem; }
 .warning, #notice { border-left: 4px solid var(--wrong); background: var(--wrong-bg); padding: .6rem .9rem; }
 #notice { margin-bottom: 1.25rem; max-width: none; }
 blockquote { margin: 0 0 1rem; padding-left: .9rem; border-left: 3px solid var(--line); overflow-wrap: anywhere; }
-.log details + details { margin-top: 1.5rem; }
+.log details + details { margin-top: 1rem; }
 .log td:last-child { font: .8125rem/1.85 var(--mono); overflow-wrap: anywhere; }
 .log td:not(:last-child), .when { white-space: nowrap; }
 .talk { list-style: none; margin: 0 0 1rem; padding: 0; }

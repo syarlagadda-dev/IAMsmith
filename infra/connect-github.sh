@@ -35,9 +35,9 @@ if "PRIVATE KEY" not in key:
     sys.exit("That file does not hold a private key.")
 print(json.dumps({"client_id": os.environ["CLIENT_ID"].strip(), "private_key": key}))
 PY
-aws ssm put-parameter --name /secagent-github/app --type SecureString --overwrite \
+aws ssm put-parameter --name /iamsmith-github/app --type SecureString --overwrite \
   --value "file://$VALUE" >/dev/null
-aws ssm add-tags-to-resource --resource-type Parameter --resource-id /secagent-github/app \
+aws ssm add-tags-to-resource --resource-type Parameter --resource-id /iamsmith-github/app \
   --tags Key=Project,Value=Security-Agent-Project Key=Component,Value=setup
 rm -f "$FILE"
 echo "Stored, and the file is deleted. Build on the page now opens pull requests."

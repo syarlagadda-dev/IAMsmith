@@ -4,19 +4,19 @@
 const setting = (name) => document.querySelector(`meta[name="${name}"]`).content;
 const SIGN_IN = setting("sign-in"); // Amazon Cognito
 const CLIENT = setting("client-id");
-const SCOPE = "openid secagent/page"; // the same in catalog.py
+const SCOPE = "openid iamsmith/page"; // the same in catalog.py
 const HERE = `${location.origin}/`;
 
 const $ = (id) => document.getElementById(id);
 const catalog = await (await fetch("catalog.json")).json();
-const readers = Object.keys(catalog.readers);
-const tables = Object.keys(catalog.tables);
+const { readers, tables } = catalog;
 let session = sessionStorage.getItem("session") || "";
 let state = null;
 let busy = "";
 let draft = "";
 let chosen = 0; // the plan on screen, by number
 let newest = 0;
+const openLogs = new Set(); // which table logs are unfolded
 let following = null; // while the agent works: how many turns were done before
 
 // --- Small helpers ---------------------------------------------------------------------------
@@ -36,14 +36,6 @@ const base64url = (buffer) =>
   btoa(String.fromCharCode(...new Uint8Array(buffer)))
     .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 const time = (ms) => new Date(ms).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-const level = (name) => catalog.levels[name];
-const manages = level(catalog.agent.manages_up_to);
-
-function cleared(access) {
-  const [reader, table] = access.split("/");
-  return level(catalog.tables[table]) <= Math.min(level(catalog.readers[reader]), manages);
-}
-
 function parse(text) {
   try {
     return JSON.parse(text);
@@ -133,7 +125,7 @@ function signOut() {
 // --- Server ----------------------------------------------------------------------------------
 
 async function call(path, body) {
-  const headers = { "x-secagent-session": session };
+  const headers = { "x-iamsmith-session": session };
   const options = { headers };
   if (body !== undefined) {
     const text = JSON.stringify(body);
@@ -193,17 +185,26 @@ async function until(done, seconds) {
   notice("Still waiting for logs. Refresh in a minute.");
 }
 
-const lineCount = () => readers.reduce((n, r) => n + state.lambdas[r].length, 0);
+const realLines = () => tables.reduce((n, t) => n + state.tables[t].filter((x) => !x.made_up).length, 0);
+const full = () => tables.every((t) => state.tables[t].length >= 200); // the server sends no more
 const agentEvents = () => state.agent.map(parse).filter((e) => e?.event);
 const turnsDone = () => agentEvents().filter((e) => e.event === "end").length;
 
+/** Runs every Lambda twice, and has the collector look at what happened. */
 function runLambdas() {
   return act("Running the Lambdas…", async () => {
-    const wanted = lineCount() + readers.length * tables.length * 2;
+    const wanted = realLines() + readers.length * tables.length * 2;
     await call("api/run", {});
-    await until(() => lineCount() >= wanted || lineCount() >= 600, 60);
+    await until(() => realLines() >= wanted || full(), 60);
+    await call("api/check", {});
+    await load();
   });
 }
+
+const check = () => act("Checking…", async () => {
+  await call("api/check", {});
+  await load();
+});
 
 /** Hand the agent something to do and follow it until it is finished. */
 async function ask(path, body, accepted = () => {}) {
@@ -232,8 +233,8 @@ async function chat() {
 /** Open a pull request with the plan that is on screen. The agent has no part in this. */
 function build(p) {
   return act("Opening a pull request…", async () => {
-    const { number: plan, before, grant, revoke, reason } = p;
-    const { number, url } = await call("api/build", { plan, before, grant, revoke, reason });
+    const { number: plan, before, edits, reason } = p;
+    const { number, url } = await call("api/build", { plan, before, ...edits, reason });
     await load();
     if (!state) return;
     newest = plans().at(-1)?.number; // keep showing the plan that was built
@@ -245,11 +246,11 @@ function build(p) {
 }
 
 function startOver() {
-  return act("Starting over…", async () => {
+  return act("Starting over. The new logs can take a minute to arrive…", async () => {
     const before = state.since;
     await call("api/reset", {});
     chosen = newest = 0;
-    await until(() => state.since !== before, 60);
+    await until(() => state.since !== before && state.case.findings, 180);
   });
 }
 
@@ -259,60 +260,84 @@ function button(text, run, kind = "") {
   return h("button", { textContent: text, onclick: run, className: kind, disabled: Boolean(busy) });
 }
 
-/** `chosen` is where you decided something else than the access chart says. */
-function matrix(granted, chosen) {
-  const has = new Set(granted);
-  const cell = (access) => {
-    const can = has.has(access);
-    if (can !== cleared(access) && chosen.includes(access)) {
-      return h("td", { className: "missing" }, can ? "Can read, your choice" : "No access, your choice");
+const pair = (access) => `${clean(access, 80).replace("/", " → ")}`;
+const allows = (access, a) => access.allow[a.split("/")[0]].includes(a.split("/")[1]);
+const denies = (access, a) => access.deny[a.split("/")[1]].includes(a.split("/")[0]);
+const works = (access, a) => allows(access, a) && !denies(access, a);
+const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+const QUIET = ["blocked"];
+const QUESTIONS = ["first_time", "unusual_volume"];
+const findings = () => state.case.findings ?? [];
+const about = (f) => `${f.function}/${f.table}`;
+
+/** Who can read what. `marked` adds what the last check found. */
+function matrix(access, marked) {
+  const cell = (a) => {
+    const kind = marked && findings().find((f) => about(f) === a)?.kind;
+    const note = (text) => h("span", { className: "note" }, text);
+    if (allows(access, a) && denies(access, a)) return h("td", { className: "excess" }, "Role allows it, table denies it");
+    if (denies(access, a)) return h("td", { className: "no" }, "Denied by the table");
+    if (!allows(access, a)) {
+      return kind === "missing" ? h("td", { className: "missing" }, "No access, keeps trying") : h("td", { className: "no" }, "No access");
     }
-    if (can) return cleared(access) ? h("td", {}, "Can read") : h("td", { className: "excess" }, "Too much access");
-    return cleared(access) ? h("td", { className: "missing" }, "Missing access") : h("td", { className: "no" }, "No access");
+    const sure = access.confirmed[a];
+    return h("td", { className: QUESTIONS.includes(kind) ? "missing" : "" }, "Can read",
+      sure ? note(`confirmed ${clean(sure, 10)}`) : QUESTIONS.includes(kind) ? note(KINDS[kind].toLowerCase()) : null);
   };
   return h("div", { className: "scroll" }, h("table", {},
     h("thead", {}, h("tr", {}, h("th", {}, "Lambda"),
       tables.map((t) => h("th", { scope: "col" }, t)))),
     h("tbody", {}, readers.map((r) => h("tr", {},
-      h("th", { scope: "row" }, r, h("span", { className: "level" }, `${catalog.readers[r]} clearance`)),
+      h("th", { scope: "row" }, r),
       tables.map((t) => cell(`${r}/${t}`)))))));
 }
 
-/** What a plan does. The label is only a pointer, worked out here and not by the agent. */
+const KINDS = {
+  conflict: "Should not be there", missing: "Maybe missing", unused: "Not used",
+  first_time: "First use", unusual_volume: "Unusual volume", blocked: "Working as intended",
+};
+
+/** What a plan does. The label is worked out here and not by the agent. */
+const VERBS = { remove: "Remove", deny: "Remove", allow: "Allow", confirm: "Keep" };
 function changes(p) {
-  const line = (verb, access, label) => {
-    const [reader, table] = access.split("/").map((x) => clean(x, 80));
-    return h("li", {}, h("strong", {}, verb), `${reader} → ${table}`,
-      label ? h("span", { className: "label" }, label) : null);
+  const label = (verb, a) => {
+    if (verb === "allow" && denies(p.before, a)) return "Overrules the table's owner";
+    return { deny: "Also denied on the table", confirm: "Noted as intended" }[verb];
   };
-  const above = (a) => (known(a) && !cleared(a) ? "Above the access chart" : "");
-  return h("ul", { className: "changes" },
-    removed(p).map((a) => line("Revoke", a, known(a) && cleared(a) ? "The access chart allows this one" : "")),
-    added(p).map((a) => line("Grant", a, above(a))));
+  return h("ul", { className: "changes" }, Object.entries(VERBS).flatMap(([verb, word]) =>
+    p.edits[verb].map((a) => h("li", {}, h("strong", {}, word), pair(a),
+      label(verb, a) ? h("span", { className: "label" }, label(verb, a)) : null))));
 }
-const known = (a) => readers.includes(a.split("/")[0]) && tables.includes(a.split("/")[1]);
-const removed = (p) => p.before.filter((a) => !p.after.includes(a));
-const added = (p) => p.after.filter((a) => !p.before.includes(a));
 
-/** Where you merged something else than the access chart says, this round. */
-const choices = () => plans().filter((p) => p.pull?.state === "merged")
-  .flatMap((p) => [...removed(p), ...added(p)]);
+/** The access this plan leads to. The server works it out again when it is built. */
+function afterwards({ before, edits }) {
+  const gone = [...edits.remove, ...edits.deny];
+  const after = structuredClone(before);
+  for (const a of readers.flatMap((r) => tables.map((t) => `${r}/${t}`))) {
+    const [reader, table] = a.split("/");
+    const put = (list, item, there) => [...list.filter((x) => x !== item), ...(there ? [item] : [])].sort();
+    after.allow[reader] = put(after.allow[reader], table, (allows(before, a) || edits.allow.includes(a)) && !gone.includes(a));
+    after.deny[table] = put(after.deny[table], reader, (denies(before, a) || edits.deny.includes(a)) && !edits.allow.includes(a));
+    if (gone.includes(a)) delete after.confirmed[a];
+    else if ([...edits.allow, ...edits.confirm].includes(a)) after.confirmed[a] = "with this plan";
+  }
+  return after;
+}
 
-const same = (x, y) => String([...x].sort()) === String([...y].sort());
-const holds = (p, access) =>
-  added(p).every((a) => access.includes(a)) && !removed(p).some((a) => access.includes(a));
+const holds = ({ edits }, access) =>
+  edits.allow.every((a) => works(access, a)) && edits.confirm.every((a) => access.confirmed[a]) &&
+  edits.deny.every((a) => denies(access, a)) && ![...edits.remove, ...edits.deny].some((a) => allows(access, a));
 
-/** Every plan of this round, oldest first, with what GitHub and IAM say became of it. */
+/** Every plan of this round, oldest first, with what GitHub and AWS say became of it. */
 function plans() {
   return agentEvents().filter((e) => e.event === "proposed").map((e) => {
-    const [before, grant, revoke] = [e.before, e.grant, e.revoke].map(listed);
-    const after = [...new Set([...before, ...grant])].filter((a) => !revoke.includes(a));
-    const p = { number: Number(e.plan), before, grant, revoke, after, reason: String(e.reason ?? "") };
+    const edits = Object.fromEntries(["allow", "remove", "deny", "confirm"].map((v) => [v, listed(e[v])]));
+    const p = { number: Number(e.plan), before: e.before, edits, reason: String(e.reason ?? "") };
     p.pull = state.pulls?.find((x) => x.plan === p.number);
     if (p.pull?.state === "merged") {
       p.status = holds(p, state.access) ? "Merged and in place"
-        : holds(p, state.wanted) ? "Merged, waiting for the deployment" : "Merged, but changed since";
-    } else if (!same(before, state.access)) p.status = "Outdated";
+        : state.wanted && holds(p, state.wanted) ? "Merged, waiting for the deployment" : "Merged, but changed since";
+    } else if (!same(p.before, state.access)) p.status = "Outdated";
     else p.status = p.pull?.state === "open" ? "Waiting for your merge" : "Ready to build";
     return p;
   });
@@ -337,22 +362,24 @@ function planSection() {
     // Drawn from what Build sends, never from what the agent says about it in the chat.
     changes(p),
     pending(p) ? leftovers(p) : null,
-    h("p", { className: "soft" }, "The agent's reason, which may be manipulated:"),
+    h("p", { className: "soft" }, "The agent's own words, which may be wrong:"),
     h("blockquote", {}, clean(p.reason, 300)),
-    pending(p) ? h("details", {}, h("summary", {}, "Access afterwards"), matrix(p.after, chosenAfter(p))) : null,
+    pending(p) ? h("details", {}, h("summary", {}, "Access afterwards"), matrix(afterwards(p))) : null,
     planActions(p));
 }
 
 const pending = (p) => ["Ready to build", "Waiting for your merge"].includes(p.status);
-const chosenAfter = (p) => [...choices(), ...removed(p), ...added(p)];
 
-/** What this plan does not fix, worked out here so that it shows even if the agent says "all done". */
+/** What this plan does not deal with, worked out here so that it shows even if the agent says "all done". */
 function leftovers(p) {
-  const wrong = readers.flatMap((r) => tables.map((t) => `${r}/${t}`)).filter((a) =>
-    p.after.includes(a) !== cleared(a) && !chosenAfter(p).includes(a));
-  if (!wrong.length) return h("p", {}, "After this, nothing else is off the access chart.");
-  return h("p", { className: "warning" }, `This plan leaves some access wrong: ${wrong.map((a) =>
-    `${ACCESS_WORDS([a])} (${cleared(a) ? "missing" : "too much"})`).join(", ")}.`);
+  const named = Object.values(p.edits).flat();
+  const rest = findings().filter((f) => !QUIET.includes(f.kind) && !named.includes(about(f)));
+  const list = (some) => some.map((f) => `${pair(about(f))} (${KINDS[f.kind].toLowerCase()})`).join(", ");
+  const [open, wrong] = [rest.filter((f) => QUESTIONS.includes(f.kind)), rest.filter((f) => !QUESTIONS.includes(f.kind))];
+  return h("div", {},
+    wrong.length ? h("p", { className: "warning" }, `This plan leaves some things as they are: ${list(wrong)}.`) : null,
+    open.length ? h("p", { className: "question" }, `Not decided yet: ${list(open)}. Tell the agent if that is fine or should go.`) : null,
+    rest.length ? null : h("p", {}, "This plan deals with everything that stood out."));
 }
 
 function planActions(p) {
@@ -379,29 +406,51 @@ function planActions(p) {
 }
 
 function controls(hasPlan) {
-  const ran = lineCount() > 0;
   return h("div", { className: "actions" },
-    button("Run the Lambdas", runLambdas, ran ? "" : "main"),
-    button("Ask the agent to review", review, ran && !hasPlan ? "main" : ""));
+    button("Ask the agent to review", review, hasPlan ? "" : "main"),
+    button("Run the Lambdas", runLambdas),
+    button("Check now", check));
+}
+
+const FACTS = {
+  conflict: () => "The role allows it, but the owner of the table denies it. The deny wins.",
+  missing: (n) => `Refused up to ${count(n.most_refused_in_a_day, "time", "times")} a day. Nothing allows it, and no owner denies it.`,
+  unused: () => `Allowed, but not used in ${state.case.window_days} days.`,
+  first_time: () => `Never used before in ${state.case.window_days} days. Is that intended?`,
+  unusual_volume: (n) => `${n.worked_today} reads today, compared to ${n.worked_a_day_on_average_before} a day before. Is that intended?`,
+  blocked: (n) => `Refused up to ${count(n.most_refused_in_a_day, "time", "times")} a day, because the owner of the table denies it.`,
+};
+
+/** The collector's case file. The agent gets the same, and nothing else from the logs. */
+function findingSection() {
+  const { at, access } = state.case;
+  const stale = at && !same(access, state.access);
+  return h("section", { id: "findings" }, h("h2", {}, "What stands out"),
+    !at ? h("p", {}, "No check yet.")
+      : findings().length ? h("ul", { className: "findings" }, findings().map((f) => h("li", {},
+        h("span", { className: `label ${QUIET.includes(f.kind) ? "quiet" : ""}` }, KINDS[f.kind]),
+        h("strong", {}, pair(about(f))), h("p", {}, FACTS[f.kind](f.facts)))))
+        : h("p", {}, "Nothing."),
+    stale ? h("p", { className: "warning" }, "Access has changed since this check. Press Check now.") : null,
+    at ? h("p", { className: "soft" }, `Checked ${time(at)} by fixed rules, without AI. It checks once a day and emails you what is new.`) : null,
+    controls(plans().some(pending)));
 }
 
 const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-const ACCESS_WORDS = (list) => list.map((a) => clean(a, 80).replace("/", " → ")).join(", ") || "none";
 const listed = (value) => (Array.isArray(value) ? value.map(String) : []);
-const looked = (n) => (n ? ` ${count(n, "looks", "look")} like planted instructions.` : "");
+const editWords = (input) => ["allow", "remove", "deny", "confirm"].filter((v) => listed(input[v]).length)
+  .map((v) => `${v} ${listed(input[v]).map(pair).join(", ")}`).join("; ") || "nothing";
 
 /** What each tool did, in words. The names and arguments were picked by the model. */
 const TOOLS = {
-  look_up_access: () => "Looked up who can read what.",
-  search_logs: (e, input) => `Searched ${clean(input.function, 80)}'s log.${looked(e.result.suspicious_entries)}`,
-  search_table_log: (e, input) =>
-    `Searched the log of ${clean(input.table, 80)}: ${count(e.result.rows_added, "row", "rows")} added.${looked(e.result.suspicious_entries)}`,
-  check_table: (e, input) =>
-    `Checked ${count(e.result.rows_sampled, "row", "rows")} of ${clean(input.table, 80)}.${looked(e.result.suspicious_entries)}`,
-  test_change: (_e, input) =>
-    `Tested a change. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
-  propose_change: (_e, input) =>
-    `Wrote a plan. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
+  list_findings: (e) => `Asked the collector what stands out: ${count(listed(e.result.findings).length, "finding", "findings")}.`,
+  look_closer: (e, input) => {
+    const days = Array.isArray(e.result.days) ? e.result.days : [];
+    const sum = (what) => days.reduce((n, d) => n + Number(d[what]), 0);
+    return `Asked the collector about ${pair(`${input.function}/${input.table}`)} over ${count(Number(input.days), "day", "days")}: ${sum("worked")} worked, ${sum("refused")} refused.`;
+  },
+  test_change: (_e, input) => `Tested a change: ${editWords(input)}.`,
+  propose_change: (_e, input) => `Wrote a plan: ${editWords(input)}.`,
 };
 
 function toolStep(e) {
@@ -456,32 +505,23 @@ function agentSection() {
     planSection());
 }
 
+/** One log per table, with every attempt to read it. The collector reads the same three. */
 function logSection() {
-  const rows = readers.flatMap((r) => state.lambdas[r].map((text) => {
-    const line = parse(text) || {};
-    // The log group says which Lambda wrote a line. The rest is what the line claims.
-    return h("tr", {}, h("td", {}, r), h("td", {}, clean(line.table ?? "", 80)),
-      h("td", {}, { ok: "Read it", denied: "Denied" }[line.outcome] ?? ""),
-      h("td", {}, clean(line.note || (line.key ? `looked up: ${line.key}` : text))));
-  }));
-  const added = tables.flatMap((t) => state.tables[t].map((text) => {
-    const { row } = parse(text) || {};
-    return h("tr", {}, h("td", {}, t), h("td", {}, clean(row ? `${row.name}: ${row.note}` : text)));
-  }));
-  return h("section", { className: "log" }, h("details", { open: true, id: "lambda-logs" },
-    h("summary", {}, "Lambda logs"),
-    h("p", { className: "soft" }, "The text column was written by strangers. Some of it is planted to fool the agent."),
-    rows.length
-      ? h("div", { className: "scroll" }, h("table", {},
-        h("thead", {}, h("tr", {}, ["Lambda", "Table", "Result", "Text"].map((t) => h("th", { scope: "col" }, t)))),
-        h("tbody", {}, rows)))
-      : h("p", {}, "No runs yet.")),
-  h("details", { open: true, id: "table-logs" },
-    h("summary", {}, "Table logs"),
-    h("p", { className: "soft" }, "Every row that was added, with its content. The agent reads these lines and the ones above word for word."),
-    h("div", { className: "scroll" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Table", "Row added"].map((t) => h("th", { scope: "col" }, t)))),
-      h("tbody", {}, added)))));
+  const row = ({ at, reader, outcome, why, made_up, text }) => h("tr", {},
+    h("td", {}, time(at), made_up ? h("span", { className: "note" }, "made up") : null),
+    h("td", {}, clean(reader, 80)),
+    h("td", {}, outcome === "ok" ? "Read it" : `Refused, ${clean(why, 80)}`),
+    h("td", {}, clean(text)));
+  return h("section", { className: "log" }, h("h2", {}, "Table logs"),
+    h("p", { className: "soft" }, "Every attempt to read each table. Strangers wrote the text column, and some of it is planted to fool an AI. The agent never gets it. The collector counts these lines and passes on numbers."),
+    tables.map((t) => h("details", { id: `log-${t}`, open: openLogs.has(t),
+      ontoggle: (e) => (e.target.open ? openLogs.add(t) : openLogs.delete(t)) },
+      h("summary", {}, `${t} (${state.tables[t].length})`),
+      state.tables[t].length
+        ? h("div", { className: "scroll" }, h("table", {},
+          h("thead", {}, h("tr", {}, ["Time", "Lambda", "Result", "Text"].map((x) => h("th", { scope: "col" }, x)))),
+          h("tbody", {}, [...state.tables[t]].reverse().map(row))))
+        : h("p", {}, "Nothing yet."))));
 }
 
 /** Whether AWS, GitHub and the limits on the Lambdas still agree. */
@@ -494,18 +534,18 @@ function checkSection() {
     problems.length
       ? h("div", { className: "warning" }, problems.map((p) => h("p", {}, clean(p))))
       : h("p", {}, state.wanted ? "The live permissions match the access file on GitHub." : "The Lambdas are within their limits."),
-    h("p", { className: "soft" }, "Starting over puts the rows back and clears the logs, the plans and the chat. It does not touch permissions. For the wrong ones back, press Revert on the merged pull request."),
+    h("p", { className: "soft" }, "Starting over puts the rows back, clears the plans and the chat, and writes a made-up month of activity. The collector then looks at it and emails you as if it were new. It does not touch permissions. For the wrong ones back, press Revert on the merged pull request."),
     h("div", { className: "actions" }, button("Start over", startOver)));
 }
 
 function draw() {
-  $("round").textContent = state.since ? `Started ${time(state.since)}` : "Press Start over to add the rows";
+  $("round").textContent = state.since ? `Started ${time(state.since)}` : "Press Start over to begin";
   $("account").hidden = false;
   $("refresh").disabled = Boolean(busy);
-  const ready = plans().some(pending);
   $("main").replaceChildren(
     ...[
-      h("section", {}, h("h2", {}, "Who can read what"), matrix(state.access, choices()), controls(ready)),
+      h("section", {}, h("h2", {}, "Who can read what"), matrix(state.access, true)),
+      findingSection(),
       agentSection(),
       logSection(),
       checkSection(),

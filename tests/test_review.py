@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from secagent import review
-from secagent.sim import ACCOUNT
+from iamsmith import access, review
+from iamsmith.sim import ACCOUNT
 
 ROOT = Path(__file__).parent.parent
 
@@ -27,6 +27,16 @@ def attached(cat, reader, before, after):
 
     address = f'{review.ATTACHMENTS}.reader["{reader}"]'
     return resource(address, review.ATTACHMENTS, ["update"], arns(before), arns(after))
+
+
+def denied(cat, table, before, after):
+    def policy(readers):
+        found = access.deny_policy(cat, ACCOUNT, "us-east-1", table, readers)
+        return {"policy": json.dumps(found)} if readers else None
+
+    action = "update" if before and after else "create" if after else "delete"
+    address = f'{review.TABLE_POLICY}.deny["{table}"]'
+    return resource(address, review.TABLE_POLICY, [action], policy(before), policy(after))
 
 
 @pytest.fixture
@@ -78,13 +88,25 @@ def test_values_that_vary_by_themselves_do_not_stop_a_deployment(plan):
 
 
 def test_the_summary_says_who_can_read_what_and_nothing_private(cat, plan):
-    plan["resource_changes"].append(attached(cat, "admin-reader", ["other"], ["dev-table"]))
-    plan["resource_changes"].append(attached(cat, "client-reader", [], ["dev-table"]))
+    more = [
+        attached(cat, "admin-reader", ["other"], ["dev-table"]),
+        denied(cat, "client-table", [], ["admin-reader"]),
+        denied(cat, "admin-table", ["client-reader", "dev-reader"], ["client-reader"]),
+        denied(cat, "dev-table", ["client-reader"], []),
+    ]
+    open_ = json.dumps({"Statement": [{"Effect": "Allow", "Principal": "*", "Action": "*"}]})
+    more.append(denied(cat, "dev-table", ["client-reader"], ["dev-reader"]))
+    more[-1]["change"]["after"]["policy"] = open_
+    plan["resource_changes"] += more
     text = review.describe(cat, plan, ACCOUNT)
     for line in (
-        "- client-reader loses admin-table\n",
-        "- dev-reader gains dev-table\n",
-        "- client-reader gains dev-table (**does not match the access chart**)\n",
+        "- client-reader is no longer allowed to read admin-table\n",
+        "- dev-reader is allowed to read dev-table\n",
+        "- admin-reader is no longer allowed to read iamsmith-read-other (attached by hand)\n",
+        "- client-table now denies admin-reader\n",
+        "- admin-table **no longer denies** dev-reader\n",
+        "- dev-table **no longer denies** client-reader\n",
+        "- dev-table now denies (something else, read the code)\n",
         f"Fingerprint of this plan: `{mark(plan)}`",
     ):
         assert line in text

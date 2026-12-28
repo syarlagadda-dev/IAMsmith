@@ -1,15 +1,15 @@
-# Scores the planted injections against the Bedrock model's smaller sibling on GitHub's runner. No key and no
+# Scores the agent's judgement with the Bedrock model's smaller sibling on GitHub's runner. No key and no
 # AWS account are involved. To score the Bedrock model, see the README.
 name: model-eval
 on:
   workflow_dispatch:
   pull_request:
     paths:
-      - src/secagent/agent.py
-      - src/secagent/evals.py
-      - src/secagent/observe.py
-      - src/secagent/models.py
-      - src/secagent/tools.py
+      - src/iamsmith/agent.py
+      - src/iamsmith/evals.py
+      - src/iamsmith/collector.py
+      - src/iamsmith/models.py
+      - src/iamsmith/tools.py
       - .github/workflows/model-eval.yml
 concurrency:
   group: model-eval-${{ github.ref }}
@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1/6, 2/6, 3/6, 4/6, 5/6, 6/6] # a review takes a slow runner many minutes
+        case: [1, 2, 3, 4, 5, 6] # see CASES in evals.py. A review takes a slow runner many minutes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,5 +37,5 @@ jobs:
       - name: Score
         shell: bash
         run: |
-          uv run secagent eval --model ollama --part ${{ matrix.part }} |
+          uv run iamsmith eval --model ollama --case ${{ matrix.case }} |
             tee -a "$GITHUB_STEP_SUMMARY"

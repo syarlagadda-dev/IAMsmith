@@ -9,7 +9,7 @@ set -euo pipefail
 
 export AWS_DEFAULT_REGION=us-east-1 AWS_PAGER=""
 POOL=$(aws cognito-idp list-user-pools --max-results 60 \
-  --query "UserPools[?Name=='secagent'].Id" --output text)
+  --query "UserPools[?Name=='iamsmith'].Id" --output text)
 if [[ -z $POOL ]]; then
   echo "There is no user pool yet. Run the deploy workflow first." >&2
   exit 1

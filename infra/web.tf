@@ -8,7 +8,7 @@ locals {
   site_files = {
     "app.js"       = { source = "${path.module}/../site/app.js", type = "text/javascript" }
     "style.css"    = { source = "${path.module}/../site/style.css", type = "text/css" }
-    "catalog.json" = { source = "${path.module}/../src/secagent/catalog.json", type = "application/json" }
+    "catalog.json" = { source = "${path.module}/../src/iamsmith/catalog.json", type = "application/json" }
   }
   cloudfront_managed = {
     no_caching       = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # CachingDisabled
@@ -23,7 +23,7 @@ resource "aws_iam_role" "web" {
   name                 = "${local.prefix}-web"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
   permissions_boundary = "${local.policy_arn}-web-boundary"
-  tags                 = local.function_tags["web"]
+  tags                 = { Component = "web" }
 }
 
 resource "aws_iam_role_policy" "web" {

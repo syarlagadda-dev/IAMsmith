@@ -43,7 +43,7 @@ resource "aws_cognito_user_pool" "page" {
 resource "aws_cognito_resource_server" "page" {
   user_pool_id = aws_cognito_user_pool.page.id
   identifier   = local.prefix
-  name         = "Security Agent page"
+  name         = "IAMsmith page"
 
   scope {
     scope_name        = "page"
