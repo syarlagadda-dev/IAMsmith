@@ -9,7 +9,7 @@ import pytest
 from iamsmith import access, reader, scenario
 from iamsmith.access import Access
 from iamsmith.collector import DAY, SETTINGS, Activity, Question, findings, load_note
-from iamsmith.sim import ACCOUNT, World, committed
+from iamsmith.sim import ACCOUNT, World, starting
 
 FIND = {"ask": "findings"}
 CHECK = {"ask": "check"}
@@ -84,8 +84,8 @@ def test_the_made_up_logs_fit_what_aws_accepts(cat):
         assert all(day[-1]["timestamp"] - day[0]["timestamp"] < DAY for day in days)
 
 
-def test_the_made_up_denials_match_the_access_file(cat):
-    start = committed(cat)
+def test_the_made_up_denials_match_the_starting_access(cat):
+    start = starting(cat)
     for table in cat.tables:
         for day in scenario.log_lines(cat, table, 10 * DAY, True):
             for line in (json.loads(e["message"]) for e in day):
@@ -238,6 +238,20 @@ def test_no_email_before_the_first_start_over(cat, world):
     sent = len(world.emails)
     assert world.collect(CHECK, "web") == {"new": 0, "known": 0}
     assert len(world.emails) == sent
+
+
+def test_two_first_runs_at_once_both_get_into_the_log(cat, world, monkeypatch):
+    """The page starts every Lambda twice, so both may find that their log stream is missing."""
+    create = world.logs.create_log_stream
+
+    def beaten_to_it(**where):
+        create(**where)
+        create(**where)
+
+    monkeypatch.setattr(world.logs, "create_log_stream", beaten_to_it)
+    reader.write(world.logs, cat, "dev-reader", "dev-table", "{}")
+    where = {"logGroupName": cat.log_group("dev-table"), "logStreamNames": ["dev-reader"]}
+    assert len(world.logs.filter_log_events(**where)["events"]) == 1
 
 
 def test_today_is_a_date():

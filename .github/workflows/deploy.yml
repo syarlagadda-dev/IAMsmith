@@ -1,7 +1,8 @@
 # Pull requests show the Terraform plan. Merging one is the approval: the deployment then plans
 # again, and applies only if that gives the same plan as the one that was reviewed.
 # GitHub signs in to AWS with a short-lived token, so there are no stored credentials.
-# Everything but "scope" is skipped until infra/bootstrap.sh has run and AWS_ACCOUNT_ID is set.
+# Everything but "scope" is skipped until infra/bootstrap.sh has run and AWS_ACCOUNT_ID is set,
+# both as a secret and as a variable.
 name: deploy
 on:
   pull_request:
@@ -18,7 +19,9 @@ permissions:
 
 env:
   AWS_REGION: us-east-1
-  STATE: -backend-config=bucket=iamsmith-tfstate-${{ vars.AWS_ACCOUNT_ID }}
+  # The secret and the variable hold the same number. GitHub hides secrets in the public logs, but
+  # only a variable can switch jobs on.
+  STATE: -backend-config=bucket=iamsmith-tfstate-${{ secrets.AWS_ACCOUNT_ID }}
   GH_TOKEN: ${{ github.token }}
 
 jobs:
@@ -81,7 +84,7 @@ jobs:
         with:
           aws-region: us-east-1
           mask-aws-account-id: true
-          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/iamsmith-plan
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/iamsmith-plan
       - run: scripts/plan.sh -lock=false
       - run: gh pr comment "$PULL" --edit-last --create-if-none --body-file build/review.md
         env:
@@ -113,7 +116,7 @@ jobs:
         with:
           aws-region: us-east-1
           mask-aws-account-id: true
-          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/iamsmith-deploy
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/iamsmith-deploy
       - run: scripts/plan.sh
       - run: scripts/same-plan.sh
         env:

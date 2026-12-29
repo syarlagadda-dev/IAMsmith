@@ -1,7 +1,7 @@
 # Signing in to the page: an Amazon Cognito user pool, used through OpenID Connect.
 #
 # Invite only. Nobody can register themselves, and Terraform adds nobody either: you add people from
-# CloudShell with add-user.sh, so no email address appears in this public repository or its logs.
+# your terminal with add-user.sh, so no email address appears in this public repository or its logs.
 # Whoever signs in is trusted to open pull requests, so this is the front door to everything.
 
 resource "aws_cognito_user_pool" "page" {

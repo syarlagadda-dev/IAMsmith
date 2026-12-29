@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One-time setup, run by you in AWS CloudShell (us-east-1). Safe to run again.
+# One-time setup, run by you in a terminal that is signed in to AWS. Safe to
+# run again. The README says how to sign in.
 #
 #   git clone https://github.com/syarlagadda-dev/IAMsmith.git
 #   bash IAMsmith/infra/bootstrap.sh
@@ -120,14 +121,16 @@ fi
 
 cat <<TEXT
 
-Done. Next, two settings in GitHub under
+Done. Next, three settings in GitHub under
 https://github.com/syarlagadda-dev/IAMsmith/settings
 
   1. Environments > "production" (create it if it is not there)
        Required reviewers: none, because merging a pull request is the approval.
        Deployment branches: selected branches, "main".
-  2. Secrets and variables > Actions > Variables > New repository variable
-       AWS_ACCOUNT_ID = $ACCOUNT      (this switches deployments on, so do it second)
+  2. Secrets and variables > Actions > Secrets > New repository secret
+       AWS_ACCOUNT_ID = $ACCOUNT      (hides the number in the public logs)
+  3. The same place > Variables > New repository variable
+       AWS_ACCOUNT_ID = $ACCOUNT      (this switches deployments on, so do it last)
 
 The next pull request then shows a real plan, and merging it deploys. After that, come back here:
 

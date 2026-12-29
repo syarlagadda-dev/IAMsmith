@@ -185,6 +185,7 @@
         "cognito-idp:DescribeUserPool",
         "cognito-idp:GetUserPoolMfaConfig",
         "cognito-idp:DescribeUserPoolClient",
+        "cognito-idp:ListUserPoolClients",
         "cognito-idp:DescribeResourceServer",
         "cognito-idp:DescribeManagedLoginBranding*",
         "cognito-idp:ListTagsForResource"

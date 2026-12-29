@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Invite someone to the page, run by you in AWS CloudShell (us-east-1) after the first deployment.
+# Invite someone to the page, run by you in a terminal that is signed in to AWS, after the
+# first deployment.
 #
 #   bash IAMsmith/infra/add-user.sh
 #

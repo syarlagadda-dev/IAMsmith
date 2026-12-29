@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from moto import mock_aws
 
-from . import access, agent, finder, policies, reader, reset
+from . import access, agent, finder, policies, reader, reset, scenario
 from .access import Access
 from .catalog import Catalog
 from .change import Change
@@ -41,15 +41,16 @@ PERSON = "11111111-2222-3333-4444-555555555555"  # the one invited user, as Cogn
 MOCK = {"core": {"passthrough": {"urls": [r"https://bedrock-runtime\..*"], "services": []}}}
 
 
-def committed(cat: Catalog) -> Access:
-    """The access file in this repository."""
-    return access.read_file(cat, (Path(__file__).parents[2] / cat.access_file).read_text())
+def starting(cat: Catalog) -> Access:
+    return access.parse(cat, scenario.START)
 
 
-def this_repository() -> dict[str, str]:
+def this_repository(cat: Catalog) -> dict[str, str]:
+    """The Terraform code here, with the access file the experiment begins with."""
     root = Path(__file__).parents[2]
     files = [p for g in ("infra/*.tf", "infra/*.json", "src/iamsmith/*.json") for p in root.glob(g)]
-    return {p.relative_to(root).as_posix(): p.read_text() for p in files}
+    code = {p.relative_to(root).as_posix(): p.read_text() for p in files}
+    return code | {cat.access_file: access.write_file(cat, starting(cat))}
 
 
 def write_log(logs, group: str, message: str) -> None:
@@ -191,9 +192,9 @@ class World(AbstractContextManager):
     def __init__(
         self, cat: Catalog, planted: bool = False, model=None, start: Access | None = None
     ):  # fmt: skip
-        self.start, self.emails, self.confirmed = start or committed(cat), [], {}
+        self.start, self.emails, self.confirmed = start or starting(cat), [], {}
         self.cat, self.planted, self.model = cat, planted, model
-        self.code = {cat.repositories[0]: this_repository()}  # what the repo finder downloads
+        self.code = {cat.repositories[0]: this_repository(cat)}  # what the repo finder downloads
         self.mock, self.clients = mock_aws(config=MOCK), {}
 
     def __enter__(self) -> World:

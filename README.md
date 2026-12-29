@@ -352,7 +352,7 @@ Nobody can sign up on their own.
 ```mermaid
 flowchart TD
     subgraph admin["The admin, by hand"]
-        A["1. Runs <b>add-user.sh</b> in CloudShell with the person's email"]
+        A["1. Runs <b>add-user.sh</b> with the person's email"]
     end
     subgraph cognito["Amazon Cognito"]
         B["2. Creates the account and emails a temporary password"]
@@ -378,7 +378,7 @@ and PKCE. That is set up once, between the page and Cognito, and not for each us
 | Cognito handles passwords | Storing passwords safely is hard to get right. The page and its code never see one. |
 | A code from an authenticator app, for everyone | A password alone would let whoever learns it open pull requests. The code changes every 30 seconds and comes from the user's own phone. |
 | Invite only | The page is public, so open sign-up would let strangers use the agent and open pull requests. |
-| An admin adds people from CloudShell | No role in this project can add a user or set a password, the deployment pipeline included. It also keeps email addresses out of this public repository and its logs. |
+| An admin adds people from a terminal | No role in this project can add a user or set a password, the deployment pipeline included. It also keeps email addresses out of this public repository and its logs. |
 | Everyone who signs in can press Build | The point is a person deciding and an agent doing the work. Whoever is invited is trusted to propose. |
 | Merging takes a GitHub account with rights here | A sign-in to the page is not enough to change access. The two are separate on purpose. |
 
@@ -386,7 +386,7 @@ and PKCE. That is set up once, between the page and Cognito, and not for each us
 Google Authenticator, Microsoft Authenticator, Authy, 1Password or Apple's Passwords app. An app set to
 make SHA-256 codes does not work with Cognito, which uses the usual SHA-1.
 
-**Lost phone.** The admin runs `bash IAMsmith/infra/reset-code.sh` in CloudShell. Cognito forgets the
+**Lost phone.** The admin runs `bash IAMsmith/infra/reset-code.sh`. Cognito forgets the
 old app and shows a new QR code at the next sign-in.
 
 **Today there is one user, who is also the admin.** *Planned, not built:* separate roles, such as people
@@ -508,12 +508,17 @@ settings and Terraform state, but not table rows or log contents, and cannot cha
 
 **One-time setup**, on an account on the **paid** plan. That plan costs nothing by itself, while
 accounts on the free plan are suspended after six months or when credits run out. Read
-[`bootstrap.sh`](infra/bootstrap.sh), then in [CloudShell](https://console.aws.amazon.com/cloudshell/home?region=us-east-1):
+[`bootstrap.sh`](infra/bootstrap.sh), then run this in a terminal that is signed in to AWS:
 
 ```bash
 git clone https://github.com/syarlagadda-dev/IAMsmith.git
 bash IAMsmith/infra/bootstrap.sh
 ```
+
+[CloudShell](https://console.aws.amazon.com/cloudshell/home?region=us-east-1) is signed in already, but AWS may refuse
+it on a new account. Any Linux or macOS terminal works too, such as Ubuntu on Windows (WSL), with git, Python 3 and version
+2.32 or newer of the [AWS command line](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html). Sign in
+there with `aws login --remote`, which stores no lasting key.
 
 It finishes by listing what to do next. The script creates the few things the pipeline
 must not control: the trust with GitHub, the read policies and boundaries, and the state bucket.
@@ -523,7 +528,7 @@ After editing `catalog.json`, run `iamsmith render`, run the setup script again,
 
 **After the first deployment**, whose log ends with the address of your page:
 
-1. Invite yourself: `bash IAMsmith/infra/add-user.sh` in CloudShell. It asks for your email, and Cognito
+1. Invite yourself: `bash IAMsmith/infra/add-user.sh`. It asks for your email, and Cognito
    sends you a temporary password.
 2. Set the rule on `main`: in the repository's settings, **Rules > Rulesets > New ruleset > Import a ruleset**,
    and pick [`main-rule.json`](infra/main-rule.json). As the repository's admin you can still merge your own pull
@@ -532,12 +537,12 @@ After editing `catalog.json`, run `iamsmith render`, run the setup script again,
 4. [Create a GitHub App](https://github.com/settings/apps/new) with the repository permissions **Contents** and
    **Pull requests** set to read and write, no webhook, and nothing else. Generate a private key, and install the
    App on this repository only.
-5. Store its key: `bash IAMsmith/infra/connect-github.sh`. It refuses while the rule from step 2 is missing.
+5. Store its key: `bash IAMsmith/infra/connect-github.sh`. It asks where the key file is, and deletes the file afterwards. It refuses while the rule from step 2 is missing.
 
 Then sign in to the page and press **Start over**. When the findings are there, about a minute later, press **Ask the agent to
 review**.
 
-Two more checks run from CloudShell or any machine with your AWS sign-in:
+Two more checks run from the same terminal:
 
 ```bash
 uv run --no-dev iamsmith audit          # live roles against main, and CloudTrail

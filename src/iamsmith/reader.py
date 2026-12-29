@@ -7,6 +7,7 @@ only in the log stream with its own name. The caller gets the outcomes, never th
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -50,7 +51,8 @@ def write(logs, cat: Catalog, reader: str, table: str, line: str) -> None:
     try:
         logs.put_log_events(**where, logEvents=[event])
     except logs.exceptions.ResourceNotFoundException:  # the first time
-        logs.create_log_stream(**where)
+        with contextlib.suppress(logs.exceptions.ResourceAlreadyExistsException):
+            logs.create_log_stream(**where)  # another run of this Lambda may do so just before us
         logs.put_log_events(**where, logEvents=[event])
 
 
