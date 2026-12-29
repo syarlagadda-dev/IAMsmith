@@ -240,6 +240,20 @@ def test_no_email_before_the_first_start_over(cat, world):
     assert len(world.emails) == sent
 
 
+def test_two_first_runs_at_once_both_get_into_the_log(cat, world, monkeypatch):
+    """The page starts every Lambda twice, so both may find that their log stream is missing."""
+    create = world.logs.create_log_stream
+
+    def beaten_to_it(**where):
+        create(**where)
+        create(**where)
+
+    monkeypatch.setattr(world.logs, "create_log_stream", beaten_to_it)
+    reader.write(world.logs, cat, "dev-reader", "dev-table", "{}")
+    where = {"logGroupName": cat.log_group("dev-table"), "logStreamNames": ["dev-reader"]}
+    assert len(world.logs.filter_log_events(**where)["events"]) == 1
+
+
 def test_today_is_a_date():
     from iamsmith.collector import date
 

@@ -304,9 +304,11 @@ def plan(a: Arns) -> dict:
                    ["cloudfront:GetDistribution", "cloudfront:GetOriginAccessControl",
                     "cloudfront:ListTagsForResource"],
                    _front_door(a)),
+            # Terraform lists the clients to find the one the sign-in page's look belongs to.
             _allow("ReadSignIn",
                    ["cognito-idp:DescribeUserPool", "cognito-idp:GetUserPoolMfaConfig",
-                    "cognito-idp:DescribeUserPoolClient", "cognito-idp:DescribeResourceServer",
+                    "cognito-idp:DescribeUserPoolClient", "cognito-idp:ListUserPoolClients",
+                    "cognito-idp:DescribeResourceServer",
                     "cognito-idp:DescribeManagedLoginBranding*",
                     "cognito-idp:ListTagsForResource"],
                    [a.user_pools()]),
