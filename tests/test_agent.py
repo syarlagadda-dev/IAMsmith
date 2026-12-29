@@ -126,6 +126,7 @@ def test_after_the_merge_it_can_say_that_all_is_done(world):
     assert tools.proposal is None and "in place already" in model.result(0)["error"]
     reminders = [m for m in model.seen[-1] if "Reminder" in m["content"][0].get("text", "")]
     assert len(reminders) == 1 and events[-1]["event"] == "end"
+    assert tools.list_findings()["is_anything_wrong"].startswith("No.")
 
 
 def test_a_plan_without_any_access_is_not_called_done(world):

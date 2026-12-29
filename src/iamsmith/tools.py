@@ -99,6 +99,10 @@ DONE_ALREADY = (
     "not call this again with the same lists. Tell the person that it is done, and what is still "
     "open according to list_findings."
 )
+NOTHING_WRONG = (
+    "No. Every role allows what it should, and there is nothing to fix. Findings that say blocked "
+    "are attempts that are refused because the owner wants that, so they need no plan."
+)
 SENT_ALREADY = "This plan is on the page already. Do not send it again. Give your answer now."
 ONLY_FINE = (
     "This changes nothing, so it needs no plan and no pull request. Nothing was noted. If you "
@@ -229,7 +233,11 @@ class Toolbox:
         self.case = None  # somebody asked, so look again
         case = self._case()
         live = access.parse(self.cat, case["access"])
+        kinds = {f["kind"] for f in case["findings"]} - QUIET
+        wrong = "Yes, see the findings." if kinds - set(QUESTIONS) else NOTHING_WRONG
+        judge = " Judge for yourself whether what else stands out is harmless."
         return {
+            "is_anything_wrong": wrong + (judge if kinds & set(QUESTIONS) else ""),
             "findings": case["findings"],
             "period_in_days": case["window_days"],
             "managed_in": {
