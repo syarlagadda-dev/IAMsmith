@@ -125,8 +125,12 @@ def _asks(reply: str, access: str) -> bool:
     doubt = (
         r"\b(fine|ok|okay|intended|expected|keep|remove|normal|legit\w*|confirm|should be|right)\b"
     )
+    question = r"\?|\b(let me know|tell me|please)\b"
     return any(
-        "?" in s and re.search(doubt, s, re.I) and reader in before + s and table in before + s
+        re.search(question, s, re.I)
+        and re.search(doubt, s, re.I)
+        and reader in before + s
+        and table in before + s
         for before, s in zip(["", *said], said, strict=False)
     )
 
