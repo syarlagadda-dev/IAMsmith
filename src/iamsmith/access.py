@@ -1,6 +1,6 @@
 """Who can read what: the file on main, and what is live in AWS.
 
-Three things decide it, and all of them are in infra/access.json:
+Three things decide it, and all of them are in infra/access.tf:
 
 - allow: the tables whose read policy is attached to a Lambda's role
 - deny: the Lambdas that a table's owner shuts out, in the table's own policy. A deny always wins.
@@ -29,7 +29,7 @@ class Access:
 
 
 def parse(cat: Catalog, raw: object) -> Access:
-    """Read the file's format. Anything unexpected is an error."""
+    """Read what `to_json` gives. Anything unexpected is an error."""
     if not isinstance(raw, dict) or set(raw) != {"allow", "deny", "confirmed"}:
         raise ValueError("access needs allow, deny and confirmed, and nothing else")
     allow = {f"{r}/{t}" for r, tables in raw["allow"].items() for t in _names(tables)}
@@ -56,14 +56,117 @@ def to_json(cat: Catalog, a: Access) -> dict:
     }
 
 
+# --- The file ---------------------------------------------------------------------------------
+
+HEAD = """\
+# Who can read what. Pull requests from the page change only this file. Code writes it, not the AI.
+# To change it by hand, keep to exactly this style. The tests check that.
+
+# --- What each Lambda's role allows ---------------------------------------------------------
+# Each list is complete, so a policy that somebody attaches by hand shows up in the next plan, and
+# goes away with the next deployment.
+"""
+GRANTS = """
+resource "aws_iam_role_policy_attachments_exclusive" "{label}" {{
+  role_name = aws_iam_role.reader["{reader}"].name
+  policy_arns = [
+{lines}
+  ]
+}}
+"""
+DENIES_HEAD = """
+# --- What each table's owner denies ---------------------------------------------------------
+# These are on the tables themselves. AWS lets a deny win over whatever a role allows. The names are
+# spelled out, so that the plan always shows them.
+"""
+TABLE_ARN = "arn:aws:dynamodb:${var.region}:${local.account_id}:table/${local.prefix}-"
+DENIES = """
+resource "aws_dynamodb_resource_policy" "{label}" {{
+  resource_arn = aws_dynamodb_table.data["{table}"].arn
+  policy = jsonencode({{
+    Version = "2012-10-17"
+    Statement = [{{
+      Sid       = "OwnerDenies"
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "dynamodb:*"
+      Resource  = "{arn}"
+      Condition = {{
+        ArnEquals = {{
+          "aws:PrincipalArn" = [
+{lines}
+          ]
+        }}
+      }}
+    }}]
+  }})
+}}
+"""
+CONFIRMED = """
+# --- What a person looked at and wants ------------------------------------------------------
+# With the date, so that nobody is asked again.
+
+locals {{
+  confirmed = {{{lines}}}
+}}
+"""
+ALLOWED_LINE = re.compile(r'^    "\$\{local\.policy_arn\}-read-([\w-]+)",$', re.MULTILINE)
+DENIED_LINE = re.compile(
+    r'^ {12}"arn:aws:iam::\$\{local\.account_id\}:role/\$\{local\.prefix\}-([\w-]+)",$',
+    re.MULTILINE,
+)
+CONFIRMED_LINE = re.compile(r'^    "([\w/-]+)" += "([\d-]+)"$', re.MULTILINE)
+
+
+def label(name: str) -> str:
+    """What Terraform calls the block for a Lambda or a table."""
+    return name.replace("-", "_")
+
+
 def write_file(cat: Catalog, a: Access) -> str:
-    """One line per Lambda and table, so that a pull request is easy to read."""
-    parts = []
-    for name, values in to_json(cat, a).items():
-        lines = [f"    {json.dumps(k)}: {json.dumps(v)}" for k, v in values.items()]
-        inside = "{\n" + ",\n".join(lines) + "\n  }" if lines else "{}"
-        parts.append(f"  {json.dumps(name)}: {inside}")
-    return "{\n" + ",\n".join(parts) + "\n}\n"
+    """Terraform with one block for each Lambda and each table that denies something, and one line
+    for each access, so that a pull request is easy to read."""
+    says, parts = to_json(cat, a), [HEAD]
+    for reader, tables in says["allow"].items():
+        names = [f"{reader}-baseline", *(f"read-{t}" for t in tables)]
+        lines = "\n".join(f'    "${{local.policy_arn}}-{name}",' for name in names)
+        parts.append(GRANTS.format(label=label(reader), reader=reader, lines=lines))
+    parts.append(DENIES_HEAD)
+    for table, readers in says["deny"].items():
+        role = '            "arn:aws:iam::${local.account_id}:role/${local.prefix}-'
+        lines = "\n".join(f'{role}{r}",' for r in readers)
+        if readers:
+            parts.append(
+                DENIES.format(label=label(table), table=table, arn=TABLE_ARN + table, lines=lines)
+            )
+    width = max(map(len, says["confirmed"]), default=0) + 2
+    lines = [f"    {json.dumps(k).ljust(width)} = {json.dumps(v)}\n"
+             for k, v in says["confirmed"].items()]  # fmt: skip
+    parts.append(CONFIRMED.format(lines="\n" + "".join(lines) + "  " if lines else ""))
+    return "".join(parts)
+
+
+def read_file(cat: Catalog, text: str) -> Access:
+    """The opposite. A file that says anything else, or says it differently, is an error, because
+    then this could not change it without breaking something."""
+
+    def block(kind: str, name: str) -> str:
+        return text.partition(f'\nresource "{kind}" "{label(name)}" {{\n')[2].partition("\n}\n")[0]
+
+    grants = {r: block("aws_iam_role_policy_attachments_exclusive", r) for r in cat.readers}
+    denies = {t: block("aws_dynamodb_resource_policy", t) for t in cat.tables}
+    notes = text.partition("\nlocals {\n")[2]
+    found = parse(
+        cat,
+        {
+            "allow": {r: ALLOWED_LINE.findall(inside) for r, inside in grants.items()},
+            "deny": {t: DENIED_LINE.findall(inside) for t, inside in denies.items()},
+            "confirmed": dict(CONFIRMED_LINE.findall(notes)),
+        },
+    )
+    if write_file(cat, found) != text:
+        raise ValueError(f"{cat.access_file} is not in the style that access.py writes")
+    return found
 
 
 # --- Live -----------------------------------------------------------------------------------
@@ -76,7 +179,7 @@ def attached(iam, cat: Catalog, name: str) -> list[str]:
 
 
 def deny_policy(cat: Catalog, account: str, region: str, table: str, readers: list[str]) -> dict:
-    """The policy on a table. main.tf writes the same one."""
+    """The policy on a table. The file above has the same one."""
     return {
         "Version": "2012-10-17",
         "Statement": [

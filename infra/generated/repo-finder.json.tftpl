@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "WriteOwnLog",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-repo-finder:*"
+      ]
+    },
+    {
+      "Sid": "DenyElsewhere",
+      "Effect": "Deny",
+      "Action": "*",
+      "NotResource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-repo-finder:*"
+      ]
+    }
+  ]
+}

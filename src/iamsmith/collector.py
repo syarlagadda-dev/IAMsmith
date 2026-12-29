@@ -23,6 +23,7 @@ from pathlib import Path
 from . import access, scenario
 from .access import Access
 from .catalog import Catalog, load
+from .finder import repository_of
 
 DAY = scenario.DAY
 SETTINGS = json.loads(Path(__file__).with_name("settings.json").read_text())
@@ -163,10 +164,12 @@ class Question(Exception):
 class Collector:
     def __init__(
         self, cat: Catalog, account: str, confirmed: dict[str, str], page: str, iam, ddb, logs,
-        send: Callable[[str, str], None], now: Callable[[], float] = time.time,
+        send: Callable[[str, str], None], find_repositories: Callable[[], dict],
+        now: Callable[[], float] = time.time,
     ):  # fmt: skip
         self.cat, self.account, self.confirmed, self.page = cat, account, confirmed, page
         self.iam, self.ddb, self.logs, self.send, self.now = iam, ddb, logs, send, now
+        self.find_repositories = find_repositories
 
     def answer(self, question: dict) -> dict:
         kinds = {"findings": self.findings, "activity": self.activity, "check": self.check}
@@ -180,15 +183,34 @@ class Collector:
         start, seen = count(self.logs, self.ddb, self.cat, now)
         return now, start, live, seen
 
-    def findings(self, _question: dict) -> dict:
+    def _sources(self, look_again: bool) -> dict:
+        """Which repository creates each role and table, from the repo finder. Every check looks
+        again. In between, questions from the agent get the last answer if it was complete."""
+        known = load_note(self.ddb, self.cat, "case").get("sources", {})
+        if known and not look_again and all("repository" in found for found in known.values()):
+            return known
+        try:
+            return self.find_repositories()
+        except Exception as error:  # the findings matter more, so carry on without
+            print(json.dumps({"event": "repo-finder", "error": f"{type(error).__name__}"}))
+            missing = {"problem": "the repositories could not be read"}
+            return known or dict.fromkeys((*self.cat.readers, *self.cat.tables), missing)
+
+    def findings(self, _question: dict, look_again: bool = False) -> dict:
         """The case file. Kept for the page as well."""
         now, start, live, seen = self._look()
+        sources = self._sources(look_again)
+        found = findings(self.cat, live, seen, date(now))
         case = {
             "at": now,
             "round": start,
             "window_days": SETTINGS["window_days"],
             "access": access.to_json(self.cat, live),
-            "findings": findings(self.cat, live, seen, date(now)),
+            "sources": sources,
+            "findings": [
+                {**f, "repository": repository_of(sources, f["function"], f["table"])}
+                for f in found
+            ],
         }
         save_note(self.ddb, self.cat, "case", case)
         return case
@@ -219,7 +241,7 @@ class Collector:
 
     def check(self, question: dict) -> dict:
         """The daily check: email what is new. Something that went away and came back is new."""
-        case = self.findings(question)
+        case = self.findings(question, look_again=True)
         if not case["round"]:  # without a past, everything would look new or unused
             return {"new": 0, "known": 0}
         loud = [f for f in case["findings"] if f["kind"] not in QUIET]
@@ -242,14 +264,21 @@ def email(new: list[dict], page: str) -> tuple[str, str]:
 def handler(event: dict, _context) -> dict:
     import boto3
 
+    cat = load()
     iam, ddb, logs, sns = (boto3.client(n) for n in ("iam", "dynamodb", "logs", "sns"))
 
     def send(subject: str, text: str) -> None:
         sns.publish(TopicArn=os.environ["TOPIC"], Subject=subject, Message=text)
 
+    def find_repositories() -> dict:
+        reply = boto3.client("lambda").invoke(FunctionName=cat.role("repo-finder"))
+        if "FunctionError" in reply:
+            raise RuntimeError("the repo finder failed. Its log says why")
+        return json.loads(reply["Payload"].read())
+
     confirmed = json.loads(os.environ["CONFIRMED"])
     account, page = os.environ["ACCOUNT_ID"], os.environ["PAGE"]
-    collector = Collector(load(), account, confirmed, page, iam, ddb, logs, send)
+    collector = Collector(cat, account, confirmed, page, iam, ddb, logs, send, find_repositories)
     try:
         return collector.answer(event)
     except Question as error:

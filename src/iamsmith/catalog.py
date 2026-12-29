@@ -1,7 +1,7 @@
 """What exists: the tables, the Lambdas that read them, and the names of everything around them.
 
 Changing it means editing catalog.json, running `iamsmith render` and re-running
-infra/bootstrap.sh by hand. Who can read what is not here, but in infra/access.json.
+infra/bootstrap.sh by hand. Who can read what is not here, but in infra/access.tf.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ DEFAULT_PATH = Path(__file__).with_name("catalog.json")
 @dataclass(frozen=True)
 class Catalog:
     prefix: str
-    repository: str  # on GitHub, where the page opens pull requests
+    repositories: tuple[str, ...]  # on GitHub, the only ones that a pull request may go to
     tables: tuple[str, ...]
     readers: tuple[str, ...]  # the Lambdas whose access is managed
     model: str  # the one Bedrock model the agent may call
@@ -61,7 +61,7 @@ class Catalog:
     def access_file(self) -> str:
         """Who can read what. Terraform reads it, and pull requests from the page may change only
         this."""
-        return "infra/access.json"
+        return "infra/access.tf"
 
     @property
     def github_identity(self) -> str:
@@ -102,12 +102,16 @@ class Catalog:
         return f"{self.prefix}-collector-boundary"
 
     @property
+    def finder_boundary(self) -> str:
+        return f"{self.prefix}-repo-finder-boundary"
+
+    @property
     def web_boundary(self) -> str:
         return f"{self.prefix}-web-boundary"
 
 
 def parse(raw: dict) -> Catalog:
-    reserved = {"agent", "collector", "reset", "web", "plan", "deploy", "state"}
+    reserved = {"agent", "collector", "repo-finder", "reset", "web", "plan", "deploy", "state"}
     if reserved & {*raw["tables"], *raw["readers"]}:
         raise ValueError(f"reserved names: {sorted(reserved)}")
     return Catalog(**{k: tuple(v) if isinstance(v, list) else v for k, v in raw.items()})

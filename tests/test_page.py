@@ -22,7 +22,8 @@ FIXES = {"allow": ["admin-reader/dev-table", "dev-reader/dev-table"],
 def plan_for(world, number=1, reason="", **edits):
     before = access.to_json(world.cat, world.access())
     empty = {"allow": [], "remove": [], "deny": [], "confirm": []}
-    return {"plan": number, "before": before, **empty, **edits, "reason": reason}
+    return {"plan": number, "before": before, **empty, **edits, "reason": reason,
+            "repository": world.cat.repositories[0]}  # fmt: skip
 
 
 def ask(world, session, method="GET", path="/api/state", body=None):
@@ -91,7 +92,7 @@ def test_a_reset_starts_a_new_agent_session(world):
 def plans(world, session):
     """What the page sends when Build is pressed on each plan."""
     events = [json.loads(line) for line in ask(world, session)[1]["agent"]]
-    keys = ("plan", "before", *FIXES, "reason")
+    keys = ("plan", "before", *FIXES, "repository", "reason")
     return [{k: e[k] for k in keys} for e in events if e["event"] == "proposed"]
 
 
@@ -195,7 +196,7 @@ def test_the_app_cannot_merge(cat, world):
     plan = plan_for(world, **FIXES)
     ask(world, world.session(), "POST", "/api/build", plan)
     assert not [path for _, path in world.github.calls if "merge" in path or "review" in path]
-    path = f"/repos/{cat.repository}/pulls/1/merge"
+    path = f"/repos/{cat.repositories[0]}/pulls/1/merge"
     assert world.github.send("PUT", path, "installation", {})[0] == 403
 
 
@@ -211,7 +212,7 @@ def test_access_changed_by_hand_is_noticed(cat, world):
 def test_the_committed_access_file_is_valid(cat):
     path = DEFAULT_PATH.parents[2] / cat.access_file
     text = path.read_text()
-    assert access.write_file(cat, access.parse(cat, json.loads(text))) == text
+    assert access.write_file(cat, access.read_file(cat, text)) == text
 
 
 def test_the_server_role_cannot_change_or_read_data(cat, world):

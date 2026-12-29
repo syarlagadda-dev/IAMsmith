@@ -47,9 +47,6 @@ locals {
   readers = toset(local.catalog.readers)
   tables  = toset(local.catalog.tables)
 
-  # Who can read what: roles, table owners' denies, and notes. Pull requests from the page change this file and nothing else.
-  access = jsondecode(file("${path.module}/access.json"))
-
   # Labels for people. Nothing looks at them to decide about access.
   project_tag = "Security-Agent-Project" # bootstrap.sh uses the same one
   policy_arn  = "arn:aws:iam::${local.account_id}:policy/${local.prefix}"
@@ -75,31 +72,10 @@ resource "aws_dynamodb_table" "data" {
 }
 
 resource "aws_cloudwatch_log_group" "this" {
-  for_each          = setunion(local.readers, ["collector", "reset", "web"])
+  for_each          = setunion(local.readers, ["collector", "repo-finder", "reset", "web"])
   name              = "/aws/lambda/${local.prefix}-${each.key}"
   retention_in_days = 30
   tags              = { Component = contains(local.readers, each.key) ? "reader" : each.key }
-}
-
-# The denies of a table's owner, on the table itself. AWS lets a deny win over whatever a role allows.
-# This can only take access away. The names are spelled out, so that the plan always shows them.
-# access.py writes the same policy for the tests and the proofs.
-resource "aws_dynamodb_resource_policy" "deny" {
-  for_each     = { for table, readers in local.access.deny : table => readers if length(readers) > 0 }
-  resource_arn = aws_dynamodb_table.data[each.key].arn
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Sid       = "OwnerDenies"
-      Effect    = "Deny"
-      Principal = "*"
-      Action    = "dynamodb:*"
-      Resource  = "arn:aws:dynamodb:${var.region}:${local.account_id}:table/${local.prefix}-${each.key}"
-      Condition = {
-        ArnEquals = { "aws:PrincipalArn" = [for r in sort(each.value) : "arn:aws:iam::${local.account_id}:role/${local.prefix}-${r}"] }
-      }
-    }]
-  })
 }
 
 # Every attempt to read a table, written by the Lambda that tried. The collector reads all three.
@@ -132,30 +108,6 @@ resource "aws_iam_role" "reader" {
   tags                 = { Component = "reader" }
 }
 
-# What each Lambda can read. This owns the whole list, so a policy that somebody attaches by hand
-# shows up in the next plan, and goes away with the next deployment.
-resource "aws_iam_role_policy_attachments_exclusive" "reader" {
-  for_each  = aws_iam_role.reader
-  role_name = each.value.name
-  policy_arns = concat(
-    ["${local.policy_arn}-${each.key}-baseline"],
-    [for table in local.access.allow[each.key] : "${local.policy_arn}-read-${table}"],
-  )
-
-  lifecycle {
-    precondition {
-      condition = (
-        toset(keys(local.access)) == toset(["allow", "deny", "confirmed"]) &&
-        toset(keys(local.access.allow)) == local.readers &&
-        toset(keys(local.access.deny)) == local.tables &&
-        length(setsubtract(flatten(values(local.access.allow)), local.tables)) == 0 &&
-        length(setsubtract(flatten(values(local.access.deny)), local.readers)) == 0
-      )
-      error_message = "access.json must list every Lambda and table once, with names from catalog.json."
-    }
-  }
-}
-
 resource "aws_iam_role" "reset" {
   name                 = "${local.prefix}-reset"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
@@ -167,6 +119,20 @@ resource "aws_iam_role_policy" "reset" {
   name   = "reset"
   role   = aws_iam_role.reset.id
   policy = templatefile("${path.module}/generated/reset.json.tftpl", local.vars)
+}
+
+# Reads Terraform code from public repositories, and nothing in AWS.
+resource "aws_iam_role" "repo_finder" {
+  name                 = "${local.prefix}-repo-finder"
+  assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
+  permissions_boundary = "${local.policy_arn}-repo-finder-boundary"
+  tags                 = { Component = "repo-finder" }
+}
+
+resource "aws_iam_role_policy" "repo_finder" {
+  name   = "repo-finder"
+  role   = aws_iam_role.repo_finder.id
+  policy = templatefile("${path.module}/generated/repo-finder.json.tftpl", local.vars)
 }
 
 # --- Functions ------------------------------------------------------------------------------
@@ -183,11 +149,12 @@ locals {
       role = aws_iam_role.reader[name].arn, module = "reader", env = { READER_NAME = name }, timeout = 60
     } },
     {
-      reset = { role = aws_iam_role.reset.arn, module = "reset", env = {}, timeout = 180 }
+      repo-finder = { role = aws_iam_role.repo_finder.arn, module = "finder", env = {}, timeout = 60 }
+      reset       = { role = aws_iam_role.reset.arn, module = "reset", env = {}, timeout = 180 }
       web = { role = aws_iam_role.web.arn, module = "web", env = {
         ACCOUNT_ID = local.account_id
         AGENT_ARN  = aws_bedrockagentcore_agent_runtime.agent.agent_runtime_arn
-        CONFIRMED  = jsonencode(local.access.confirmed)
+        CONFIRMED  = jsonencode(local.confirmed)
         ISSUER     = "https://${aws_cognito_user_pool.page.endpoint}"
       }, timeout = 60 }
     },
@@ -217,6 +184,7 @@ resource "aws_lambda_function" "this" {
   depends_on = [
     aws_cloudwatch_log_group.this,
     aws_cloudwatch_log_group.table,
+    aws_iam_role_policy.repo_finder,
     aws_iam_role_policy.reset,
     aws_iam_role_policy.web,
   ]

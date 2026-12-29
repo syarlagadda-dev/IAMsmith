@@ -195,6 +195,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     reader_boundary = _policy(f"{cat.prefix}-reader-boundary")
     agent_boundary = _policy(f"{cat.prefix}-agent-boundary")
 
+    finder_boundary = _policy(f"{cat.prefix}-repo-finder-boundary")
     collector_boundary = _policy(f"{cat.prefix}-collector-boundary")
 
     results = [
@@ -355,8 +356,10 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             _is(ACTION, "sns:publish"),
             _is(RESOURCE, f"arn:aws:sns:{REGION}:{ACCOUNT}:{cat.prefix}-alerts"),
         ),
+        z3.And(_is(ACTION, "lambda:invokefunction"), functions("repo-finder")),
         _writes_log(f"/aws/lambda/{cat.prefix}-collector"),
     )
+    hostile_finder = effective([ANY_POLICY], docs[f"{cat.prefix}-repo-finder-boundary"])
     hostile_collector = effective([ANY_POLICY], docs[f"{cat.prefix}-collector-boundary"])
     hostile_reset = effective([ANY_POLICY], docs[f"{cat.prefix}-reset-boundary"])
     results += [
@@ -364,6 +367,14 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             "Collector: no policy, however hostile, lets it change access or read a table's rows",
             z3.And(
                 z3.Or(hostile_collector, effective([docs["collector"]])), z3.Not(collector_spec)
+            ),
+        ),
+        never(
+            "Repo finder: no policy, however hostile, lets it do anything in AWS but write its own "
+            "log",
+            z3.And(
+                z3.Or(hostile_finder, effective([docs["repo-finder"]])),
+                z3.Not(_writes_log(f"/aws/lambda/{cat.prefix}-repo-finder")),
             ),
         ),
         never(
@@ -402,6 +413,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         z3.And(_roles(cat, *readers), role_boundary == reader_boundary),
         z3.And(_roles(cat, "agent"), role_boundary == agent_boundary),
         z3.And(_roles(cat, "collector"), role_boundary == collector_boundary),
+        z3.And(_roles(cat, "repo-finder"), role_boundary == finder_boundary),
         z3.And(_roles(cat, "reset"), role_boundary == reset_boundary),
         z3.And(_roles(cat, "web"), role_boundary == web_boundary),
     )
@@ -414,7 +426,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
             z3.And(
                 z3.PrefixOf(z3.StringVal("iam:"), ACTION),
                 z3.Not(read_only),
-                z3.Not(_roles(cat, *readers, "agent", "collector", "reset", "web")),
+                z3.Not(_roles(cat, *readers, "agent", "collector", "repo-finder", "reset", "web")),
             ),
         ),
         never_any(
@@ -486,6 +498,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
                 z3.Or(
                     hostile_agent,
                     hostile_collector,
+                    hostile_finder,
                     hostile_reset,
                     effective([ANY_POLICY], boundary),
                 ),

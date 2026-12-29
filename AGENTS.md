@@ -24,7 +24,8 @@ uv run iamsmith demo           # the whole story on a simulated AWS
   the catalog, counts, dates or fixed words.
 - The agent never gets the right to change access, read logs or tables, or open a pull request. Merging is the
   approval, and only a person merges.
-- `infra/access.json` is the one place that says who can read what. Thresholds are in `settings.json`.
+- `infra/access.tf` is the one place that says who can read what. Code writes it (`access.py`), never the AI, and it holds
+  only the standard blocks. Approved repositories are in `catalog.json`, thresholds in `settings.json`.
 - Terraform creates everything, and only a deployment from `main` applies it. Nothing here stores AWS credentials.
 - This repository is public. Keep email addresses, account numbers and keys out of code, pull requests and logs.
 - Keep it free to run, realistic and small. The diagrams in the README must match the code.

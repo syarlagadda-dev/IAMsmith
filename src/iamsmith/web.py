@@ -18,7 +18,7 @@ from collections.abc import Callable
 
 from . import access, audit
 from .catalog import Catalog, load
-from .change import VERBS, Rejected, build, describe
+from .change import VERBS, Rejected, build, check_target, describe
 from .collector import load_note, round_lines
 from .github import GitHub, GitHubError, Moved
 from .signin import NotSignedIn, SignIn
@@ -37,7 +37,7 @@ class Refused(Exception):
 class Web:
     def __init__(
         self, cat: Catalog, account: str, confirmed: dict[str, str], sign_in: SignIn,
-        github: GitHub, iam, ddb, logs,
+        github: dict[str, GitHub], iam, ddb, logs,
         run_reader: Callable[[str, str], None], ask_agent: Callable[[str, dict], dict],
         run: Callable[[str], bool],
     ):  # fmt: skip
@@ -72,7 +72,7 @@ class Web:
         since = self._round()
         live = access.current(self.iam, self.ddb, self.cat, self.account, self.confirmed)
         try:
-            wanted, pulls = self.github.look()
+            wanted, pulls = self._look()
         except GitHubError as error:
             print(json.dumps({"event": "github", "error": str(error)}))
             wanted, pulls = None, None
@@ -112,15 +112,21 @@ class Web:
         try:
             plan = json.loads(body)
             number, reason = int(plan["plan"]), str(plan["reason"])
+            repository = str(plan["repository"])
             edits = {verb: plan[verb] for verb in VERBS}
             if not all(isinstance(n, str) for names in edits.values() for n in names):
                 raise ValueError
             change = build(self.cat, access.parse(self.cat, plan["before"]), **edits)
         except (Rejected, ValueError, KeyError, TypeError, AttributeError) as error:
             raise Refused(400, "malformed") from error
-        title, text = describe(self.cat, number, change, reason)
+        sources = load_note(self.ddb, self.cat, "case").get("sources", {})
         try:
-            return self.github.propose(change.before, change.after, title, text)
+            check_target(self.cat, change, repository, sources)
+        except Rejected as error:
+            raise Refused(409, "wrong_repository") from error
+        title, text = describe(self.cat, number, change, reason, sources)
+        try:
+            return self.github[repository].propose(change.before, change.after, title, text)
         except Moved as error:
             raise Refused(409, "outdated") from error
         except GitHubError as error:
@@ -141,6 +147,11 @@ class Web:
 
     # --- helpers -----------------------------------------------------------------------------
 
+    def _look(self) -> tuple[access.Access, list[dict]]:
+        """The first repository on the list holds the access file of what is deployed here."""
+        looks = [github.look() for github in self.github.values()]
+        return looks[0][0], [pull for _, pulls in looks for pull in pulls]
+
     def _round(self) -> int:
         """When the last reset ran. Older logs and pull requests no longer count."""
         return load_note(self.ddb, self.cat, "history").get("at", 0)
@@ -154,7 +165,7 @@ class Web:
         """Each round has its own session, so a reset leaves the old one behind."""
         since = self._round()
         try:
-            pulls = self._this_round(self.github.look()[1], since)
+            pulls = self._this_round(self._look()[1], since)
         except GitHubError:
             pulls = []
         request = {"text": text, "since": since, "pulls": pulls}
@@ -188,7 +199,7 @@ def _sign_in(issuer: str, scope: str) -> SignIn:
 
 
 @functools.cache
-def _github() -> GitHub:
+def _github() -> dict[str, GitHub]:
     """Kept as well, so that not every request signs in to GitHub again."""
     import boto3
 
@@ -202,7 +213,7 @@ def _github() -> GitHub:
             raise GitHubError("the App's key is not stored yet") from error
         return json.loads(found["Parameter"]["Value"])
 
-    return GitHub(cat, identity)
+    return {repository: GitHub(cat, repository, identity) for repository in cat.repositories}
 
 
 def handler(event: dict, _context) -> dict:

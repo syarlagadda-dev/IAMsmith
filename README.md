@@ -7,8 +7,8 @@ thinking, and you make the decision.**
 Three Lambdas each try to read three DynamoDB tables, and every attempt goes into the log of the table it was for. A
 collector without AI goes through those logs by fixed rules and emails you what is new. When you ask, an agent
 on Amazon Bedrock AgentCore looks into it, tells a missing permission from a proper "no", and writes a plan. You refine it
-together, then press **Build**. That opens a pull request against the Terraform code in this repository. **You merge
-it, and only then does access change.**
+together, then press **Build**. That opens a pull request that edits the Terraform code, in the repository that manages
+the resource. **You merge it, and only then does access change.**
 
 There is no chart of who should have what, because nobody keeps one up to date. What is intended shows in three places
 that are used anyway: what a role allows, what a **table's owner denies**, and what **you have confirmed** when asked.
@@ -20,29 +20,139 @@ It starts out like this:
 | **dev-reader** | allowed | nobody allows it, and it keeps trying | denied by the owner |
 | **admin-reader** | allowed, but never used until today | nobody allows it, and it keeps trying | allowed |
 
-```
- client-table log    dev-table log    admin-table log      every attempt to read that table
-         |                 |                 |             (strangers can write text in here)
-         +-----------------+-----------------+
-                           v
-                      COLLECTOR, no AI ---- once a day: email about new findings ---> YOU
-                           ^                                                           ^
-        two fixed          |  names, counts and dates,                                 |
-        questions          v  never text                                               |
-                         AGENT <------------- 1. plan, refined in chat ---------------+
-                                                                                       |  2. Build
-                                                                                       v
-      CHECKS: only the access file? ---> GITHUB <--- 3. pull request ---- PAGE'S SERVER, the only
-      what will Terraform change?          |                              one with the GitHub key
-                                           |  4. you read it and merge
-                                           v
-                                       TERRAFORM   5. plans again, stops if it is not the same plan
-                                           |
-                                           v
-                                          AWS      allows only these three tables, for these Lambdas
+![The web page: who can read what, what stands out, a chat with the agent, and a plan with a link to its pull request](docs/page.png)
+
+## The parts
+
+```mermaid
+flowchart TB
+    you(["You"])
+    subgraph aws["AWS"]
+        readers["<b>iamsmith-client-reader</b><br><b>iamsmith-dev-reader</b><br><b>iamsmith-admin-reader</b><br>try to read the tables"]
+        tables[("<b>iamsmith-client-table</b><br><b>iamsmith-dev-table</b><br><b>iamsmith-admin-table</b>")]
+        logs["Table logs<br><b>/iamsmith/client-table</b> and so on<br>strangers can get text in here"]
+        collector["<b>iamsmith-collector</b><br>finds what stands out, no AI"]
+        finder["<b>iamsmith-repo-finder</b><br>finds who manages it, no AI"]
+        state[("<b>iamsmith-state</b><br>the case file")]
+        alerts["<b>iamsmith-alerts</b><br>email"]
+        agent["<b>iamsmith_agent</b><br>the AI, on AgentCore"]
+        web["<b>iamsmith-web</b><br>the page's server"]
+    end
+    subgraph github["GitHub"]
+        repo["Approved repositories<br>Terraform code"]
+        pipeline["Pipeline<br>checks, plans, deploys"]
+    end
+    readers -->|"read"| tables
+    readers -->|"write every attempt"| logs
+    logs -->|"read by"| collector
+    collector -->|"asks where it is managed"| finder
+    finder -->|"downloads the code"| repo
+    collector -->|"saves"| state
+    collector -->|"what is new"| alerts
+    alerts --> you
+    you <-->|"chat, press Build"| web
+    web <-->|"passes messages on"| agent
+    agent -->|"asks, gets facts and never text"| collector
+    web -->|"opens a pull request"| repo
+    you -->|"merge"| repo
+    repo --> pipeline
+    pipeline -->|"changes who can read what"| readers
 ```
 
-![The web page: who can read what, what stands out, a chat with the agent, and a plan with a link to its pull request](docs/page.png)
+Everything is named `iamsmith-...` in AWS. Each part has its own IAM role with only the rights that its job needs.
+
+| Resource | Its job | Who calls it | What it can't do |
+| --- | --- | --- | --- |
+| `iamsmith-client-reader`, `-dev-reader`, `-admin-reader` (Lambda) | Try to read each table, and write every attempt to that table's log. Their access is what this project is about. | the page's server, when you press **Run the Lambdas** | write in a log under another Lambda's name, or read anything but the three tables |
+| `iamsmith-collector` (Lambda, no AI) | Reads the three table logs and the live permissions, and finds what stands out by fixed rules. Writes the case file, sends the emails and answers the agent. | the daily schedule, the reset, the page's server, the agent | read a table's rows, change access |
+| `iamsmith-repo-finder` (Lambda, no AI) | Works out from Terraform code which approved repository manages each Lambda's permissions and each table. | only the collector | read or change anything in AWS. All it may do there is write its own log. |
+| `iamsmith_agent` (AgentCore, the AI) | Judges the findings, talks with you and writes plans. | only the page's server | read a table, a permission or any log but its own, change access, open a pull request |
+| `iamsmith-web` (Lambda) | The page's server. Checks your sign-in and shows the page's data. Opens the pull request when you press **Build**. | your browser, through CloudFront | merge, change access, read a table's rows |
+| `iamsmith-reset` (Lambda) | **Start over**: puts the rows back and writes the made-up month. | the page's server | change access |
+| `iamsmith-client-table`, `-dev-table`, `-admin-table` (DynamoDB) | The data. Each table's owner can deny a Lambda on the table itself. | | |
+| `/iamsmith/client-table` and so on (3 log groups) | Every attempt to read that table, by whoever tried. | | |
+| `iamsmith-state` (DynamoDB) | The collector's notes: the case file, what it has emailed about, and the made-up history. | | |
+| `iamsmith-daily`, `iamsmith-alerts` (EventBridge, SNS) | Start the collector once a day, and send its emails. | | |
+| `/iamsmith-github/app` (Parameter Store) | The GitHub App's key, encrypted. | only `iamsmith-web` can read it | |
+| `iamsmith-plan`, `iamsmith-deploy` (roles) | What the pipeline on GitHub may do: look, for a pull request, and deploy, for `main`. | GitHub Actions, without stored keys | read table rows or logs, call the agent or a Lambda |
+
+## The flows
+
+1. [Finding a problem](#1-finding-a-problem)
+2. [Finding the repository that manages it](#2-finding-the-repository-that-manages-it)
+3. [Working out a plan with the agent](#3-working-out-a-plan-with-the-agent)
+4. [From Build to deployed](#how-a-change-is-made)
+5. [Starting over](#starting-over)
+6. [Signing in](#signing-in)
+7. [User registration](#user-registration)
+
+### 1. Finding a problem
+
+```mermaid
+flowchart LR
+    R["A Lambda, such as<br><b>iamsmith-dev-reader</b>,<br>tries to read a table"] -->|"worked or refused"| L["That table's log, such as<br><b>/iamsmith/dev-table</b>"]
+    D["<b>iamsmith-daily</b><br>once a day"] --> C
+    B["You press<br><b>Check now</b>"] --> C
+    L --> C["<b>iamsmith-collector</b><br>counts, and compares with what<br>the roles allow, the tables deny<br>and you have confirmed"]
+    C --> F["<b>iamsmith-repo-finder</b><br>says which repository<br>manages each one"]
+    F --> S["Case file in<br><b>iamsmith-state</b>"]
+    S --> P["The page<br>lists every finding"]
+    S --> N{"Not emailed<br>before?"}
+    N -->|"yes"| E["<b>iamsmith-alerts</b><br>emails you"]
+    N -->|"no"| Q["No email"]
+```
+
+### 2. Finding the repository that manages it
+
+A company has many repositories, and a fix has to go to the right one. The approved ones are on a list in
+[`catalog.json`](src/iamsmith/catalog.json). Here that is only this repository.
+
+```mermaid
+flowchart TD
+    A["<b>iamsmith-collector</b> asks at every check"] --> B["<b>iamsmith-repo-finder</b> downloads the Terraform code of each approved repository"]
+    B --> C["It reads the blocks that set a role's policies or create a table, and works out their real names"]
+    C --> D["For example <b>${local.prefix}-${each.key}</b> becomes <b>iamsmith-dev-table</b>"]
+    D --> E{"How many places have that name?"}
+    E -->|"one"| F["The finding gets that repository"]
+    E -->|"none, or several"| G["The finding says so. Nothing can be built for it"]
+    F --> H["The agent names the repository in its plan"]
+    H --> I{"<b>iamsmith-web</b>, when you press Build: is it on the list, and is it the one that was found?"}
+    I -->|"no"| J["No pull request"]
+    I -->|"yes"| K["The pull request goes there"]
+```
+
+Names in Terraform are rarely written out. The [finder](src/iamsmith/hcl.py) follows variables, locals, JSON files and loops. It
+runs nothing, and a name in a comment or a README does not count. It leaves out what it cannot work out, such as names that
+come from a module or only exist once Terraform has run.
+
+### 3. Working out a plan with the agent
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant Web as iamsmith-web
+    participant Agent as iamsmith_agent (AI)
+    participant Collector as iamsmith-collector
+    You->>Web: Ask the agent to review
+    Web->>Agent: passes your message on
+    Agent->>Collector: what stands out?
+    Collector-->>Agent: names, counts, dates and the repository, never text from a log
+    opt a number would change its mind
+        Agent->>Collector: this Lambda and this table, day by day?
+        Collector-->>Agent: how many reads worked and were refused
+    end
+    Agent->>Agent: writes a plan, checked by code
+    Web-->>You: "I will: ... Should I?"
+    opt you want something else
+        You->>Web: "That one is fine" or "leave dev-reader alone"
+        Web->>Agent: passes it on
+        Agent-->>Web: a new plan. The old one stays
+        Web-->>You: "I will: ... Should I?"
+    end
+    You->>Web: Build
+```
+
+What happens after **Build** is under [How a change is made](#how-a-change-is-made).
 
 ## What stands out
 
@@ -59,7 +169,7 @@ file, [`settings.json`](src/iamsmith/settings.json).
 | Working as intended | refused 3 or more times in a day because the owner denies it | nothing. It is listed, but not emailed |
 
 When the agent asks about access that works, there are two answers. **"That's fine"** becomes a note with the date
-next to that access in [`access.json`](infra/access.json), so nobody is asked again. Unusual volume on a later day still
+next to that access in [`access.tf`](infra/access.tf), so nobody is asked again. Unusual volume on a later day still
 counts. **"Remove it"** takes it from the role and also adds a deny on the table. Access that you allow through a plan counts as
 confirmed, so its first use raises no alarm.
 
@@ -70,10 +180,10 @@ again. An email holds the Lambda, the table and a fixed sentence, so nobody can 
 
 | Tool | What the agent gets |
 | --- | --- |
-| `list_findings` | the collector's findings right now, who can read what, and what became of earlier plans |
+| `list_findings` | the collector's findings right now, who can read what, which repository manages each one, and what became of earlier plans |
 | `look_closer` | one Lambda, one table, up to 30 days: how many reads worked and were refused each day, and the reasons AWS gave |
 | `test_change` | whether the rules would accept a change, and what it would leave open |
-| `propose_change` | writes a numbered plan for you: allow, remove, deny on the table, or confirm |
+| `propose_change` | writes a numbered plan for you: allow, remove, deny on the table, or confirm, and the repository that it is for |
 
 The first two call the same collector Lambda that does the daily check. The page shows each call.
 
@@ -105,7 +215,7 @@ basic. For a real model on your own machine, install [Ollama](https://ollama.com
 | Checked tools | The model picks tools and arguments freely, but every argument is checked against the catalog and nothing it writes is run as code. It gets 20 steps per message. | the model is hijacked |
 | No power of its own | The agent's role can call the collector and one model, and use its own log. It cannot read any other log, a table or a permission, change access, or read the GitHub key. | the agent's whole process is hijacked |
 | Build | Only the page's server can open a pull request, for someone who is signed in, with the plan that was on their screen. | the agent's whole process is hijacked |
-| Your merge | `main` takes an approval that the GitHub App cannot give. A check fails its pull requests if they touch anything but [`access.json`](infra/access.json). | the page's server is hijacked too |
+| Your merge | `main` takes an approval that the GitHub App cannot give. A check fails its pull requests if they touch anything but [`access.tf`](infra/access.tf), or if that file holds anything but the standard blocks. | the page's server is hijacked too |
 | Same plan | After the merge Terraform plans again. If the result is not the plan you saw, the deployment stops. | AWS or the code changed after you looked |
 | IAM conditions | AWS lets the deployment attach three fixed policies, "may read this table", to the three Lambdas, and the right to write their logs. Nothing else. | a harmful change gets merged |
 
@@ -157,14 +267,14 @@ own words are in a quoted block, below the facts.
 
 ```mermaid
 flowchart TD
-    Z["The collector checks once a day, and emails the user what is new"] -.-> A
+    Z["<b>iamsmith-collector</b> checks once a day, and emails the user what is new"] -.-> A
     A["1. The user opens the page and <b>signs in</b> through Amazon Cognito, with email, password and an authenticator code"] --> B["2. They talk to the agent"]
-    B <--> C["The agent asks the collector, which goes through the logs and permissions and answers with facts, never text"]
+    B <--> C["The agent asks <b>iamsmith-collector</b>, which goes through the logs and permissions and answers with facts, never text"]
     B --> D["3. The agent writes a plan"]
     D -->|"change it"| B
     D -->|"happy with it"| E["4. The user presses <b>Build</b>"]
-    E --> S["5. The page's server checks the sign-in and the plan, then opens a <b>pull request</b> that changes one file: who can read what"]
-    S --> K{"6. GitHub checks it. Only that file? Do the tests pass? What will Terraform change?"}
+    E --> S["5. <b>iamsmith-web</b> checks the sign-in, the plan and its repository, then opens a <b>pull request</b> there that edits one Terraform file, <b>infra/access.tf</b>"]
+    S --> K{"6. GitHub checks it. Only that file, with only standard blocks? Do the tests pass? What will Terraform change?"}
     K -->|"any check fails"| X["It cannot be merged"]
     K -->|"all pass"| M["7. The user reads the Terraform plan and <b>merges</b>. This is the approval"]
     M --> G{"8. The pipeline plans again. Is it still the same plan?"}
@@ -175,8 +285,12 @@ flowchart TD
 
 - **No early pull requests.** The agent has no tool that opens one, and AWS does not let its role read the
   GitHub key or call the page's server. It takes a signed-in person pressing Build.
-- **A plan becomes a pull request by code, not by a model.** The server builds the file from the plan that was on
-  the screen. It first checks that `main` still says what the plan started from.
+- **Code edits the Terraform, not a model.** The server works out the new [`access.tf`](infra/access.tf) from the plan that
+  was on the screen. It first checks that `main` still says what the plan started from. Each Lambda has one block with its
+  whole list of policies, so taking access away removes one line. Each table that denies somebody has a block as well.
+- **That file can hold nothing else.** Terraform code can do anything, so the pipeline first checks that a pull request from
+  the page has only those standard blocks. The other side of that: if you edit the file by hand in another style, the tests
+  fail, and Build stops working until it is put right.
 - **The pull request holds one commit that changes one file.** That commit's ID is a hash of its content.
   Approving on GitHub approves that commit, and a new one cancels the approval.
 - **We hash the exact plan you approve**, so that nothing slips in between your review and the change. The
@@ -190,7 +304,7 @@ flowchart TD
 
 ### The agent's work on GitHub
 
-Pull requests come from a GitHub App that is installed on this repository only. It may push branches and open
+Pull requests come from a GitHub App that is installed on the approved repositories only. It may push branches and open
 pull requests. GitHub has no "may open but not merge" permission, so the [rule on `main`](infra/main-rule.json)
 does that part: it takes one approval, which nobody can give to their own pull request, and passing checks. The
 App also has no right to edit workflows, so it cannot remove those checks.
@@ -207,6 +321,28 @@ It could open pull requests in the App's name. This is what would still hold:
 | push branches, and open pull requests that change the access file | merge one, approve one, or edit a workflow |
 | write to the agent, run the Lambdas and the collector, start the experiment over, and show you false information | change access, read a table row, or see anyone's password |
 | use the sign-in tokens it receives, for up to an hour each | change what the pull request shows on GitHub about its files and the Terraform plan |
+
+## Signing in
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant Page as The page (CloudFront)
+    participant Cognito as Amazon Cognito
+    participant Web as iamsmith-web
+    You->>Page: open it, press Sign in
+    Page->>Cognito: sends you there, with a one-time challenge (PKCE)
+    You->>Cognito: email, password, code from your authenticator app
+    Cognito-->>Page: a one-time code
+    Page->>Cognito: the code, and the answer to the challenge
+    Cognito-->>Page: a token, good for an hour
+    loop everything you do
+        Page->>Web: your request, with the token
+        Web->>Web: from this user pool? for this page? not expired?
+        Web-->>Page: the answer, or "sign in again"
+    end
+    Note over You,Page: After an hour you sign in again, and come back to the same chat and plan
+```
 
 ## User registration
 
@@ -273,12 +409,23 @@ The obvious safeguard is a permissions boundary that keeps each Lambda away from
 nobody could ever be given access by mistake, and there would be nothing to find. So the boundary spans all three tables, and
 there is one fixed policy per table that can be attached to a Lambda's role or not.
 
-[`access.json`](infra/access.json) says which, and it starts out wrong on purpose. Terraform owns the whole list for each
+[`access.tf`](infra/access.tf) says which, and it starts out wrong on purpose. Terraform owns the whole list for each
 Lambda. If somebody attaches a policy by hand, it shows up in the next plan and goes away with the next deployment.
 
 ## Starting over
 
-**Start over** on the page begins a new round, so that the experiment can be shown again:
+**Start over** on the page begins a new round, so that the experiment can be shown again.
+
+```mermaid
+flowchart LR
+    A["You press<br><b>Start over</b>"] --> W["<b>iamsmith-web</b>"] --> R["<b>iamsmith-reset</b>"]
+    R --> T["Puts the rows back<br>in the three tables"]
+    T --> H["Writes a made-up month:<br>last week to the table logs,<br>older days as counts"]
+    H --> M["Clears what was<br>emailed before"]
+    M --> V["Waits until the<br>logs can be searched"]
+    V --> C["Starts<br><b>iamsmith-collector</b>"]
+    C --> E["First findings,<br>on the page and by email"]
+```
 
 1. It puts the original table rows back, planted instructions included.
 2. It writes a **made-up month of activity**, because "never used before" means nothing without a past. Everything comes from
@@ -447,6 +594,9 @@ access logs to CloudWatch itself, so each Lambda logs its own attempts.
 
 ## Known limits
 
+- The list of approved repositories can be longer, but a pull request can only edit an `infra/access.tf` in the standard style.
+  Repositories that set permissions in another way would need their own way to edit them.
+- The repo finder reads public repositories only. A private one would need a token that can only read.
 - The agent on AgentCore, the calls to Bedrock, the Cognito sign-in and the GitHub App have been tested only
   against simulations so far.
 - What the agent says in the chat is written by a model and can be wrong. The table, the findings, the plan and the

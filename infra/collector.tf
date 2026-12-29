@@ -21,7 +21,7 @@ resource "aws_lambda_function" "collector" {
   handler          = "iamsmith.collector.handler"
   runtime          = "python3.13"
   architectures    = ["arm64"]
-  timeout          = 60
+  timeout          = 90
   memory_size      = 256
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
@@ -30,7 +30,7 @@ resource "aws_lambda_function" "collector" {
   environment {
     variables = {
       ACCOUNT_ID = local.account_id
-      CONFIRMED  = jsonencode(local.access.confirmed)
+      CONFIRMED  = jsonencode(local.confirmed)
       PAGE       = local.page_url
       TOPIC      = aws_sns_topic.alerts.arn
     }

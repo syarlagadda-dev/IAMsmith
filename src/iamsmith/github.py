@@ -1,7 +1,7 @@
 """The project's own identity on GitHub, and the one thing it does there: opening pull requests.
 
-It signs in as a GitHub App that is installed on this repository only. The App can push branches and
-open pull requests. It has no right to edit workflows, and the rule on main asks for a person's
+It signs in as a GitHub App, installed on the approved repositories only. The App can push branches
+and open pull requests. It has no right to edit workflows, and the rule on main asks for a person's
 approval, so it can neither merge nor change what happens after a merge.
 
 Only the page's server may read the App's key, and it opens a pull request only when somebody who is
@@ -62,14 +62,14 @@ def send(method: str, path: str, token: str, body: dict | None) -> tuple[int, ob
 
 
 class GitHub:
-    """`identity` returns the App's client id and private key."""
+    """One approved repository. `identity` returns the App's client id and private key."""
 
     def __init__(
-        self, cat: Catalog, identity: Callable[[], dict[str, str]], send: Send = send,
-        keep_seconds: float = 10,
+        self, cat: Catalog, repository: str, identity: Callable[[], dict[str, str]],
+        send: Send = send, keep_seconds: float = 10,
     ):  # fmt: skip
         self.cat, self.identity, self.send = cat, identity, send
-        self.home = f"/repos/{cat.repository}"
+        self.repository, self.home = repository, f"/repos/{repository}"
         self._token, self._until = "", 0.0
         self.keep_seconds, self._seen, self._seen_at = keep_seconds, None, 0.0
 
@@ -91,7 +91,7 @@ class GitHub:
             proof = self._proof()
             found = self._call("GET", f"{self.home}/installation", token=proof)
             wanted = {
-                "repositories": [self.cat.repository.split("/")[1]],
+                "repositories": [self.repository.split("/")[1]],
                 "permissions": {"contents": "write", "pull_requests": "write"},
             }
             path = f"/app/installations/{found['id']}/access_tokens"
@@ -109,7 +109,10 @@ class GitHub:
 
     def _access(self, ref: str) -> Access:
         found = self._call("GET", f"{self.home}/contents/{self.cat.access_file}?ref={ref}")
-        return access.parse(self.cat, json.loads(base64.b64decode(found["content"])))
+        try:
+            return access.read_file(self.cat, base64.b64decode(found["content"]).decode())
+        except ValueError as error:
+            raise GitHubError(str(error)) from error
 
     def look(self) -> tuple[Access, list[dict]]:
         """Who can read what according to main, and the App's pull requests, newest first."""

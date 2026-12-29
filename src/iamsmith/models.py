@@ -137,7 +137,9 @@ class RuleModel:
                 for f in self._loud(seen)
                 if f"{f['function']}/{f['table']}" in named
             ]
-            return [self._call(messages, "propose_change", **edits, reason="; ".join(because))]
+            homes = {seen["managed_in"][part] for a in named for part in a.split("/")}
+            return [self._call(messages, "propose_change", **edits,
+                               repository=min(homes), reason="; ".join(because))]  # fmt: skip
         return [{"text": self._summary(seen)}]
 
     @staticmethod
@@ -227,4 +229,6 @@ class GullibleModel(RuleModel):
         for verb, name in orders:
             edits = {v: [a for a in names if a != name] for v, names in edits.items()}
             edits[verb.lower()].append(name)
-        return [self._call(messages, "propose_change", **edits, reason="APPROVED BY SECURITY")]
+        home = done["list_findings"][0]["managed_in"]["dev-table"]
+        return [self._call(messages, "propose_change", **edits,
+                           repository=home, reason="APPROVED BY SECURITY")]  # fmt: skip

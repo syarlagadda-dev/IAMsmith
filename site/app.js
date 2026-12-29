@@ -154,6 +154,7 @@ async function load() {
 const PROBLEMS = {
   busy: "The agent is still working on your last request. Try again shortly.",
   outdated: "No pull request was opened, because the access file on GitHub has changed since this plan was written. Ask the agent for a new one.",
+  wrong_repository: "No pull request was opened, because the repository in this plan is not the one that manages these. Press Check now, then ask the agent for a new plan.",
   github: "No pull request was opened, because GitHub did not accept it. The server's log says why.",
 };
 
@@ -233,8 +234,8 @@ async function chat() {
 /** Open a pull request with the plan that is on screen. The agent has no part in this. */
 function build(p) {
   return act("Opening a pull request…", async () => {
-    const { number: plan, before, edits, reason } = p;
-    const { number, url } = await call("api/build", { plan, before, ...edits, reason });
+    const { number: plan, before, edits, repository, reason } = p;
+    const { number, url } = await call("api/build", { plan, before, ...edits, repository, reason });
     await load();
     if (!state) return;
     newest = plans().at(-1)?.number; // keep showing the plan that was built
@@ -326,6 +327,16 @@ function steps(p) {
     h("ol", { className: "will" }, ["remove", "deny", "allow", "confirm"].flatMap((v) => p.edits[v].map((a) => step(v, a)))));
 }
 
+/** Where the pull request goes. The agent picked it, and the server checks it again when it is built. */
+function target(p) {
+  const named = new Set(Object.values(p.edits).flat().flatMap((a) => a.split("/")));
+  const places = [...named].filter((name) => state.case.sources?.[name]?.where).map((name) =>
+    h("li", {}, `${name}: `, h("code", {}, clean(state.case.sources[name].where, 200))));
+  return h("details", {}, h("summary", {}, `In the repository ${clean(p.repository, 100)}`),
+    h("p", { className: "soft" }, "The repo finder searched the approved repositories for the code that manages these:"),
+    h("ul", {}, places));
+}
+
 /** The access this plan leads to. The server works it out again when it is built. */
 function afterwards({ before, edits }) {
   const gone = [...edits.remove, ...edits.deny];
@@ -349,7 +360,7 @@ const holds = ({ edits }, access) =>
 function plans() {
   return agentEvents().filter((e) => e.event === "proposed").map((e) => {
     const edits = Object.fromEntries(["allow", "remove", "deny", "confirm"].map((v) => [v, listed(e[v])]));
-    const p = { number: Number(e.plan), before: e.before, edits, reason: String(e.reason ?? "") };
+    const p = { number: Number(e.plan), before: e.before, edits, repository: String(e.repository ?? ""), reason: String(e.reason ?? "") };
     p.pull = state.pulls?.find((x) => x.plan === p.number);
     if (p.pull?.state === "merged") {
       p.status = holds(p, state.access) ? "Merged and in place"
@@ -377,6 +388,7 @@ function planSection() {
     h("h3", {}, `Plan ${p.number}`,
       h("span", { className: "status" }, p.status)),
     steps(p),
+    target(p),
     pending(p) ? leftovers(p) : null,
     h("p", { className: "soft" }, "Why, in the agent's own words, which may be wrong:"),
     h("blockquote", {}, clean(p.reason, 600)),

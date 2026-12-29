@@ -23,24 +23,33 @@ env:
 
 jobs:
   # The page opens pull requests as a GitHub App. Those may change who can read what, and nothing
-  # else. The App has no right to edit workflows, so it cannot take this away.
+  # else. The App has no right to edit workflows, so it cannot take this away. This looks at the same
+  # merge commit that the plan runs on. Terraform code could do anything, so the file must also hold
+  # nothing but the blocks that access.py writes.
   scope:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      pull-requests: read
+    env:
+      FROM_APP: ${{ github.event.pull_request.user.type == 'Bot' || github.event.sender.type == 'Bot' }}
     steps:
-      - if: github.event.pull_request.user.type == 'Bot' || github.event.sender.type == 'Bot'
-        env:
-          FILES: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files
+      - if: env.FROM_APP == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - if: env.FROM_APP == 'true'
         run: |
-          changed=$(gh api "$FILES?per_page=100" --jq '.[] | .status + " " + .filename')
+          changed=$(git diff --name-status HEAD^1 HEAD)
           echo "$changed"
-          if [[ "$changed" != "modified infra/access.json" ]]; then
-            echo "::error::Pull requests from the App may only change infra/access.json"
+          if [[ "$changed" != $'M\tinfra/access.tf' ]]; then
+            echo "::error::Pull requests from the App may only change infra/access.tf"
             exit 1
           fi
+      - if: env.FROM_APP == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - if: env.FROM_APP == 'true'
+        run: uv run --locked --no-dev iamsmith check-access
 
   plan:
     needs: scope

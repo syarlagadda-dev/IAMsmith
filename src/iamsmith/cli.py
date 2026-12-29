@@ -47,6 +47,16 @@ def cmd_render(_args, cat: Catalog) -> int:
     return 0
 
 
+def cmd_check_access(_args, cat: Catalog) -> int:
+    """Used by the pipeline on the App's pull requests, before anything runs the Terraform code."""
+    try:
+        print(access.matrix(cat, access.read_file(cat, Path(cat.access_file).read_text())))
+    except ValueError as error:
+        print(f"::error::{error}")
+        return 1
+    return 0
+
+
 def cmd_prove(_args, cat: Catalog) -> int:
     from .prove import prove_all
 
@@ -80,7 +90,7 @@ def cmd_page(args, cat: Catalog) -> int:
 def cmd_audit(_args, cat: Catalog) -> int:
     session, account, _ = _session()
     # Run in a checkout of main, whose access file says how things should be.
-    wanted = access.parse(cat, json.loads(Path(cat.access_file).read_text()))
+    wanted = access.read_file(cat, Path(cat.access_file).read_text())
     clients = (session.client("iam"), session.client("dynamodb"))
     problems = audit.check_live(*clients, cat, account, wanted)
     # IAM is global and records its CloudTrail events in us-east-1.
@@ -120,6 +130,7 @@ def cmd_verify_live(_args, cat: Catalog) -> int:
     limits = {
         "agent": cat.agent_boundary,
         "collector": cat.collector_boundary,
+        "repo-finder": cat.finder_boundary,
         "reset": cat.reset_boundary,
         "web": cat.web_boundary,
     }
@@ -171,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     model_option(score, ["gullible", "rule", "bedrock", "ollama"])
     score.add_argument("--case", type=int, help="run only this one, counting from 1")
     add("render", cmd_render, "write the policy files under infra/")
+    add("check-access", cmd_check_access, "check that infra/access.tf has only blocks in our style")
     model_option(add("page", cmd_page, "try the web page here, against a simulated AWS account"),
                  ["rule", "ollama", "bedrock"])  # fmt: skip
     add("audit", cmd_audit, "compare AWS with the repository, and look for changes by hand")

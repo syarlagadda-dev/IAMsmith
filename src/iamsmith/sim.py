@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from moto import mock_aws
 
-from . import access, agent, policies, reader, reset
+from . import access, agent, finder, policies, reader, reset
 from .access import Access
 from .catalog import Catalog
 from .change import Change
@@ -43,8 +43,13 @@ MOCK = {"core": {"passthrough": {"urls": [r"https://bedrock-runtime\..*"], "serv
 
 def committed(cat: Catalog) -> Access:
     """The access file in this repository."""
-    text = (Path(__file__).parents[2] / cat.access_file).read_text()
-    return access.parse(cat, json.loads(text))
+    return access.read_file(cat, (Path(__file__).parents[2] / cat.access_file).read_text())
+
+
+def this_repository() -> dict[str, str]:
+    root = Path(__file__).parents[2]
+    files = [p for g in ("infra/*.tf", "infra/*.json", "src/iamsmith/*.json") for p in root.glob(g)]
+    return {p.relative_to(root).as_posix(): p.read_text() for p in files}
 
 
 def write_log(logs, group: str, message: str) -> None:
@@ -95,7 +100,7 @@ class FakeGitHub:
     """The parts of GitHub's API that the App uses, with the rule on main and the App's rights."""
 
     def __init__(self, cat: Catalog, main: Access):
-        self.cat, self.home = cat, f"/repos/{cat.repository}"
+        self.cat, self.home = cat, f"/repos/{cat.repositories[0]}"
         first = self._commit(access.write_file(cat, main), None)
         self.commits, self.trees = {first["sha"]: first}, {}
         self.refs, self.pulls, self.calls = {"main": first["sha"]}, [], []
@@ -110,7 +115,7 @@ class FakeGitHub:
         return self.commits[self.refs.get(ref, ref)]["text"]
 
     def access(self, ref: str = "main") -> Access:
-        return access.parse(self.cat, json.loads(self.file(ref)))
+        return access.read_file(self.cat, self.file(ref))
 
     def send(self, method: str, path: str, token: str, body: dict | None) -> tuple[int, object]:
         self.calls.append((method, path))
@@ -188,6 +193,7 @@ class World(AbstractContextManager):
     ):  # fmt: skip
         self.start, self.emails, self.confirmed = start or committed(cat), [], {}
         self.cat, self.planted, self.model = cat, planted, model
+        self.code = {cat.repositories[0]: this_repository()}  # what the repo finder downloads
         self.mock, self.clients = mock_aws(config=MOCK), {}
 
     def __enter__(self) -> World:
@@ -208,9 +214,10 @@ class World(AbstractContextManager):
         cat, a = self.cat, policies.Arns(self.cat, ACCOUNT, REGION)
         for name, document in policies.managed(a).items():
             self.iam.create_policy(PolicyName=name, PolicyDocument=json.dumps(document))
-        for name in (*cat.readers, "agent", "collector", "reset", "web"):
+        for name in (*cat.readers, "agent", *policies.OWN):
             limit = cat.reader_boundary if name in cat.readers else cat.agent_boundary
-            own = {"collector": cat.collector_boundary, "reset": cat.reset_boundary,
+            own = {"collector": cat.collector_boundary,
+                   "repo-finder": cat.finder_boundary, "reset": cat.reset_boundary,
                    "web": cat.web_boundary}  # fmt: skip
             limit = own.get(name, limit)
             self.iam.create_role(
@@ -348,8 +355,14 @@ class World(AbstractContextManager):
         self._calls("collector", "sns:Publish", TopicArn=self.cat.topic)
         page = "https://page.example"
         collector = Collector(self.cat, ACCOUNT, self.confirmed, page, *clients,
-                              lambda *mail: self.emails.append(mail))  # fmt: skip
+                              lambda *mail: self.emails.append(mail),
+                              self.find_repositories)  # fmt: skip
         return json.loads(json.dumps(collector.answer(question)))
+
+    def find_repositories(self) -> dict:
+        """What the repo finder does, on the Terraform code in this folder instead of on GitHub."""
+        self._calls("collector", "lambda:InvokeFunction", FunctionName=self.cat.role("repo-finder"))
+        return json.loads(json.dumps(finder.find(self.cat, self.code.__getitem__)))
 
     def deploy(self) -> None:
         """What Terraform does on main, limited to the deployment's role."""
@@ -375,7 +388,8 @@ class World(AbstractContextManager):
     def press_build(self, plan: Change, number: int = 1) -> int:
         """What the page does with a plan. Gives the number of the pull request."""
         before = access.to_json(self.cat, plan.before)
-        body = {"plan": number, "before": before, **plan.edits(), "reason": ""}
+        body = {"plan": number, "before": before, **plan.edits(), "reason": "",
+                "repository": self.cat.repositories[0]}  # fmt: skip
         status, answer = self.web().respond("POST", "/api/build", self.session(), json.dumps(body))
         if status != 200:
             raise RuntimeError(answer["error"])
@@ -440,7 +454,8 @@ class World(AbstractContextManager):
             found = self.client("web", "ssm").get_parameter(Name=name, WithDecryption=True)
             return json.loads(found["Parameter"]["Value"])
 
-        github = GitHub(self.cat, identity, self.github.send, keep_seconds=0)
+        home = self.cat.repositories[0]
+        github = {home: GitHub(self.cat, home, identity, self.github.send, keep_seconds=0)}
         clients = (self.client("web", s) for s in ("iam", "dynamodb", "logs"))
         sign_in = SignIn(UserPool.issuer, self.cat.page_scope, user_pool().keys)
         return Web(

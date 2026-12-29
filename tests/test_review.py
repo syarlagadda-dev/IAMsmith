@@ -17,7 +17,7 @@ def resource(address, kind, actions, before, after, **more):
     change = {"actions": actions, "before": before, "after": after, **more}
     index = re.search(r'"(.+)"', address)
     return {"address": address, "type": kind, "mode": "managed", "change": change,
-            "index": index and index[1]}  # fmt: skip
+            "index": index and index[1], "name": re.split(r"[.\[]", address)[1]}  # fmt: skip
 
 
 def attached(cat, reader, before, after):
@@ -25,7 +25,7 @@ def attached(cat, reader, before, after):
         names = [cat.baseline_policy(reader), *(cat.read_policy(t) for t in tables)]
         return {"policy_arns": [f"arn:aws:iam::{ACCOUNT}:policy/{n}" for n in names]}
 
-    address = f'{review.ATTACHMENTS}.reader["{reader}"]'
+    address = f"{review.ATTACHMENTS}.{access.label(reader)}"
     return resource(address, review.ATTACHMENTS, ["update"], arns(before), arns(after))
 
 
@@ -35,7 +35,7 @@ def denied(cat, table, before, after):
         return {"policy": json.dumps(found)} if readers else None
 
     action = "update" if before and after else "create" if after else "delete"
-    address = f'{review.TABLE_POLICY}.deny["{table}"]'
+    address = f"{review.TABLE_POLICY}.{access.label(table)}"
     return resource(address, review.TABLE_POLICY, [action], policy(before), policy(after))
 
 

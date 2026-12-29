@@ -59,6 +59,16 @@
       ]
     },
     {
+      "Sid": "AskRepoFinder",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:InvokeFunction"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-repo-finder"
+      ]
+    },
+    {
       "Sid": "WriteOwnLog",
       "Effect": "Allow",
       "Action": [

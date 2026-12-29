@@ -2,7 +2,7 @@
 
 There is one fixed policy per table, "may read this table". Granting access means attaching one
 of them to a Lambda's role, and revoking means detaching it. Terraform does that from
-infra/access.json, and IAM itself limits *which* policy it may attach to *which* role.
+infra/access.tf, and IAM itself limits *which* policy it may attach to *which* role.
 
 Terraform, the setup script, the local simulator and the proofs all use these functions, so what
 is proved is what is deployed.
@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from .catalog import Catalog
 
 READ_ACTIONS = ["dynamodb:GetItem", "dynamodb:Query"]
+OWN = ("collector", "repo-finder", "reset", "web")  # every Lambda but the readers
 LOG_WRITE = ["logs:CreateLogStream", "logs:PutLogEvents"]
 
 
@@ -167,9 +168,16 @@ def collector(a: Arns) -> dict:
             _allow("SeeDenies", ["dynamodb:GetResourcePolicy"], [a.table(t) for t in cat.tables]),
             _allow("KeepNotes", ["dynamodb:GetItem", "dynamodb:PutItem"], [a.table("state")]),
             _allow("SendAlerts", ["sns:Publish"], [a.topic()]),
+            _allow("AskRepoFinder", ["lambda:InvokeFunction"], [a.function("repo-finder")]),
             _allow("WriteOwnLog", LOG_WRITE, [a.logs("collector")]),
         ]
     )
+
+
+def finder(a: Arns) -> dict:
+    """Reads Terraform code from public repositories, and nothing in AWS."""
+    allows = [_allow("WriteOwnLog", LOG_WRITE, [a.logs("repo-finder")])]
+    return _doc([*allows, _only_on(allows)])
 
 
 def reset(a: Arns) -> dict:
@@ -251,13 +259,14 @@ PLAN_READS = {
 
 def _deployed(a: Arns) -> dict[str, list[str]]:
     cat = a.cat
-    lambdas = [*cat.readers, "collector", "reset", "web"]
-    groups = [a.logs(n) for n in lambdas]
-    named = f"arn:aws:logs:{a.region}:{a.account}:log-group:/{cat.prefix}/*"  # agent and tables
+    lambdas = [*cat.readers, *OWN]
+    groups = f"arn:aws:logs:{a.region}:{a.account}:log-group"
+    # The Lambdas' logs by their prefix, because spelling them out twice each is too long for IAM.
+    mine = [f"{groups}:/aws/lambda/{cat.prefix}-*", f"{groups}:/{cat.prefix}/*"]
     return {
         "Roles": [a.role(n) for n in (*lambdas, "agent")],
         "Tables": [a.table(t) for t in (*cat.tables, "state")],
-        "Logs": [*(arn for g in groups for arn in (g, g[:-2])), named, a.runtime_logs()],
+        "Logs": [*mine, a.runtime_logs()],
         "Functions": [a.function(n) for n in lambdas],
         "Budget": [f"arn:aws:budgets::{a.account}:budget/{cat.prefix}-tripwire"],
         "Alerts": [a.topic(), f"{a.topic()}:*"],
@@ -322,7 +331,7 @@ def deploy(a: Arns) -> dict:
     under_agent = {"iam:PermissionsBoundary": a.policy(cat.agent_boundary)}
     grants = [a.read_policy(t) for t in cat.tables]
     grants += [a.policy(cat.baseline_policy(r)) for r in cat.readers]
-    functions = [*cat.readers, "collector", "reset", "web"]
+    functions = [*cat.readers, *OWN]
     lambda_only = {"iam:PassedToService": "lambda.amazonaws.com"}
     state = f"{arns['State'][0]}/terraform.tfstate"
     return _doc(
@@ -336,22 +345,25 @@ def deploy(a: Arns) -> dict:
             _allow("CreateAgentRole",
                    ["iam:CreateRole", "iam:PutRolePermissionsBoundary", "iam:PutRolePolicy"],
                    agent_role, StringEquals=under_agent),
-            _allow("MaintainAgentRole", ["iam:DeleteRolePolicy"], agent_role),
-            _allow("MaintainRoles",
+            _allow("KeepAgentRole", ["iam:DeleteRolePolicy"], agent_role),
+            _allow("KeepRoles",
                    ["iam:DeleteRole", "iam:UpdateAssumeRolePolicy", "iam:UpdateRole",
                     "iam:TagRole", "iam:UntagRole"],
                    arns["Roles"]),
             _allow("PassRoles", ["iam:PassRole"], [a.role(n) for n in functions],
                    StringEquals=lambda_only),
-            _allow("MaintainTables",
+            _allow("KeepTables",
                    ["dynamodb:CreateTable", "dynamodb:UpdateTable", "dynamodb:DeleteTable",
                     "dynamodb:TagResource", "dynamodb:UntagResource"],
                    arns["Tables"]),
-            _allow("MaintainLogGroups",
+            _allow("DenyAccess",
+                   ["dynamodb:PutResourcePolicy", "dynamodb:DeleteResourcePolicy"],
+                   [a.table(t) for t in cat.tables]),
+            _allow("KeepLogGroups",
                    ["logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy",
                     "logs:TagResource", "logs:UntagResource"],
                    arns["Logs"]),
-            _allow("MaintainFunctions",
+            _allow("KeepFunctions",
                    ["lambda:CreateFunction", "lambda:UpdateFunctionCode",
                     "lambda:UpdateFunctionConfiguration", "lambda:DeleteFunction",
                     "lambda:TagResource", "lambda:UntagResource"],
@@ -365,7 +377,7 @@ def deploy(a: Arns) -> dict:
 def deploy_page(a: Arns) -> dict:
     """The rest of the deploy role, split off because IAM limits a policy's size.
 
-    Covers the denies on the tables, the collector with its schedule and alerts, the reset function,
+    Covers the collector with its schedule and alerts, the reset function,
     the page with its server and sign-in, the agent on AgentCore, and the budget.
     """
     cat, web = a.cat, a.function("web")
@@ -383,9 +395,11 @@ def deploy_page(a: Arns) -> dict:
                    StringEquals=under(cat.reset_boundary)),
             _allow("CreateCollector", create, [a.role("collector")],
                    StringEquals=under(cat.collector_boundary)),
+            _allow("CreateRepoFinder", create, [a.role("repo-finder")],
+                   StringEquals=under(cat.finder_boundary)),
             _allow("CreateWeb", create, [a.role("web")], StringEquals=under(cat.web_boundary)),
-            _allow("MaintainThose", ["iam:DeleteRolePolicy"],
-                   [a.role(n) for n in ("collector", "reset", "web")]),
+            _allow("KeepThose", ["iam:DeleteRolePolicy"],
+                   [a.role(n) for n in OWN]),
             _allow("OpenWeb",
                    ["lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig",
                     "lambda:DeleteFunctionUrlConfig"],
@@ -393,25 +407,22 @@ def deploy_page(a: Arns) -> dict:
             _allow("LetCloudFrontAndTheScheduleIn",
                    ["lambda:AddPermission", "lambda:RemovePermission"],
                    [web, a.function("collector")]),
-            _allow("DenyAccess",
-                   ["dynamodb:PutResourcePolicy", "dynamodb:DeleteResourcePolicy"],
-                   [a.table(t) for t in cat.tables]),
-            _allow("MaintainAlerts",
+            _allow("KeepAlerts",
                    ["sns:CreateTopic", "sns:DeleteTopic", "sns:SetTopicAttributes",
                     "sns:Subscribe", "sns:Unsubscribe", "sns:TagResource", "sns:UntagResource"],
                    [a.topic()]),
-            _allow("MaintainSchedule",
+            _allow("KeepSchedule",
                    ["events:PutRule", "events:DeleteRule", "events:PutTargets",
                     "events:RemoveTargets", "events:TagResource", "events:UntagResource"],
                    [a.rule()]),
-            _allow("MaintainSite",
+            _allow("KeepSite",
                    ["s3:CreateBucket", "s3:DeleteBucket", "s3:PutBucketPolicy",
                     "s3:DeleteBucketPolicy", "s3:PutBucketPublicAccessBlock",
                     "s3:PutObject", "s3:DeleteObject", "s3:PutBucketTagging",
                     "s3:TagResource", "s3:UntagResource"],
                    [arn for bucket in (a.site, a.code) for arn in (bucket, f"{bucket}/*")]),
             _allow("CreateAgent", ["bedrock-agentcore:CreateAgentRuntime"], ["*"]),
-            _allow("MaintainAgent",
+            _allow("KeepAgent",
                    ["bedrock-agentcore:UpdateAgentRuntime", "bedrock-agentcore:DeleteAgentRuntime",
                     "bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"],
                    [a.runtime()]),
@@ -422,13 +433,13 @@ def deploy_page(a: Arns) -> dict:
                    [f"{identities}/default", identity]),
             _allow("PassAgentRole", ["iam:PassRole"], [a.role("agent")],
                    StringEquals=agentcore_only),
-            _allow("MaintainBudget",
+            _allow("KeepBudget",
                    ["budgets:ModifyBudget", "budgets:TagResource", "budgets:UntagResource"],
                    _deployed(a)["Budget"]),
             _allow("CreateFrontDoor",
                    ["cloudfront:CreateDistribution", "cloudfront:CreateOriginAccessControl"],
                    ["*"]),
-            _allow("MaintainFrontDoor",
+            _allow("KeepFrontDoor",
                    ["cloudfront:UpdateDistribution", "cloudfront:DeleteDistribution",
                     "cloudfront:TagResource", "cloudfront:UntagResource",
                     "cloudfront:UpdateOriginAccessControl",
@@ -437,7 +448,7 @@ def deploy_page(a: Arns) -> dict:
             # The pool and its sign-in page, but not the people in it: no right to add a user, set a
             # password or list who is there.
             _allow("CreateSignIn", ["cognito-idp:CreateUserPool"], ["*"]),
-            _allow("MaintainSignIn",
+            _allow("KeepSignIn",
                    [f"cognito-idp:{verb}{what}" for what in
                     ("UserPoolClient", "UserPoolDomain", "ResourceServer", "ManagedLoginBranding")
                     for verb in ("Create", "Update", "Delete")]
@@ -446,7 +457,7 @@ def deploy_page(a: Arns) -> dict:
                       "cognito-idp:UntagResource"],
                    [a.user_pools()]),
             _allow("CreateGroup", ["resource-groups:CreateGroup"], ["*"]),
-            _allow("MaintainGroup",
+            _allow("KeepGroup",
                    ["resource-groups:UpdateGroup", "resource-groups:UpdateGroupQuery",
                     "resource-groups:DeleteGroup", "resource-groups:Tag",
                     "resource-groups:Untag"],
@@ -462,6 +473,7 @@ def managed(a: Arns) -> dict[str, dict]:
         cat.reader_boundary: reader_boundary(a),
         cat.agent_boundary: agent(a),
         cat.collector_boundary: collector(a),
+        cat.finder_boundary: finder(a),
         cat.reset_boundary: reset(a),
         cat.web_boundary: web(a),
         **{cat.read_policy(t): read_table(a, t) for t in cat.tables},
@@ -472,7 +484,13 @@ def managed(a: Arns) -> dict[str, dict]:
     }
 
 
-INLINE = {"agent": agent, "collector": collector, "reset": reset, "web": web}
+INLINE = {
+    "agent": agent,
+    "collector": collector,
+    "repo-finder": finder,
+    "reset": reset,
+    "web": web,
+}
 
 
 def render_all(cat: Catalog) -> dict[str, str]:

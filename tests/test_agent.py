@@ -26,6 +26,9 @@ FIXES = {"allow": ["admin-reader/dev-table", "dev-reader/dev-table"],
          "remove": ["client-reader/admin-table"], "deny": [], "confirm": []}  # fmt: skip
 
 
+HERE = "syarlagadda-dev/IAMsmith"
+
+
 class Script:
     """A model that makes the given tool calls, one per step, and then speaks."""
 
@@ -37,6 +40,8 @@ class Script:
         if not self.calls:
             return [{"text": self.says}]
         name, arguments = self.calls.pop(0)
+        if name == "propose_change":
+            arguments = {"repository": HERE, **arguments}
         number = len(messages)
         return [{"toolUse": {"toolUseId": f"t{number}", "name": name, "input": arguments}}]
 
@@ -163,8 +168,9 @@ def test_a_forgotten_answer_gets_one_reminder(world):
             last = messages[-1]["content"][-1].get("text", "")
             if last.startswith("Reminder") and not self.seen_reminder:
                 self.seen_reminder = last
-                return [{"toolUse": {"toolUseId": "again", "name": "propose_change",
-                                     "input": {**fixes, "confirm": [access]}}}]  # fmt: skip
+                sent = {**fixes, "confirm": [access], "repository": HERE}
+                call = {"toolUseId": "again", "name": "propose_change", "input": sent}
+                return [{"toolUse": call}]
             return super().reply(system, messages, tools)
 
     model = Forgetful(("propose_change", fixes))
@@ -316,6 +322,7 @@ def test_random_hostile_tool_calls_never_leave_the_bounds(cat, world, monkeypatc
         if rng.random() < 0.05:
             return rng.choice(odd)
         sent = {verb: edits() for verb in VERBS if rng.random() < 0.6}
+        sent["repository"] = HERE if rng.random() < 0.9 else rng.choice(odd)
         sent["reason"] = rng.choice([*odd, "because"])
         if rng.random() < 0.3:
             sent = {rng.choice([*sent, "function", "table", "days", "self"]): rng.choice(odd)}

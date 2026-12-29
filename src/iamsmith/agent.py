@@ -39,6 +39,11 @@ What each kind of finding calls for:
 Propose one change that fixes everything you found. If nothing is wrong, say so and propose nothing.
 A plan exists only once you have called propose_change. Never describe a change in words alone.
 
+A plan becomes a pull request in one repository. Each finding names the repository that manages its
+Lambda and table, and list_findings says it for all of them. Work out which one your plan belongs in
+and pass it on as `repository`. If the fixes belong in different ones, write a plan for each. If no
+repository was found for something, say so, because it cannot be fixed from here.
+
 Each proposal is a numbered plan. The person may question a plan or ask for changes. A new plan
 stands on its own, so repeat everything they still want in it. Earlier plans stay available to them.
 A plan is outdated once access has changed. If asked to redo it, propose what is still needed of it.

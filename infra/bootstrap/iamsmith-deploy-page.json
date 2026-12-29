@@ -36,6 +36,23 @@
       }
     },
     {
+      "Sid": "CreateRepoFinder",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:PutRolePermissionsBoundary",
+        "iam:PutRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/iamsmith-repo-finder"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/iamsmith-repo-finder-boundary"
+        }
+      }
+    },
+    {
       "Sid": "CreateWeb",
       "Effect": "Allow",
       "Action": [
@@ -53,13 +70,14 @@
       }
     },
     {
-      "Sid": "MaintainThose",
+      "Sid": "KeepThose",
       "Effect": "Allow",
       "Action": [
         "iam:DeleteRolePolicy"
       ],
       "Resource": [
         "arn:aws:iam::${account_id}:role/iamsmith-collector",
+        "arn:aws:iam::${account_id}:role/iamsmith-repo-finder",
         "arn:aws:iam::${account_id}:role/iamsmith-reset",
         "arn:aws:iam::${account_id}:role/iamsmith-web"
       ]
@@ -89,20 +107,7 @@
       ]
     },
     {
-      "Sid": "DenyAccess",
-      "Effect": "Allow",
-      "Action": [
-        "dynamodb:PutResourcePolicy",
-        "dynamodb:DeleteResourcePolicy"
-      ],
-      "Resource": [
-        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-client-table",
-        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-dev-table",
-        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-admin-table"
-      ]
-    },
-    {
-      "Sid": "MaintainAlerts",
+      "Sid": "KeepAlerts",
       "Effect": "Allow",
       "Action": [
         "sns:CreateTopic",
@@ -118,7 +123,7 @@
       ]
     },
     {
-      "Sid": "MaintainSchedule",
+      "Sid": "KeepSchedule",
       "Effect": "Allow",
       "Action": [
         "events:PutRule",
@@ -133,7 +138,7 @@
       ]
     },
     {
-      "Sid": "MaintainSite",
+      "Sid": "KeepSite",
       "Effect": "Allow",
       "Action": [
         "s3:CreateBucket",
@@ -165,7 +170,7 @@
       ]
     },
     {
-      "Sid": "MaintainAgent",
+      "Sid": "KeepAgent",
       "Effect": "Allow",
       "Action": [
         "bedrock-agentcore:UpdateAgentRuntime",
@@ -205,7 +210,7 @@
       }
     },
     {
-      "Sid": "MaintainBudget",
+      "Sid": "KeepBudget",
       "Effect": "Allow",
       "Action": [
         "budgets:ModifyBudget",
@@ -228,7 +233,7 @@
       ]
     },
     {
-      "Sid": "MaintainFrontDoor",
+      "Sid": "KeepFrontDoor",
       "Effect": "Allow",
       "Action": [
         "cloudfront:UpdateDistribution",
@@ -254,7 +259,7 @@
       ]
     },
     {
-      "Sid": "MaintainSignIn",
+      "Sid": "KeepSignIn",
       "Effect": "Allow",
       "Action": [
         "cognito-idp:CreateUserPoolClient",
@@ -290,7 +295,7 @@
       ]
     },
     {
-      "Sid": "MaintainGroup",
+      "Sid": "KeepGroup",
       "Effect": "Allow",
       "Action": [
         "resource-groups:UpdateGroup",

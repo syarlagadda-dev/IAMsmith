@@ -48,7 +48,8 @@ def _changes(plan: dict) -> list[dict]:
             sides = {name: {k: v for k, v in side.items() if k in moved}
                      for name, side in (("before", before), ("after", after))}  # fmt: skip
             about = {"address": resource["address"], "type": resource["type"],
-                     "index": resource.get("index"), "actions": change["actions"]}  # fmt: skip
+                     "name": resource["name"], "index": resource.get("index"),
+                     "actions": change["actions"]}  # fmt: skip
             found.append(about | sides | {"unknown": {k: unknown[k] for k in moved & set(unknown)}})
     return sorted(found, key=lambda c: c["address"])
 
@@ -68,6 +69,7 @@ def describe(cat: Catalog, plan: dict, account: str) -> str:
     changes = _changes(plan)
     if not changes:
         return "**This changes nothing in AWS.**\n"
+    labels = {access.label(name): name for name in (*cat.readers, *cat.tables)}
     policies = {cat.read_policy(t): t for t in cat.tables}
 
     def tables(side: dict | None) -> set[str]:
@@ -93,14 +95,14 @@ def describe(cat: Catalog, plan: dict, account: str) -> str:
     lines = []
     for change in changes:
         if change["type"] == ATTACHMENTS:
-            reader = change["index"]
+            reader = labels.get(change["name"], change["name"])
             before, after = tables(change["before"]), tables(change["after"])
             for name in sorted(before ^ after):
                 by_hand = "" if name in cat.tables or name in after else " (attached by hand)"
                 verb = "is allowed" if name in after else "is no longer allowed"
                 lines.append(f"- {reader} {verb} to read {name}{by_hand}")
         elif change["type"] == TABLE_POLICY:
-            table = change["index"]
+            table = labels.get(change["name"], change["name"])
             before, after = shut_out(change["before"]), shut_out(change["after"])
             lines += [f"- {table} now denies {name}" for name in sorted(after - before)]
             lines += [f"- {table} **no longer denies** {name}" for name in sorted(before - after)]

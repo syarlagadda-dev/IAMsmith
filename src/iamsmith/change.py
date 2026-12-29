@@ -74,6 +74,19 @@ def build(cat: Catalog, before: Access, **wanted: Iterable[str]) -> Change:
     return Change(before, after, **{verb: tuple(sorted(names)) for verb, names in sides.items()})
 
 
+def check_target(cat: Catalog, change: Change, repository: str, sources: dict) -> None:
+    """The agent picks the repository. This makes sure that it is on the list, and that it manages
+    every Lambda and table in the plan, according to what the repo finder saw."""
+    if repository not in cat.repositories:
+        raise Rejected("not_approved", f"the repository must be one of {list(cat.repositories)}")
+    for name in sorted({part for names in change.edits().values() for a in names
+                        for part in a.split("/")}):  # fmt: skip
+        found = sources.get(name, {})
+        if found.get("repository") != repository:
+            why = found.get("repository") or found.get("problem", "not looked up yet")
+            raise Rejected("wrong_repository", f"{name} is not managed there: {why}")
+
+
 def sentence(verb: str, access: str) -> str:
     """The page says it in the same words, see `sentence` in site/app.js."""
     reader, table = access.split("/")
@@ -85,7 +98,9 @@ def sentence(verb: str, access: str) -> str:
     }[verb]
 
 
-def describe(cat: Catalog, number: int, change: Change, reason: str) -> tuple[str, str]:
+def describe(
+    cat: Catalog, number: int, change: Change, reason: str, sources: dict
+) -> tuple[str, str]:
     """The title and text of the pull request. Everything but the quote is worked out here."""
     edits, after = change.edits(), change.after
     over = " (**overrules the table's owner, who denied it**)"
@@ -99,6 +114,11 @@ def describe(cat: Catalog, number: int, change: Change, reason: str) -> tuple[st
             return "**allowed, but denied by the table**"
         return "denied by the table" if access in after.deny else "no"
 
+    named = {part for names in edits.values() for a in names for part in a.split("/")}
+    odd = str.maketrans("`|", "''")  # nothing that ends a code quote or a cell
+    found = [f"| {name} | `{clean(sources[name]['where'], 200).translate(odd)}` |"
+             for name in (*cat.readers, *cat.tables) if name in named]  # fmt: skip
+
     rows = [f"| {r} | " + " | ".join(cell(f"{r}/{t}") for t in cat.tables) + " |"
             for r in cat.readers]  # fmt: skip
     said = clean(reason, 600).replace("`", "'") or "-"  # as code, GitHub shows it literally
@@ -108,6 +128,7 @@ def describe(cat: Catalog, number: int, change: Change, reason: str) -> tuple[st
         "Somebody who is signed in pressed Build on this plan. **Merging it changes the access.**",
         "", *lines, "", "Who can read what afterwards:", "",
         "| | " + " | ".join(cat.tables) + " |", "| --- |" + " --- |" * len(cat.tables), *rows, "",
+        "| Managed here | Where |", "| --- | --- |", *found, "",
         "The agent's own words, which may be wrong:", "", "```text", said, "```",
     ])  # fmt: skip
     return f"Plan {number}: {title}", body

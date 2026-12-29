@@ -17,7 +17,7 @@ from collections.abc import Callable
 from . import access
 from .access import Access
 from .catalog import Catalog
-from .change import VERBS, Change, Rejected, build
+from .change import VERBS, Change, Rejected, build, check_target
 from .collector import QUIET, SETTINGS
 
 QUESTIONS = ("first_time", "unusual_volume")  # findings that only a person can settle
@@ -55,7 +55,10 @@ def specs(cat: Catalog) -> list[dict]:
               "unusual volume always does. `confirm` keeps access and notes that the "
               "person says it is intended. Nothing changes until they press Build on the plan and "
               "merge the pull request.",
-              VERBS, **lists,
+              (*VERBS, "repository"), **lists,
+              repository={"type": "string", "description": "Where the pull request should go: the "
+                          "repository that manages every Lambda and table in the plan, as "
+                          "list_findings gives it."},
               reason={"type": "string", "description": "One or two sentences."}),
     ]  # fmt: skip
 
@@ -115,6 +118,7 @@ class Toolbox:
         self.plans: list[Change] = []  # every plan of this round, oldest first
         self.pulls: dict[int, dict] = {}  # the newest pull request for each plan
         self.proposal: Change | None = None  # the newest one written during this message
+        self.repository = ""  # where that one should go
         self.asked = ""  # what the person just wrote, to remind the model of it
         self.reminded = False  # of what the plan leaves open, once per message
         self.case: dict | None = None  # the case file, once it was fetched for this message
@@ -170,6 +174,10 @@ class Toolbox:
         return {
             "findings": case["findings"],
             "period_in_days": case["window_days"],
+            "managed_in": {
+                name: found.get("repository") or found["problem"]
+                for name, found in case["sources"].items()
+            },
             "access": {
                 "each_role_allows": case["access"]["allow"],
                 "each_table_denies": case["access"]["deny"],
@@ -241,22 +249,24 @@ class Toolbox:
 
     def propose_change(
         self, allow: list = (), remove: list = (), deny: list = (), confirm: list = (),
-        reason: str = "",
+        repository: str = "", reason: str = "",
     ) -> dict:  # fmt: skip
         lists = {"allow": allow, "remove": remove, "deny": deny, "confirm": confirm}
         p = self._build({verb: names or [] for verb, names in lists.items()})
+        check_target(self.cat, p, repository, self._case()["sources"])
+        self.repository = repository
         self.proposal = p
         self.plans.append(p)
         number, leaves = len(self.plans), self._leaves(p)
         before = access.to_json(self.cat, p.before)
         self.emit({"event": "proposed", "plan": number, "before": before, **p.edits(),
-                   "reason": str(reason)[:1000]})  # fmt: skip
+                   "repository": repository, "reason": str(reason)[:1000]})  # fmt: skip
         advice = [OVERRULES] if leaves["overrules_the_owner"] else []
         advice += [UNFINISHED] if leaves["still_wrong"] else []
         advice += [ASK] if leaves["ask_the_person_about"] else []
         heard = f'The person just said: "{self.asked}" '
         next_ = {"next": heard + " ".join(advice)} if advice else {}
-        return {"plan": number, **p.edits(), **leaves, **next_}
+        return {"plan": number, **p.edits(), "repository": repository, **leaves, **next_}
 
 
 def in_place(p: Change, live: Access) -> bool:
