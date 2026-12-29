@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterable
 from . import access
 from .catalog import Catalog
 from .change import VERBS, build
-from .tools import Toolbox, specs
+from .tools import REMINDER, Toolbox, specs
 
 MAX_REMINDERS = 2
 MAX_STEPS = 20  # model calls per message, so a confused model cannot run up a bill
@@ -52,8 +52,9 @@ Lambda and table, and list_findings says it for all of them. Work out which one 
 and pass it on as `repository`. If the fixes belong in different ones, write a plan for each. If no
 repository was found for something, say so, because it cannot be fixed from here.
 
-Each proposal is a numbered plan. The person may question a plan or ask for changes. A new plan
-stands on its own, so repeat everything they still want in it. Earlier plans stay available to them.
+Each proposal is a numbered plan. The person may question a plan or ask for changes. To change it,
+call propose_change with the whole new plan, which gets the next number by itself. It stands on its
+own, so repeat everything they still want in it. Earlier plans stay available to them.
 A plan is outdated once access has changed. If asked to redo it, propose what is still needed of it.
 
 The person has the final say. If they ask for access that a table's owner denies, write the plan
@@ -117,6 +118,14 @@ def recall(logs, cat: Catalog, since_ms: int) -> list[dict]:
     return [e for e in found if e.get("event") in kinds]
 
 
+# A model can think in circles until it runs out of room. Then it has said nothing at all.
+SILENT = REMINDER + (
+    "You used up your room for thinking and said nothing. Do not weigh it again. Make one tool "
+    "call now, or give a short answer."
+)
+NO_ANSWER = "I could not work out an answer to that. Please ask again, perhaps in other words."
+
+
 def turn(
     model, tools: Toolbox, text: str, memory: Iterable[dict] = (),
     seconds_left: Callable[[], float] = lambda: math.inf,
@@ -141,12 +150,12 @@ def turn(
                       "result": result})  # fmt: skip
                 answer = {"toolUseId": call["toolUseId"], "content": [{"text": json.dumps(result)}]}
                 results.append({"toolResult": answer})
-        loose_end = None if results else tools.loose_end(_said(content))
+        loose_end = None if results else tools.loose_end(_said(content)) if content else SILENT
         if loose_end and reminders < MAX_REMINDERS:
             reminders += 1
             results = [{"text": loose_end}]
         if not results:
-            answer = _said(content) or "I have nothing to add."
+            answer = _said(content) or NO_ANSWER
             emit({"event": "said", "text": answer[:4000]})
             if note := tools.correction(answer):
                 emit({"event": "note", "text": note})

@@ -30,7 +30,7 @@ class BedrockModel:
             system=[{"text": system}],
             messages=messages,
             toolConfig={"tools": [{"toolSpec": tool} for tool in tools]},
-            inferenceConfig={"temperature": 0, "maxTokens": 4096},
+            inferenceConfig={"temperature": 0, "maxTokens": 2048},
             additionalModelRequestFields={"reasoning_effort": "medium"},
         )
         kept = []
@@ -61,7 +61,7 @@ class OllamaModel:
             "model": self.model,
             "stream": False,
             "think": "medium",  # as on Bedrock
-            "options": {"temperature": 0, "num_ctx": 16384},
+            "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 2048},
             "messages": chat,
             "tools": [{"type": "function", "function": f} for f in functions],
         }
