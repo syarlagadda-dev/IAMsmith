@@ -153,7 +153,7 @@ locals {
     } },
     {
       repo-finder = { role = aws_iam_role.repo_finder.arn, module = "finder", env = {}, timeout = 60 }
-      reset       = { role = aws_iam_role.reset.arn, module = "reset", env = {}, timeout = 180 }
+      reset       = { role = aws_iam_role.reset.arn, module = "reset", env = {}, timeout = 300 }
       web = { role = aws_iam_role.web.arn, module = "web", env = {
         ACCOUNT_ID = local.account_id
         AGENT_ARN  = join("", aws_bedrockagentcore_agent_runtime.agent[*].agent_runtime_arn) # empty in a Lambda

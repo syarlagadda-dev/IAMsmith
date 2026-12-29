@@ -282,7 +282,10 @@ def handler(event: dict, _context) -> dict:
     def run(name: str) -> bool:
         """The reset runs in the background, the check while we wait."""
         if name == "reset":
-            reply = functions.invoke(FunctionName=cat.role(name), InvocationType="Event")
+            now = json.dumps({"at": int(time.time() * 1000)}).encode()
+            reply = functions.invoke(
+                FunctionName=cat.role(name), Payload=now, InvocationType="Event"
+            )
         else:
             question = json.dumps({"ask": "check"}).encode()
             reply = functions.invoke(FunctionName=cat.role(name), Payload=question)

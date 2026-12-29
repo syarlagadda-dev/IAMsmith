@@ -439,10 +439,11 @@ flowchart LR
 
 1. It puts the original table rows back, planted instructions included.
 2. It writes a **made-up month of activity**, because "never used before" means nothing without a past. Everything comes from
-   [one record](src/iamsmith/scenario.py). The last week is written to the three table logs. CloudWatch does not take lines older
-   than 14 days, so the days before that are kept as daily counts.
+   [one record](src/iamsmith/scenario.py). The last week is written to the three table logs, and the days before that are kept as daily
+   counts. The lines carry today's date in CloudWatch and say in `at` when they are supposed to have happened, because
+   the real CloudWatch had not found backdated lines after 90 seconds.
 3. It clears what the collector remembers about earlier emails, and the agent starts with an empty chat.
-4. It waits until CloudWatch can find the new lines, then runs the real check. The first findings are worked out like any others
+4. It waits until CloudWatch can find the new lines, up to three times without starting over, then runs the real check. The first findings are worked out like any others
    and emailed to you.
 
 The page labels made-up lines. They sit in log streams that no Lambda can write to, so they cannot be mistaken for real ones.

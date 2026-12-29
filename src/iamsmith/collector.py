@@ -69,10 +69,9 @@ class Activity:
 def round_lines(logs, cat: Catalog, table: str, start: int, now: int) -> Iterator[dict]:
     """This round's attempts to read one table: the made-up days before the reset, and everything
     since. The stream tells who wrote a line. Only the reset can write to a made-up one."""
-    first = now - SETTINGS["window_days"] * DAY
     pages = logs.get_paginator("filter_log_events").paginate(
         logGroupName=cat.log_group(table),
-        startTime=max(first, start - scenario.LOGGED_DAYS * DAY),
+        startTime=max(start, now - SETTINGS["window_days"] * DAY),
     )
     for event in (e for page in pages for e in page["events"]):
         try:
@@ -82,7 +81,7 @@ def round_lines(logs, cat: Catalog, table: str, start: int, now: int) -> Iterato
             if made_up or (reader in cat.readers and event["timestamp"] >= start):
                 why = line.get("why")
                 yield {
-                    "at": event["timestamp"],
+                    "at": int(line["at"]) if made_up else event["timestamp"],
                     "reader": reader,
                     "outcome": {"ok": "ok", "denied": "denied"}[line["outcome"]],
                     "why": why if why in WHY else "unclear",
