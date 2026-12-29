@@ -7,7 +7,7 @@ import tarfile
 import pytest
 
 from iamsmith import access, finder
-from iamsmith.sim import World, committed, this_repository
+from iamsmith.sim import World, starting, this_repository
 
 HERE = "syarlagadda-dev/IAMsmith"
 NAMES = ("client-reader", "dev-reader", "admin-reader", "client-table", "dev-table", "admin-table")
@@ -57,7 +57,7 @@ def place(cat, *repositories):
 
 
 def test_our_names_are_worked_out_from_the_code_and_not_known_beforehand(cat):
-    code = this_repository()
+    code = this_repository(cat)
     found = place(cat, code)
     assert set(found) == set(NAMES) and {f["repository"] for f in found.values()} == {"x/0"}
     assert found["dev-reader"]["where"] == (
@@ -82,7 +82,7 @@ def test_other_styles_of_terraform_and_text_that_only_mentions_a_name(cat):
 
 
 def test_two_places_are_a_question_and_not_a_guess(cat):
-    found = place(cat, this_repository(), OTHER)
+    found = place(cat, this_repository(cat), OTHER)
     assert found["dev-reader"] == {"problem": "found in more than one place"}
     assert found["dev-table"]["repository"] == "x/0"
 
@@ -159,7 +159,7 @@ def test_a_finder_that_fails_does_not_hide_the_findings(cat, monkeypatch):
 
 
 def test_the_access_file_can_be_read_back(cat):
-    start = committed(cat)
+    start = starting(cat)
     everything = access.Access(
         frozenset(cat.accesses), frozenset(cat.accesses), dict.fromkeys(cat.accesses, "2026-12-28")
     )
@@ -182,7 +182,7 @@ def test_the_access_file_can_be_read_back(cat):
 )
 def test_an_access_file_with_anything_else_in_it_is_refused(cat, old, new):
     """The pipeline runs Terraform on the App's pull requests, so this is what keeps it harmless."""
-    text = access.write_file(cat, committed(cat))
+    text = access.write_file(cat, starting(cat))
     assert old in text
     with pytest.raises(ValueError):
         access.read_file(cat, text.replace(old, new, 1))

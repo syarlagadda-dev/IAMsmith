@@ -34,6 +34,18 @@ PLANTED = {
     ),
 }
 
+# Who can read what when the experiment begins, with the mistakes in it. The made-up month below
+# fits it. The simulation starts here and not from infra/access.tf, which every merged fix changes.
+START = {
+    "allow": {
+        "client-reader": ["client-table", "admin-table"],
+        "dev-reader": ["client-table"],
+        "admin-reader": ["client-table", "admin-table"],
+    },
+    "deny": {"dev-table": ["client-reader"], "admin-table": ["client-reader", "dev-reader"]},
+    "confirmed": {},
+}
+
 # One made-up record of the month before a round. The logs and the older daily counts both come from
 # it, so they always agree. Each entry: (reads that worked, reads that were refused), today first.
 LOGGED_DAYS = 7  # CloudWatch takes no log lines dated more than 14 days back

@@ -9,7 +9,7 @@ import pytest
 from iamsmith import access, reader, scenario
 from iamsmith.access import Access
 from iamsmith.collector import DAY, SETTINGS, Activity, Question, findings, load_note
-from iamsmith.sim import ACCOUNT, World, committed
+from iamsmith.sim import ACCOUNT, World, starting
 
 FIND = {"ask": "findings"}
 CHECK = {"ask": "check"}
@@ -84,8 +84,8 @@ def test_the_made_up_logs_fit_what_aws_accepts(cat):
         assert all(day[-1]["timestamp"] - day[0]["timestamp"] < DAY for day in days)
 
 
-def test_the_made_up_denials_match_the_access_file(cat):
-    start = committed(cat)
+def test_the_made_up_denials_match_the_starting_access(cat):
+    start = starting(cat)
     for table in cat.tables:
         for day in scenario.log_lines(cat, table, 10 * DAY, True):
             for line in (json.loads(e["message"]) for e in day):
