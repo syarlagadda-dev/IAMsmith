@@ -1,11 +1,11 @@
 # The agent. It runs in one of two places, and is the same in both:
 #
 #   agentcore  Bedrock AgentCore, AWS's service for agents. It starts a small machine for each conversation.
-#   lambda     A Lambda, started for each message. For accounts whose AgentCore limits are still 0.
+#   lambda     A Lambda, started for each message. For accounts whose AgentCore limits are 0, as new ones have.
 #
 # Changing this word is the whole switch. Neither place costs anything between conversations.
 locals {
-  agent_on = "lambda"
+  agent_on = "agentcore"
 }
 
 data "aws_iam_policy_document" "agent_trust" {
@@ -113,8 +113,8 @@ resource "aws_bedrockagentcore_agent_runtime" "agent" {
   }
 
   lifecycle_configuration = [{
-    idle_runtime_session_timeout = 60 # the shortest allowed, because idle time costs money
-    max_lifetime                 = 900
+    idle_runtime_session_timeout = 60    # the shortest allowed, because idle time costs money
+    max_lifetime                 = 28800 # the longest, so that a long chat never cuts off an answer
   }]
 
   environment_variables = { AWS_DEFAULT_REGION = var.region }

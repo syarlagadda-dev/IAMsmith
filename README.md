@@ -558,9 +558,9 @@ uv run --no-dev iamsmith verify-live    # compare the model of IAM with AWS's si
 
 The agent runs only when you ask. It can run in two places, and `agent_on` in [`infra/agent.tf`](infra/agent.tf) picks one:
 
-- **`agentcore`**: Bedrock AgentCore Runtime, AWS's service for agents, which this was built for. It starts a small
+- **`agentcore`** (now): Bedrock AgentCore Runtime, AWS's service for agents, which this was built for. It starts a small
   isolated machine for a conversation and removes it after a minute of silence.
-- **`lambda`** (now): a Lambda, started once for every message. New AWS accounts start with an AgentCore limit of 0
+- **`lambda`**: a Lambda, started once for every message. New AWS accounts start with an AgentCore limit of 0
   agents, and this is how the project runs until AWS raises it. A Lambda has 15 minutes, so the agent stops
   by itself before that. If Lambda delivers a message twice, the second one does nothing.
 
