@@ -550,7 +550,7 @@ After editing `catalog.json`, run `iamsmith render`, run the setup script again,
    App on this repository only.
 5. Store its key: `bash IAMsmith/infra/connect-github.sh`. It asks where the key file is, and deletes the file afterwards. It refuses while the rule from step 2 is missing.
 
-Then sign in to the page and press **Start over**. When the findings are there, about a minute later, press **Ask the agent to
+Then sign in to the page and press **Start over**. When the findings are there, press **Ask the agent to
 review**.
 
 Two more checks run from the same terminal:
@@ -585,7 +585,7 @@ allowances elsewhere:
 | Service | Used here | Always free each month |
 | --- | --- | --- |
 | DynamoDB | 4 tables, 4 read and 4 write units | 25 GB, 25 read and 25 write units (provisioned only) |
-| Lambda | a few calls | 1 million requests |
+| Lambda | a few calls, 1 GB for a few seconds each | 1 million requests and 400,000 GB-seconds |
 | CloudFront, when it is used | one page | 1 TB and 10 million requests |
 | CloudWatch Logs | a few MB, kept 30 days | 5 GB |
 | SNS | a few alert emails | 1,000 emails |
@@ -620,7 +620,7 @@ access logs to CloudWatch itself, so each Lambda logs its own attempts.
 - The list of approved repositories can be longer, but a pull request can only edit an `infra/access.tf` in the standard style.
   Repositories that set permissions in another way would need their own way to edit them.
 - The repo finder reads public repositories only. A private one would need a token that can only read.
-- The agent, the calls to Bedrock, the Cognito sign-in and the GitHub App have been tested only
+- The page, the sign-in and **Start over** have run on AWS. The agent's calls to Bedrock and the GitHub App have been tested only
   against simulations so far.
 - What the agent says in the chat is written by a model and can be wrong. The table, the findings, the plan and the
   pull request do not depend on it. Read the changes and their labels, not the explanation.
