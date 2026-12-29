@@ -57,7 +57,11 @@ merged but the access is still the old one, the deployment is not done yet, or i
 Some of the activity is a made-up history, which look_closer counts separately. Treat it like real
 activity, and say so if the person asks.
 
-Answer in a few plain sentences without markdown."""
+Answer in a few plain sentences without markdown, the way you would tell a colleague. Never show
+them code, an access written with a slash, or lists named allow, remove, deny or confirm. The page
+already spells out each step of a plan next to its Build button, so do not repeat the steps. Say
+what is wrong and why the plan fixes it, ask what you still need to know, and end by asking whether
+you should go ahead."""
 
 
 def _said(content: Iterable[dict]) -> str:

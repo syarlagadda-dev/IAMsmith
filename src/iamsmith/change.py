@@ -74,16 +74,14 @@ def build(cat: Catalog, before: Access, **wanted: Iterable[str]) -> Change:
     return Change(before, after, **{verb: tuple(sorted(names)) for verb, names in sides.items()})
 
 
-def arrow(access: str) -> str:
-    return access.replace("/", " → ")
-
-
 def sentence(verb: str, access: str) -> str:
+    """The page says it in the same words, see `sentence` in site/app.js."""
+    reader, table = access.split("/")
     return {
-        "allow": f"Allow {arrow(access)}",
-        "remove": f"Remove {arrow(access)}",
-        "deny": f"Remove {arrow(access)}, and deny it on the table",
-        "confirm": f"Keep {arrow(access)}, and note that it is intended",
+        "allow": f"Let {reader} read {table}",
+        "remove": f"Remove {reader}'s access to {table}",
+        "deny": f"Remove {reader}'s access to {table}, and deny it on the table so it stays away",
+        "confirm": f"Leave {reader}'s access to {table} as it is, and note that you want it",
     }[verb]
 
 

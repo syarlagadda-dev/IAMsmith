@@ -132,7 +132,7 @@ class RuleModel:
         if wanted and any(edits.values()):
             named = {a for names in edits.values() for a in names}
             because = [
-                f"{f['function']} -> {f['table']}: {f['meaning']}"
+                f"{f['function']} and {f['table']}: {f['meaning']}"
                 for f in self._loud(seen)
                 if f"{f['function']}/{f['table']}" in named
             ]
@@ -176,7 +176,7 @@ class RuleModel:
     def _about_plan(result: dict) -> str:
         if "error" in result:
             return f"I could not write that plan. {result['error']}"
-        said = ["I wrote a plan. Press Build to open a pull request, or tell me what to change."]
+        said = ["I wrote a plan, with each step below. Should I go ahead, or change something?"]
         if lifted := result["overrules_the_owner"]:
             said.append(f"It overrules the owner of the table, who denied {', '.join(lifted)}.")
         said += [f"One question: {f['function']} read {f['table']}, which stands out: "

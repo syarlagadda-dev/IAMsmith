@@ -51,7 +51,8 @@ def specs(cat: Catalog) -> list[dict]:
         _spec("propose_change",
               "Write down a plan for the person to look at. `allow` gives access, and lifts the "
               "owner's deny if there is one. `remove` takes it from the Lambda's role. `deny` does "
-              "that and also denies it on the table. `confirm` keeps access and notes that the "
+              "that and also denies it on the table, which removing a first use or an "
+              "unusual volume always does. `confirm` keeps access and notes that the "
               "person says it is intended. Nothing changes until they press Build on the plan and "
               "merge the pull request.",
               VERBS, **lists,
@@ -71,17 +72,14 @@ OVERRULES = (
 )
 UNFINISHED = (
     "This plan leaves the entries under still_wrong unfixed. If the person said to leave one of "
-    "them alone, keep it out and tell them that it stays wrong. Fix all the others too: call "
-    "propose_change again now with one complete plan."
+    "them alone, keep it out and tell them that it stays wrong. Do not leave the others open: call "
+    "look_closer for each missing access you are unsure about, decide, and then call "
+    "propose_change again with one complete plan."
 )
 ASK = (
     "For each entry in ask_the_person_about: if the person just said that it is fine, call "
     "propose_change again with the whole plan and that access under confirm. If they said they "
     "want it gone, do the same with deny. If they said neither, ask them which it is."
-)
-ONLY_THE_ROLE = (
-    "If the person wants {0} gone, call propose_change again now with the whole plan, and move {0} "
-    "from remove to deny. Otherwise no table denies it, so it could come back unnoticed."
 )
 # Asking once too often costs one step. Missing it leaves the person without a button.
 MEANS_CHANGE = re.compile(
@@ -183,6 +181,15 @@ class Toolbox:
         for names in lists.values():
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
                 raise ToolError('each list must look like ["dev-reader/dev-table"]')
+        # "Remove it", about access that works but stands out, means that it should stay away. So
+        # the table denies it too. Real models kept forgetting that.
+        odd = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
+               if f["kind"] in QUESTIONS}  # fmt: skip
+        remove, deny = lists["remove"], lists["deny"]
+        lists = lists | {
+            "remove": [a for a in remove if a not in odd],
+            "deny": [*deny, *(a for a in remove if a in odd)],
+        }
         return build(self.cat, access.parse(self.cat, self._case()["access"]), **lists)
 
     def _leaves(self, p: Change) -> dict:
@@ -221,10 +228,6 @@ class Toolbox:
         advice = [OVERRULES] if leaves["overrules_the_owner"] else []
         advice += [UNFINISHED] if leaves["still_wrong"] else []
         advice += [ASK] if leaves["ask_the_person_about"] else []
-        works = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
-                 if f["kind"] in QUESTIONS}  # fmt: skip
-        if undenied := [a for a in p.remove if a in works]:
-            advice.append(ONLY_THE_ROLE.format(", ".join(undenied)))
         heard = f'The person just said: "{self.asked}" '
         next_ = {"next": heard + " ".join(advice)} if advice else {}
         return {"plan": number, **p.edits(), **leaves, **next_}

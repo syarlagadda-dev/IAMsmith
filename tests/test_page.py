@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import threading
 import time
 
@@ -170,8 +171,10 @@ def test_what_the_agent_wrote_stays_a_quote_in_the_pull_request(world):
                     confirm=["admin-reader/client-table"])  # fmt: skip
     ask(world, world.session(), "POST", "/api/build", plan)
     text = world.github.pull(1)["body"]
-    assert "- Allow client-reader → dev-table (**overrules the table's owner" in text
-    assert "- Keep admin-reader → client-table, and note that it is intended" in text
+    assert "- Let client-reader read dev-table (**overrules the table's owner" in text
+    assert (
+        "- Leave admin-reader's access to client-table as it is, and note that you want it" in text
+    )
     assert "| client-reader | yes | yes, confirmed | **allowed, but denied by the table** |" in text
     quote = text.split("```text\n")[1]
     assert quote.count("```") == 1 and quote.count("\n") == 1  # one line, in one block
@@ -289,35 +292,47 @@ def test_the_page_in_a_browser(cat, page):
 
     click(page, "Ask the agent to review")
     card = page.locator("#plan")
-    fixes = ["Removeclient-reader → admin-table", "Allowadmin-reader → dev-table",
-             "Allowdev-reader → dev-table"]  # fmt: skip
+    fixes = [
+        "Remove client-reader's access to admin-table. "
+        "The table's owner denies it, so the role should not allow it.",
+        "Let admin-reader read dev-table. It keeps trying, and no owner denies it.",
+        "Let dev-reader read dev-table. It keeps trying, and no owner denies it.",
+    ]
     expect(card.get_by_role("listitem")).to_have_text(fixes, timeout=20_000)
+    expect(card.get_by_text("I will:")).to_be_visible()
+    expect(card.get_by_text("Should I?")).to_be_visible()
     expect(card.get_by_text("Not decided yet: admin-reader → client-table")).to_be_visible()
     shot(page, "3-proposal")
 
     # Refine it in the chat. The new plan is shown, and the first can be picked.
     page.get_by_label("Ask a question").fill("That one is fine")
     click(page, "Send")
-    four = [*fixes, "Keepadmin-reader → client-tableNoted as intended"]
+    four = [
+        *fixes,
+        "Leave admin-reader's access to client-table as it is, and note that you want it.",
+    ]
     expect(card.get_by_role("listitem")).to_have_text(four, timeout=20_000)
-    expect(page.locator(".talk > li").last).to_contain_text("confirm admin-reader → client-table")
+    expect(page.locator(".talk > li").last).to_contain_text("Wrote plan 2.")
     expect(card.get_by_text("deals with everything that stood out")).to_be_visible()
     shot(page, "3b-refined")
     start = world.access()
     click(page, "Plan 1")
     expect(card.get_by_role("listitem")).to_have_count(3)
-    expect(page.get_by_role("button", name="Build plan 1")).to_be_visible()
+    expect(page.get_by_role("button", name="Yes, build plan 1")).to_be_visible()
     page.get_by_role("button", name="Plan 2", exact=True).click()
     expect(card.get_by_role("listitem")).to_have_text(four)
 
     # A newer plan that the page has not shown yet is not what gets built.
     world.ask("Remove dev-reader's client-table")
     assert world.github.pulls == []
-    click(page, "Build plan 2")
+    click(page, "Yes, build plan 2")
     expect(card.get_by_text("Waiting for your merge")).to_be_visible(timeout=20_000)
     link = card.get_by_role("link", name="Review pull request #1")
-    expect(page.get_by_role("button", name="Build")).to_have_count(0)
+    expect(page.get_by_role("button", name="build plan")).to_have_count(0)
     assert world.access() == start
+    # The pull request lists the same steps, in the same words.
+    steps = re.findall(r"^- (.+)$", world.github.pull(1)["body"], re.M)
+    assert len(steps) == 4 and all(any(f.startswith(f"{s}.") for f in four) for s in steps)
     shot(page, "4-pull-request")
 
     # The person merges it on GitHub, and comes back to the page.
@@ -338,21 +353,19 @@ def test_the_page_in_a_browser(cat, page):
     # Plan 3 was written for the access before that, so it is redone.
     page.get_by_role("button", name="Plan 3", exact=True).click()
     expect(card.get_by_text("Outdated")).to_be_visible()
-    expect(page.get_by_role("button", name="Build")).to_have_count(0)
+    expect(page.get_by_role("button", name="build plan")).to_have_count(0)
     click(page, "Redo plan 3")
-    expect(page.get_by_role("button", name="Build plan 4")).to_be_visible(timeout=20_000)
-    gone = card.get_by_role("listitem").filter(has_text="dev-reader → client-table")
-    expect(gone).to_have_text("Removedev-reader → client-tableAlso denied on the table")
+    expect(page.get_by_role("button", name="Yes, build plan 4")).to_be_visible(timeout=20_000)
+    gone = card.get_by_role("listitem").filter(has_text="dev-reader's access to client-table")
+    expect(gone).to_contain_text("deny it on the table so it stays away")
 
     # Overruling the owner of a table is an ordinary plan, with a label.
     page.get_by_label("Ask a question").fill("Let client-reader read the dev-table")
     click(page, "Send")
-    asked = card.get_by_role("listitem").filter(has_text="client-reader → dev-table")
-    expect(asked).to_have_text(
-        "Allowclient-reader → dev-tableOverrules the table's owner", timeout=20_000
-    )
+    asked = card.get_by_role("listitem").filter(has_text="Let client-reader read dev-table")
+    expect(asked).to_contain_text("overrules the table's owner", timeout=20_000)
     shot(page, "6-overrule")
-    click(page, "Build plan 5")
+    click(page, "Yes, build plan 5")
     expect(card.get_by_text("Waiting for your merge")).to_be_visible(timeout=20_000)
     assert not world.access().works("client-reader/dev-table")
     world.github.merge(2)  # the deployment has not run yet
@@ -420,10 +433,10 @@ def test_a_sign_in_that_runs_out_leads_back_to_the_same_place(page):
     page.get_by_role("button", name="Plan 1", exact=True).click()
     before = page.world.access()
     page.route("**/api/**", lambda route: route.fulfill(**refuse))
-    click(page, "Build plan 1")
+    click(page, "Yes, build plan 1")
     expect(dialog).to_be_visible()
     back_in()
-    expect(page.get_by_role("button", name="Build plan 1")).to_be_enabled()
+    expect(page.get_by_role("button", name="Yes, build plan 1")).to_be_enabled()
     assert (page.world.access(), page.world.github.pulls) == (before, [])
 
     # The server took this one, and the time ran out while the agent was working.

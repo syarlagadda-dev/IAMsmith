@@ -141,8 +141,9 @@ for this page and not expired. Only invited people get in, because anyone who do
 A sign-in lasts an hour. When it runs out, the page asks you to sign in again and then brings you back to the
 same chat and plan, with any unsent message still in the box. It never presses Build for you.
 
-**What you see is what gets built.** The page draws the plan from the same data it sends when you
-press Build, and not from what the agent says about it. A newer plan cannot slip in. It also lists what the
+**What you see is what gets built.** A plan reads as "I will: remove client-reader's access to admin-table... Should I?",
+and never as code. The page writes those sentences itself, from the same data it sends when you
+press Build, and not from what the agent says about it. The pull request lists the same steps in the same words. A newer plan cannot slip in. It also lists what the
 plan does not deal with.
 
 **The server is trusted, within limits.** It holds the GitHub key, so if its code were hijacked it could open

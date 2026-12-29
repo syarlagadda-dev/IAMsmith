@@ -297,16 +297,33 @@ const KINDS = {
   first_time: "First use", unusual_volume: "Unusual volume", blocked: "Working as intended",
 };
 
-/** What a plan does. The label is worked out here and not by the agent. */
-const VERBS = { remove: "Remove", deny: "Remove", allow: "Allow", confirm: "Keep" };
-function changes(p) {
-  const label = (verb, a) => {
-    if (verb === "allow" && denies(p.before, a)) return "Overrules the table's owner";
-    return { deny: "Also denied on the table", confirm: "Noted as intended" }[verb];
+/** One step of a plan. The pull request says it in the same words, see `sentence` in change.py. */
+function sentence(verb, a) {
+  const [reader, table] = clean(a, 80).split("/");
+  return {
+    remove: `Remove ${reader}'s access to ${table}`,
+    deny: `Remove ${reader}'s access to ${table}, and deny it on the table so it stays away`,
+    allow: `Let ${reader} read ${table}`,
+    confirm: `Leave ${reader}'s access to ${table} as it is, and note that you want it`,
+  }[verb];
+}
+const BECAUSE = {
+  conflict: "The table's owner denies it, so the role should not allow it.",
+  missing: "It keeps trying, and no owner denies it.",
+  unused: "Nobody used it in the whole period.",
+};
+
+/** What a plan does, in sentences. They are worked out here from what Build sends, and not by the agent. */
+function steps(p) {
+  const why = (verb, a) => {
+    if (verb === "allow" && denies(p.before, a)) return "This overrules the table's owner, who denies it.";
+    return pending(p) && ["allow", "remove"].includes(verb) ? BECAUSE[findings().find((f) => about(f) === a)?.kind] : null;
   };
-  return h("ul", { className: "changes" }, Object.entries(VERBS).flatMap(([verb, word]) =>
-    p.edits[verb].map((a) => h("li", {}, h("strong", {}, word), pair(a),
-      label(verb, a) ? h("span", { className: "label" }, label(verb, a)) : null))));
+  const step = (verb, a) => h("li", {}, `${sentence(verb, a)}.`,
+    why(verb, a) ? h("span", { className: "why" }, ` ${why(verb, a)}`) : null);
+  return h("div", {},
+    h("p", {}, pending(p) ? "I will:" : "This plan was to:"),
+    h("ol", { className: "will" }, ["remove", "deny", "allow", "confirm"].flatMap((v) => p.edits[v].map((a) => step(v, a)))));
 }
 
 /** The access this plan leads to. The server works it out again when it is built. */
@@ -359,12 +376,12 @@ function planSection() {
     all.length > 1 ? h("div", { className: "actions tabs" }, all.map(tab)) : null,
     h("h3", {}, `Plan ${p.number}`,
       h("span", { className: "status" }, p.status)),
-    // Drawn from what Build sends, never from what the agent says about it in the chat.
-    changes(p),
+    steps(p),
     pending(p) ? leftovers(p) : null,
-    h("p", { className: "soft" }, "The agent's own words, which may be wrong:"),
-    h("blockquote", {}, clean(p.reason, 300)),
-    pending(p) ? h("details", {}, h("summary", {}, "Access afterwards"), matrix(afterwards(p))) : null,
+    h("p", { className: "soft" }, "Why, in the agent's own words, which may be wrong:"),
+    h("blockquote", {}, clean(p.reason, 600)),
+    pending(p) ? h("details", {}, h("summary", {}, "Who can read what afterwards"), matrix(afterwards(p))) : null,
+    buildable(p) ? h("p", { className: "ask" }, "Should I?") : null,
     planActions(p));
 }
 
@@ -397,11 +414,11 @@ function planActions(p) {
       open ? soft("It holds exactly this plan. Merging it on GitHub changes the access.") : null);
   }
   const older = state.pulls?.find((x) => x.state === "open");
-  const node = button(`Build plan ${p.number}`, () => build(p), "main");
+  const node = button(`Yes, build plan ${p.number}`, () => build(p), "main");
   if (!state.github) node.disabled = true;
   return h("div", { className: "actions" }, node, soft(
     !state.github ? "This page cannot reach GitHub. If its key is not stored yet, run connect-github.sh."
-      : `Opens a pull request with exactly this plan. Nothing changes until you merge it.${
+      : `Opens a pull request with exactly these steps. Nothing changes until you merge it. To change something, tell the agent.${
         older ? ` Pull request #${older.number} is closed instead.` : ""}`));
 }
 
@@ -438,8 +455,8 @@ function findingSection() {
 
 const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const listed = (value) => (Array.isArray(value) ? value.map(String) : []);
-const editWords = (input) => ["allow", "remove", "deny", "confirm"].filter((v) => listed(input[v]).length)
-  .map((v) => `${v} ${listed(input[v]).map(pair).join(", ")}`).join("; ") || "nothing";
+const editWords = (input) => ["remove", "deny", "allow", "confirm"]
+  .flatMap((v) => listed(input[v]).map((a) => sentence(v, a))).join(". ") || "nothing";
 
 /** What each tool did, in words. The names and arguments were picked by the model. */
 const TOOLS = {
@@ -450,7 +467,7 @@ const TOOLS = {
     return `Asked the collector about ${pair(`${input.function}/${input.table}`)} over ${count(Number(input.days), "day", "days")}: ${sum("worked")} worked, ${sum("refused")} refused.`;
   },
   test_change: (_e, input) => `Tested a change: ${editWords(input)}.`,
-  propose_change: (_e, input) => `Wrote a plan: ${editWords(input)}.`,
+  propose_change: (e) => `Wrote plan ${Number(e.result.plan)}.`,
 };
 
 function toolStep(e) {

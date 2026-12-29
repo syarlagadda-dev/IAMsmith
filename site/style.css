@@ -69,10 +69,11 @@ tbody th { font-weight: 600; white-space: nowrap; }
 td.excess { background: var(--wrong-bg); color: var(--wrong); font-weight: 600; }
 td.missing { background: var(--gap-bg); color: var(--gap); font-weight: 600; }
 td.no { color: var(--soft); }
-.changes { list-style: none; margin: 0 0 1rem; padding: 0; }
-.changes li { padding: .35rem 0; }
+.will { margin: 0 0 1rem; padding-left: 1.4rem; }
+.will li { padding: .35rem 0; }
+.why { color: var(--soft); }
+.ask { font-weight: 600; margin: 1rem 0 0; }
 .label { margin-left: .75rem; padding: .1rem .5rem; border-radius: 4px; background: var(--gap-bg); color: var(--gap); font-size: .875rem; }
-.changes strong { display: inline-block; min-width: 5.5rem; }
 .label.quiet { background: transparent; color: var(--soft); border: 1px solid var(--line); }
 .findings { list-style: none; margin: 0; padding: 0; }
 .findings li { padding: .6rem 0; border-bottom: 1px solid var(--line); }
