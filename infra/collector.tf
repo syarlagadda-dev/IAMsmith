@@ -22,7 +22,7 @@ resource "aws_lambda_function" "collector" {
   runtime          = "python3.13"
   architectures    = ["arm64"]
   timeout          = 90
-  memory_size      = 256
+  memory_size      = 1024 # more memory also means a faster processor
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
   tags             = { Component = "collector" }

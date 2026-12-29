@@ -1,12 +1,13 @@
 """The collector: what it counts, what it finds, what it emails, and the made-up past."""
 
 import json
+import threading
 import time
 from datetime import UTC, datetime
 
 import pytest
 
-from iamsmith import access, reader, reset, scenario
+from iamsmith import access, reader, reset, scenario, tools
 from iamsmith.access import Access
 from iamsmith.collector import DAY, SETTINGS, Activity, Question, findings, load_note
 from iamsmith.sim import ACCOUNT, World, starting
@@ -289,3 +290,39 @@ def test_worlds_can_start_elsewhere(cat):
     start = Access(frozenset(["dev-reader/client-table"]), frozenset(), {})
     with World(cat, start=start) as world:
         assert world.access() == start
+
+
+def test_logs_in_many_small_pages_give_the_same_answers(cat, world):
+    """The real CloudWatch gives about three lines per page, half a second apart, one table after
+    the other. The page took a minute to load, and missed all but ten pages of the agent's steps."""
+    world.ask(tools.REVIEW)
+    look, session = world.web(), world.session()
+    kept = ("since", "agent", "tables", "access", "problems")
+    case, state = world.collect(FIND), look.respond("GET", "/api/state", session, "")[1]
+
+    at_once, most, asked, lock = 0, 0, [], threading.Lock()
+
+    def begin(params, **_):
+        nonlocal at_once, most
+        with lock:
+            at_once += 1
+            most = max(most, at_once)
+            asked.append(params["startTime"])
+        time.sleep(0.02)
+        return params | {"limit": 3}
+
+    def end(**_):
+        nonlocal at_once
+        with lock:
+            at_once -= 1
+
+    for role in ("web", "collector"):
+        events = world.client(role, "logs").meta.events
+        events.register("provide-client-params.cloudwatch-logs.FilterLogEvents", begin)
+        events.register("after-call.cloudwatch-logs.FilterLogEvents", end)
+    slow = world.collect(FIND)
+    assert slow | {"at": 0} == case | {"at": 0} and len(asked) > 30 and most == len(cat.tables)
+    status, again = look.respond("GET", "/api/state", session, "")
+    assert status == 200 and {k: again[k] for k in kept} == {k: state[k] for k in kept}
+    assert most == len(cat.tables) + 1 and len(state["agent"]) > 3
+    assert min(asked) >= case["round"]  # nothing older than this round is searched

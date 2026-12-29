@@ -69,7 +69,7 @@ def reset(
 
 def _arrived(logs, cat: Catalog, table: str, start: int) -> int:
     now = int(time.time() * 1000)
-    return sum(line["made_up"] for line in round_lines(logs, cat, table, start, now))
+    return sum(line["made_up"] for line in round_lines(logs, cat, start, now, table))
 
 
 def _asked_at(event: dict) -> int:

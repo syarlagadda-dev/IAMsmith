@@ -179,7 +179,12 @@ async function until(done, seconds, late = "Still waiting for logs. Refresh in a
   const end = Date.now() + seconds * 1000;
   do {
     await new Promise((resolve) => setTimeout(resolve, 2000));
-    await load();
+    try {
+      await load();
+    } catch (problem) {
+      if (problem.error === "sign_in") throw problem;
+      continue; // one slow answer is no reason to stop looking
+    }
     if (!state) return;
     if (done()) return;
   } while (Date.now() < end);

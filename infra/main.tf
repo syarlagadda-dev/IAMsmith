@@ -172,7 +172,7 @@ resource "aws_lambda_function" "this" {
   runtime          = "python3.13"
   architectures    = ["arm64"]
   timeout          = each.value.timeout
-  memory_size      = 256
+  memory_size      = 1024 # more memory also means a faster processor
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
   tags             = { Component = contains(local.readers, each.key) ? "reader" : each.key }
