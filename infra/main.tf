@@ -153,7 +153,7 @@ locals {
       reset       = { role = aws_iam_role.reset.arn, module = "reset", env = {}, timeout = 180 }
       web = { role = aws_iam_role.web.arn, module = "web", env = {
         ACCOUNT_ID = local.account_id
-        AGENT_ARN  = aws_bedrockagentcore_agent_runtime.agent.agent_runtime_arn
+        AGENT_ARN  = join("", aws_bedrockagentcore_agent_runtime.agent[*].agent_runtime_arn) # empty without one
         CONFIRMED  = jsonencode(local.confirmed)
         ISSUER     = "https://${aws_cognito_user_pool.page.endpoint}"
       }, timeout = 60 }

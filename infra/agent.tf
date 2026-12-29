@@ -81,7 +81,11 @@ resource "aws_s3_object" "agent" {
 
 # --- Runtime --------------------------------------------------------------------------------
 
+# AWS does not let this new account create agents yet (its limit is 0). Until it does, everything else is
+# deployed without the agent. Then undo the commit that
+# added this.
 resource "aws_bedrockagentcore_agent_runtime" "agent" {
+  count              = 0
   agent_runtime_name = "${replace(local.prefix, "-", "_")}_agent"
   description        = "Reviews who can read what and writes plans to fix it"
   role_arn           = aws_iam_role.agent.arn
@@ -120,7 +124,8 @@ resource "aws_bedrockagentcore_agent_runtime" "agent" {
 
 # Whatever the process prints, such as a crash. AgentCore picks the name.
 resource "aws_cloudwatch_log_group" "runtime" {
-  name              = "/aws/bedrock-agentcore/runtimes/${aws_bedrockagentcore_agent_runtime.agent.agent_runtime_id}-DEFAULT"
+  count             = 0
+  name              = "/aws/bedrock-agentcore/runtimes/${aws_bedrockagentcore_agent_runtime.agent[count.index].agent_runtime_id}-DEFAULT"
   retention_in_days = 30
   tags              = { Component = "agent" }
 }

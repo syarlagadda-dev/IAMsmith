@@ -10,7 +10,7 @@ import pytest
 from botocore.exceptions import ClientError
 from playwright.sync_api import expect, sync_playwright
 
-from iamsmith import access, audit, local, scenario
+from iamsmith import access, audit, local, scenario, web
 from iamsmith.catalog import DEFAULT_PATH
 from iamsmith.signin import NotSignedIn, SignIn, encode
 from iamsmith.sim import ACCOUNT, PERSON, UserPool, World, user_pool
@@ -74,10 +74,23 @@ def test_made_up_keys_do_not_cause_a_flood_of_requests(cat):
 
 
 def test_a_busy_agent_says_so(world):
-    web = world.web()
-    web.ask_agent = lambda _session, _request: {"ok": False, "error": "busy"}
-    answer = web.respond("POST", "/api/chat", world.session(), '{"text": "hi"}')
+    server = world.web()
+    server.ask_agent = lambda _session, _request: {"ok": False, "error": "busy"}
+    answer = server.respond("POST", "/api/chat", world.session(), '{"text": "hi"}')
     assert answer == (409, {"error": "busy"})
+
+
+def test_without_an_agent_the_page_says_so(world, monkeypatch):
+    ready = world.web()
+    monkeypatch.setattr(web, "_sign_in", lambda *_: ready.sign_in)
+    monkeypatch.setattr(web, "_github", lambda: ready.github)
+    settings = {"ISSUER": "", "CONFIRMED": "{}", "ACCOUNT_ID": ACCOUNT, "AGENT_ARN": ""}
+    for name, value in {**settings, "AWS_DEFAULT_REGION": "us-east-1"}.items():
+        monkeypatch.setenv(name, value)
+    event = {"requestContext": {"http": {"method": "POST"}}, "rawPath": "/api/review",
+             "headers": {"x-iamsmith-session": world.session()}}  # fmt: skip
+    answer = web.handler(event, None)
+    assert (answer["statusCode"], json.loads(answer["body"])) == (503, {"error": "no_agent"})
 
 
 def test_a_reset_starts_a_new_agent_session(world):
