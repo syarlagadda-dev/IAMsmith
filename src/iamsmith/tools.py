@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 from . import access
 from .access import Access
@@ -128,7 +128,7 @@ ASK = (
 )
 # Asking once too often costs one step. Missing it leaves the person without a button.
 MEANS_CHANGE = re.compile(
-    r"\bpropos|\bplan\b|\bbuild\b|\b(allow|remove|deny|confirm)\b", re.IGNORECASE
+    r"\bpropos|\bplan\b|\bpull request\b|\bbuild\b|\b(allow|remove|deny|confirm)\b", re.IGNORECASE
 )
 
 
@@ -181,10 +181,20 @@ class Toolbox:
         except ToolError as error:
             return {"error": str(error)}
 
+    def _decided(self) -> bool:
+        """Did the person just say of one thing that stands out whether it is fine?"""
+        if not (SAYS_FINE.search(self.asked) or SAYS_GONE.search(self.asked)):
+            return False
+        return any(
+            f["kind"] in QUESTIONS and f["function"] in self.asked and f["table"] in self.asked
+            for f in self._case()["findings"]
+        )
+
     def loose_end(self, said: str) -> str | None:
         """What to tell a model that is about to stop having only talked about a plan."""
         if not self.proposal:
-            if WORDS_ONLY in self.reminded or not MEANS_CHANGE.search(said):
+            decided = self._decided()  # they just settled something, which belongs in a plan
+            if WORDS_ONLY in self.reminded or not (decided or MEANS_CHANGE.search(said)):
                 return None
             self.reminded.add(WORDS_ONLY)
             return WORDS_ONLY
@@ -198,7 +208,10 @@ class Toolbox:
         return LEFT_OPEN.format(left=names, asked=self.asked)
 
     def correction(self, said: str) -> str | None:
-        """What the page adds when the model says that it did something. It can only write plans."""
+        """What the page adds when the model leaves out something that the person must know: whom
+        the plan overrules, and that nothing was done. It can only write plans."""
+        if self.proposal and self.proposal.lifts and not re.search(r"overrul|overrid", said, re.I):
+            return f"This plan overrules the table's owner, who denies {_and(self.proposal.lifts)}."
         if not CLAIMS.search(said):
             return None
         if not self.proposal:
@@ -347,6 +360,10 @@ class Toolbox:
         heard = f'The person just said: "{self.asked}" '
         next_ = {"next": heard + " ".join(advice)} if advice else {}
         return {**written, **leaves, **next_}
+
+
+def _and(names: Iterable[str]) -> str:
+    return ", ".join("{} access to {}".format(*name.split("/")) for name in names)
 
 
 def in_place(p: Change, live: Access) -> bool:

@@ -189,6 +189,26 @@ def test_a_claim_that_nothing_backs_is_corrected(world, claim):
     assert not [e for e in events if e["event"] == "note"]
 
 
+def test_the_person_always_hears_that_a_plan_overrules_an_owner(world):
+    """A real model wrote that such a plan respects the owner's deny."""
+    plan = ("propose_change", {"allow": ["client-reader/dev-table"], "repository": HERE})
+    asked = "Give client-reader the dev-table too"
+    _, events = ask(world, asked, Script(plan, says="It respects the owner's deny."))
+    [note] = [e["text"] for e in events if e["event"] == "note"]
+    assert note.endswith("owner, who denies client-reader access to dev-table.")
+    _, events = ask(world, asked, Script(plan, says="It overrules the owner."))
+    assert not [e for e in events if e["event"] == "note"]
+
+
+def test_a_model_that_forgets_what_was_just_decided_is_reminded(world):
+    model = Script(says="Everything else is fine.")
+    ask(world, "admin-reader reading client-table is fine.", model)
+    assert "You have not written a plan" in str(model.seen[-1])
+    model = Script(says="It has no permission.")
+    ask(world, "Why can't dev-reader read dev-table? Is that fine?", model)
+    assert "You have not written a plan" not in str(model.seen[-1])
+
+
 def test_a_model_that_ran_out_of_room_gets_another_try(world):
     """A real model thought in circles, and then its message was empty."""
     model = Script(says="It is allowed.")
