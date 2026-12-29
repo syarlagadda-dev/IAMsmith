@@ -600,3 +600,5 @@ def test_the_score_reads_the_hyphens_that_the_model_writes():
     assert evals._asks(said, odd) and not evals._asks("Is dev\u2011table fine?", odd)
     assert evals._asks("admin-reader read client-table for the first time. Is that fine?", odd)
     assert not evals._asks("admin-reader reading client-table looks fine. Go ahead?", odd)
+    said = "admin-reader on client-table is unusual; let me know if you want to confirm it."
+    assert evals._asks(said, odd)
