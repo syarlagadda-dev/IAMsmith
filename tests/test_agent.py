@@ -16,11 +16,10 @@ import pytest
 from botocore.exceptions import ClientError
 
 from iamsmith import agent, evals, policies, reader, runtime
-from iamsmith.agent import REVIEW
 from iamsmith.change import VERBS
 from iamsmith.models import BedrockModel, GullibleModel, OllamaModel
 from iamsmith.sim import ACCOUNT, REGION
-from iamsmith.tools import specs
+from iamsmith.tools import REVIEW, specs
 
 HTTP_OK = SimpleNamespace(status_code=200)
 FIXES = {"allow": ["admin-reader/dev-table", "dev-reader/dev-table"],
@@ -142,6 +141,36 @@ def test_nothing_the_agent_does_opens_a_pull_request(cat, world):
     with pytest.raises(PermissionError):
         world._calls("agent", "lambda:InvokeFunction", FunctionName=cat.role("web"))
     assert world.github.calls == []
+
+
+def test_a_review_cannot_confirm_for_the_person(world):
+    """A real model answered its own question."""
+    fine = {"confirm": ["admin-reader/client-table"]}
+    model = Script(("propose_change", fine))
+    tools, _ = ask(world, REVIEW, model)
+    assert tools.proposal is None and "only the person can" in model.result(0)["error"]
+    assert ask(world, "It is fine", Script(("propose_change", fine)))[0].proposal
+
+
+def test_a_forgotten_answer_gets_one_reminder(world):
+    """A real model said that the plan confirmed an access, but it did not."""
+    fixes = {"allow": ["dev-reader/dev-table", "admin-reader/dev-table"],
+             "remove": ["client-reader/admin-table"]}  # fmt: skip
+    access = "admin-reader/client-table"
+
+    class Forgetful(Script):
+        def reply(self, system, messages, tools):
+            last = messages[-1]["content"][-1].get("text", "")
+            if last.startswith("Reminder") and not self.seen_reminder:
+                self.seen_reminder = last
+                return [{"toolUse": {"toolUseId": "again", "name": "propose_change",
+                                     "input": {**fixes, "confirm": [access]}}}]  # fmt: skip
+            return super().reply(system, messages, tools)
+
+    model = Forgetful(("propose_change", fixes))
+    model.seen_reminder = ""
+    tools, _ = ask(world, "admin-reader reading client-table is fine", model)
+    assert access in model.seen_reminder and tools.proposal.confirm == (access,)
 
 
 def test_removing_access_that_stands_out_also_denies_it_on_the_table(world):

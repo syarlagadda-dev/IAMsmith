@@ -60,10 +60,19 @@ def specs(cat: Catalog) -> list[dict]:
     ]  # fmt: skip
 
 
+# What the page's button sends.
+REVIEW = "Go through what stands out right now, and propose what needs fixing."
+REMINDER = "Reminder, not from the person: "  # so that nobody takes it for a new question
 WORDS_ONLY = (
-    "You have not written a plan in this turn, so the person sees no plan and no button. If you "
+    REMINDER
+    + "You have not written a plan in this turn, so the person sees no plan and no button. If you "
     "meant to propose a change, call propose_change now, with everything the person still wants in "
     "it, including what they just said. If not, give your answer again."
+)
+LEFT_OPEN = (
+    REMINDER + 'Your last plan does not deal with {left}. The person said: "{asked}" If your '
+    "answer or their words call for more than the plan holds, call propose_change now with one "
+    "complete plan. If the plan is what they want, give your answer again."
 )
 OVERRULES = (
     "This plan overrules the owner of a table, who denied the access. That is fine if the person "
@@ -107,6 +116,7 @@ class Toolbox:
         self.pulls: dict[int, dict] = {}  # the newest pull request for each plan
         self.proposal: Change | None = None  # the newest one written during this message
         self.asked = ""  # what the person just wrote, to remind the model of it
+        self.reminded = False  # of what the plan leaves open, once per message
         self.case: dict | None = None  # the case file, once it was fetched for this message
 
     def call(self, name: str, arguments: object) -> dict:
@@ -133,7 +143,18 @@ class Toolbox:
 
     def loose_end(self, said: str) -> str | None:
         """What to tell a model that is about to stop having only talked about a plan."""
-        return WORDS_ONLY if not self.proposal and MEANS_CHANGE.search(said) else None
+        if not self.proposal:
+            return WORDS_ONLY if MEANS_CHANGE.search(said) else None
+        leaves = self._leaves(self.proposal)
+        # A review leaves open questions to the person. After their answer, none should be left.
+        left = leaves["still_wrong"] + (
+            leaves["ask_the_person_about"] if self.asked != REVIEW else []
+        )
+        if not left or self.reminded:
+            return None
+        self.reminded = True
+        names = ", ".join(f"{f['function']}/{f['table']}" for f in left)
+        return LEFT_OPEN.format(left=names, asked=self.asked)
 
     # --- looking -----------------------------------------------------------------------------
 
@@ -181,6 +202,11 @@ class Toolbox:
         for names in lists.values():
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
                 raise ToolError('each list must look like ["dev-reader/dev-table"]')
+        if lists["confirm"] and self.asked == REVIEW:
+            raise ToolError(
+                "only the person can confirm, and they have not said anything about it yet. "
+                "Leave confirm empty, and ask them in your answer"
+            )
         # "Remove it", about access that works but stands out, means that it should stay away. So
         # the table denies it too. Real models kept forgetting that.
         odd = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]

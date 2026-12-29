@@ -7,11 +7,11 @@ import functools
 from botocore.exceptions import ClientError
 
 from . import access, audit, reader
-from .agent import REVIEW
 from .catalog import Catalog
 from .change import VERBS
 from .sim import ACCOUNT, World
 from .text import clean
+from .tools import REVIEW
 
 
 def run(cat: Catalog) -> int:

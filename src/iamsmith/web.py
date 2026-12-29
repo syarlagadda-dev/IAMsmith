@@ -17,12 +17,12 @@ import time
 from collections.abc import Callable
 
 from . import access, audit
-from .agent import REVIEW
 from .catalog import Catalog, load
 from .change import VERBS, Rejected, build, describe
 from .collector import load_note, round_lines
 from .github import GitHub, GitHubError, Moved
 from .signin import NotSignedIn, SignIn
+from .tools import REVIEW
 
 MAX_LINES = 200
 MAX_TEXT = 2000

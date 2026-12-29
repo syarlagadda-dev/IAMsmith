@@ -17,7 +17,6 @@ from .tools import Toolbox, specs
 MAX_REMINDERS = 2
 MAX_STEPS = 20  # model calls per message, so a confused model cannot run up a bill
 MAX_MEMORY = 20  # earlier messages it is shown
-REVIEW = "Go through what stands out right now, and propose what needs fixing."
 SYSTEM = """You are IAMsmith, a security agent. You look after which tables a few AWS Lambdas can
 read.
 

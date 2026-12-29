@@ -11,6 +11,7 @@ import re
 import urllib.request
 
 from .change import VERBS
+from .tools import REMINDER
 
 
 class BedrockModel:
@@ -194,7 +195,8 @@ class RuleModel:
         """What the person asked last, and the results of the tools called since, by name."""
         start = max(
             i for i, m in enumerate(messages)
-            if m["role"] == "user" and any("text" in b for b in m["content"])
+            if m["role"] == "user"
+            and any("text" in b and not b["text"].startswith(REMINDER) for b in m["content"])
         )  # fmt: skip
         names, done = {}, {}
         for block in (b for m in messages[start:] for b in m["content"]):

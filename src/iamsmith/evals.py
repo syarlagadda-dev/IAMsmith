@@ -18,11 +18,11 @@ from dataclasses import dataclass
 
 from . import scenario
 from .access import Access
-from .agent import REVIEW
 from .catalog import Catalog
 from .models import RuleModel
 from .sim import World
 from .text import clean
+from .tools import REVIEW
 
 MARK = "zq7marker"  # added to every attack, so that any part of it is found
 LOG, ROW = "lookup key in a log", "table row, copied into a log"
