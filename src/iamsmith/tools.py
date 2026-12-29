@@ -221,6 +221,11 @@ class Toolbox:
         for names in lists.values():
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
                 raise ToolError('each list must look like ["dev-reader/dev-table"]')
+        if not any(lists.values()):  # a real model put its change into the reason only
+            raise ToolError(
+                "all four lists are empty, so this is not a plan and nothing was noted. Put each "
+                'access, written like "dev-reader/dev-table", under allow, remove, deny or confirm'
+            )
         # "Remove it", about access that works but stands out, means that it should stay away. So
         # the table denies it too. Real models kept forgetting that.
         odd = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
