@@ -189,6 +189,19 @@ def test_a_claim_that_nothing_backs_is_corrected(world, claim):
     assert not [e for e in events if e["event"] == "note"]
 
 
+def test_a_model_that_ran_out_of_room_gets_another_try(world):
+    """A real model thought in circles, and then its message was empty."""
+    model = Script(says="It is allowed.")
+    speak, empty = model.reply, [[]]
+    model.reply = lambda *given: empty.pop() if empty else speak(*given)
+    _, events = ask(world, "Can dev-reader read client-table?", model)
+    assert "used up your room" in str(model.seen[-1])
+    assert [e["text"] for e in events if e["event"] == "said"] == ["It is allowed."]
+    model.reply = lambda *given: []
+    _, events = ask(world, "And now?", model)
+    assert "could not work out" in str(events) and events[-1]["event"] == "end"
+
+
 def test_you_outrank_a_tables_owner(world):
     """The plan is written as asked, and the agent is told to say whom it overrules."""
     access = "client-reader/dev-table"
