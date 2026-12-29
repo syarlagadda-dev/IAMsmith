@@ -71,7 +71,8 @@
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector",
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-repo-finder",
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-reset",
-        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-web"
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-web",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-agent"
       ]
     },
     {

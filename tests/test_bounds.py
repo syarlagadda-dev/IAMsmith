@@ -90,6 +90,7 @@ def on(sid, **changes):
         ("iamsmith-deploy-page", allow("ssm:*")),
         ("iamsmith-web-boundary", allow("dynamodb:GetItem")),
         ("web", on("RunFunctions", Resource="*")),
+        ("web", on("ReadPage", Resource="*")),
         ("web", on("ReadGitHubKey", Resource="*")),
         ("web", on("DecryptGitHubKey", Condition=None)),
         ("iamsmith-plan", on("ReadSetup", Resource="*")),

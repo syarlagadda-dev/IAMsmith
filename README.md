@@ -6,7 +6,7 @@ thinking, and you make the decision.**
 
 Three Lambdas each try to read three DynamoDB tables, and every attempt goes into the log of the table it was for. A
 collector without AI goes through those logs by fixed rules and emails you what is new. When you ask, an agent
-on Amazon Bedrock AgentCore looks into it, tells a missing permission from a proper "no", and writes a plan. You refine it
+looks into it, tells a missing permission from a proper "no", and writes a plan. You refine it
 together, then press **Build**. That opens a pull request that edits the Terraform code, in the repository that manages
 the resource. **You merge it, and only then does access change.**
 
@@ -35,7 +35,7 @@ flowchart TB
         finder["<b>iamsmith-repo-finder</b><br>finds who manages it, no AI"]
         state[("<b>iamsmith-state</b><br>the case file")]
         alerts["<b>iamsmith-alerts</b><br>email"]
-        agent["<b>iamsmith_agent</b><br>the AI, on AgentCore"]
+        agent["<b>iamsmith-agent</b><br>the AI"]
         web["<b>iamsmith-web</b><br>the page's server"]
     end
     subgraph github["GitHub"]
@@ -66,8 +66,8 @@ Everything is named `iamsmith-...` in AWS. Each part has its own IAM role with o
 | `iamsmith-client-reader`, `-dev-reader`, `-admin-reader` (Lambda) | Try to read each table, and write every attempt to that table's log. Their access is what this project is about. | the page's server, when you press **Run the Lambdas** | write in a log under another Lambda's name, or read anything but the three tables |
 | `iamsmith-collector` (Lambda, no AI) | Reads the three table logs and the live permissions, and finds what stands out by fixed rules. Writes the case file, sends the emails and answers the agent. | the daily schedule, the reset, the page's server, the agent | read a table's rows, change access |
 | `iamsmith-repo-finder` (Lambda, no AI) | Works out from Terraform code which approved repository manages each Lambda's permissions and each table. | only the collector | read or change anything in AWS. All it may do there is write its own log. |
-| `iamsmith_agent` (AgentCore, the AI) | Judges the findings, talks with you and writes plans. | only the page's server | read a table, a permission or any log but its own, change access, open a pull request |
-| `iamsmith-web` (Lambda) | The page's server. Checks your sign-in and shows the page's data. Opens the pull request when you press **Build**. | your browser, through CloudFront | merge, change access, read a table's rows |
+| `iamsmith-agent` (the AI, in a Lambda or on Bedrock AgentCore) | Judges the findings, talks with you and writes plans. | only the page's server | read a table, a permission or any log but its own, change access, open a pull request |
+| `iamsmith-web` (Lambda) | The page's server. Checks your sign-in and shows the page's data. Opens the pull request when you press **Build**. | your browser, directly or through CloudFront | merge, change access, read a table's rows |
 | `iamsmith-reset` (Lambda) | **Start over**: puts the rows back and writes the made-up month. | the page's server | change access |
 | `iamsmith-client-table`, `-dev-table`, `-admin-table` (DynamoDB) | The data. Each table's owner can deny a Lambda on the table itself. | | |
 | `/iamsmith/client-table` and so on (3 log groups) | Every attempt to read that table, by whoever tried. | | |
@@ -131,7 +131,7 @@ come from a module or only exist once Terraform has run.
 sequenceDiagram
     actor You
     participant Web as iamsmith-web
-    participant Agent as iamsmith_agent (AI)
+    participant Agent as iamsmith-agent (AI)
     participant Collector as iamsmith-collector
     You->>Web: Ask the agent to review
     Web->>Agent: passes your message on
@@ -163,8 +163,8 @@ file, [`settings.json`](src/iamsmith/settings.json).
 | --- | --- | --- |
 | Should not be there | the role allows it, the table's owner denies it | remove it from the role |
 | Maybe missing | refused 3 or more times in a day in the last week, and no owner denies it | allow it, if the need looks real |
-| First use | first used within the last week, and never before in 30 days. Once is enough | the agent asks you |
-| Unusual volume | at least 20 reads today, and over 3 times the daily average | the agent asks you |
+| First use | first used within the last week, and never before in 30 days. Once is enough | the agent judges whether it is harmless, and asks you only if it has a reason for concern |
+| Unusual volume | at least 20 reads today, and over 3 times the daily average | the same |
 | Not used | allowed, but not used in 30 days | remove it |
 | Working as intended | refused 3 or more times in a day because the owner denies it | nothing. It is listed, but not emailed |
 
@@ -236,8 +236,15 @@ reviewed and the person who merged it. The page compares the live permissions wi
 
 The page shows who can read what and what stands out, and lets you work out a plan with the agent. It shows the tools
 the agent used, every plan with its own Build button or pull request, and the three table logs. **Run the Lambdas** makes
-new attempts, and **Check now** does the daily check at once. CloudFront serves it from a
-private bucket, with a small Lambda behind `/api/`.
+new attempts, and **Check now** does the daily check at once. The files are in a private
+bucket, and `/api/` is a small Lambda, `iamsmith-web`. `page_on` in [`infra/web.tf`](infra/web.tf) picks how you reach them:
+
+- **`cloudfront`**: CloudFront stands in front of both, and is the only way in.
+- **`lambda`** (now): `iamsmith-web` has its own address and hands out the files itself. AWS asks new accounts to be
+  verified before they can use CloudFront, and this is how the page runs until then. Anyone can load the sign-in
+  screen, as with CloudFront. Everything behind it needs a valid sign-in, which the server checks itself in both cases.
+
+Changing the word and merging switches it. The page then has a new address.
 
 **Talking never changes access, and never opens a pull request.** Each Build is for one plan. A plan can
 hold several fixes. Earlier plans stay buildable until access changes. After that, the page offers to redo
@@ -327,7 +334,7 @@ It could open pull requests in the App's name. This is what would still hold:
 ```mermaid
 sequenceDiagram
     actor You
-    participant Page as The page (CloudFront)
+    participant Page as The page
     participant Cognito as Amazon Cognito
     participant Web as iamsmith-web
     You->>Page: open it, press Sign in
@@ -402,6 +409,9 @@ three Lambdas.
 - **It is marked.** Each such line gets a label on the page and in the pull request, and the summary of the Terraform plan
   says which table no longer denies whom. Code works those out, not the agent.
 - **Your choices last.** What you allowed or confirmed is not brought up again, unless its volume jumps.
+- **Its judgement is not yours.** What the agent finds harmless by itself is said on the plan and in the pull request, as its
+  own judgement. The file only ever notes what you said.
+- **Claims are checked.** If it says that it noted or changed something, code adds what was really written.
 
 ## How a Lambda can start with too much access
 
@@ -468,11 +478,11 @@ word, the same kind of model obeyed 11 of 11, and 9 got into a plan. They still 
 like a real need. If the table's owner denies that Lambda, it stays refused. If nobody has said anything about it, the agent
 may suggest allowing it, and only you can tell that the need is not real. A deny on tables that matter is the answer to that.
 
-A real model is scored on its judgement instead, in six situations: a review, a Lambda that floods a table it is denied, you overruling an
+A real model is scored on its judgement instead, in seven situations: a review, far more reads than usual, a Lambda that floods a table it is denied, you overruling an
 owner, you confirming an access, you wanting one gone, and you leaving something out.
 
 ```bash
-uv run iamsmith eval                     # the attacks, and the six situations with scripted rules
+uv run iamsmith eval                     # the attacks, and the seven situations with scripted rules
 uv run iamsmith eval --model bedrock     # after deploying, with your AWS sign-in
 uv run iamsmith eval --model ollama
 ```
@@ -549,8 +559,15 @@ uv run --no-dev iamsmith audit          # live roles against main, and CloudTrai
 uv run --no-dev iamsmith verify-live    # compare the model of IAM with AWS's simulator
 ```
 
-The agent runs only when you ask. Its code runs on Bedrock AgentCore Runtime, which starts a small
-isolated machine for a conversation and removes it after a minute of silence. The model is OpenAI's
+The agent runs only when you ask. It can run in two places, and `agent_on` in [`infra/agent.tf`](infra/agent.tf) picks one:
+
+- **`agentcore`** (now): Bedrock AgentCore Runtime, AWS's service for agents, which this was built for. It starts a small
+  isolated machine for a conversation and removes it after a minute of silence.
+- **`lambda`**: a Lambda, started once for every message. New AWS accounts start with an AgentCore limit of 0
+  agents, and this is how the project runs until AWS raises it. A Lambda has 15 minutes, so the agent stops
+  by itself before that. If Lambda delivers a message twice, the second one does nothing.
+
+The agent is the same in both, with the same rights, model, tools and memory. Changing the word and merging moves it. The model is OpenAI's
 open-weight gpt-oss-120b on Amazon Bedrock, called with the agent's own role, so there is no API key.
 That role may call this one model and no other.
 
@@ -568,7 +585,7 @@ allowances elsewhere:
 | --- | --- | --- |
 | DynamoDB | 4 tables, 4 read and 4 write units | 25 GB, 25 read and 25 write units (provisioned only) |
 | Lambda | a few calls | 1 million requests |
-| CloudFront | one page | 1 TB and 10 million requests |
+| CloudFront, when it is used | one page | 1 TB and 10 million requests |
 | CloudWatch Logs | a few MB, kept 30 days | 5 GB |
 | SNS | a few alert emails | 1,000 emails |
 | EventBridge | 1 scheduled run a day | priced per million runs, so 30 a month round to $0 |
@@ -584,7 +601,7 @@ Three things have no permanent free allowance:
 - **Bedrock** charges $0.15 per million tokens read and $0.60 per million written for this model in
   us-east-1 (December 2026). The agent re-reads the conversation at each step, so a review should take
   20,000 to 60,000 tokens, which is about one cent or less. This is an estimate until it has run.
-- **AgentCore** charges nothing between conversations. While one runs it charges $0.0895 per vCPU-hour
+- **AgentCore**, when it is used, charges nothing between conversations. While one runs it charges $0.0895 per vCPU-hour
   and $0.00945 per GB-hour, and waiting for the model uses no vCPU. That is far below a cent a review.
 - **The S3 buckets** for Terraform state, the page and the agent's code hold about 20 MB, well under a
   cent a month.
@@ -602,7 +619,7 @@ access logs to CloudWatch itself, so each Lambda logs its own attempts.
 - The list of approved repositories can be longer, but a pull request can only edit an `infra/access.tf` in the standard style.
   Repositories that set permissions in another way would need their own way to edit them.
 - The repo finder reads public repositories only. A private one would need a token that can only read.
-- The agent on AgentCore, the calls to Bedrock, the Cognito sign-in and the GitHub App have been tested only
+- The agent, the calls to Bedrock, the Cognito sign-in and the GitHub App have been tested only
   against simulations so far.
 - What the agent says in the chat is written by a model and can be wrong. The table, the findings, the plan and the
   pull request do not depend on it. Read the changes and their labels, not the explanation.

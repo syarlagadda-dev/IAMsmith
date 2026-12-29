@@ -1,7 +1,16 @@
-# The web page: files in a private bucket, a small server in Lambda, CloudFront in front of both.
-# Neither can be reached except through CloudFront. The server shows nothing without a sign-in (signin.tf).
+# The web page: files in a private bucket, and a small server in Lambda. The server shows nothing but those
+# files without a sign-in (signin.tf). People reach both in one of two ways:
 #
+#   cloudfront  CloudFront stands in front of both, and neither can be reached in another way.
+#   lambda      The server's own address, open to everyone, where it hands out the files as well. For accounts that AWS
+#               has not verified for CloudFront yet.
+#
+# Changing this word is the whole switch. It also changes the page's address.
 # Only AWS-managed CloudFront policies are used, because the $0 flat-rate plan refuses custom ones.
+locals {
+  page_on     = "lambda"
+  server_host = "${aws_lambda_function_url.web.url_id}.lambda-url.${var.region}.on.aws"
+}
 
 locals {
   site_bucket = "${local.prefix}-site-${local.account_id}"
@@ -34,25 +43,25 @@ resource "aws_iam_role_policy" "web" {
 
 resource "aws_lambda_function_url" "web" {
   function_name      = aws_lambda_function.this["web"].function_name
-  authorization_type = "AWS_IAM"
+  authorization_type = local.page_on == "cloudfront" ? "AWS_IAM" : "NONE"
 }
 
-# CloudFront needs both. The second counts only for calls that come through the function's URL.
-resource "aws_lambda_permission" "cloudfront_url" {
-  statement_id           = "cloudfront-url"
+# Whoever may call needs both. The second counts only for calls that come through the function's URL.
+resource "aws_lambda_permission" "page_url" {
+  statement_id           = "page-url"
   function_name          = aws_lambda_function.this["web"].function_name
   action                 = "lambda:InvokeFunctionUrl"
-  principal              = "cloudfront.amazonaws.com"
-  source_arn             = aws_cloudfront_distribution.site.arn
-  function_url_auth_type = "AWS_IAM"
+  principal              = local.page_on == "cloudfront" ? "cloudfront.amazonaws.com" : "*"
+  source_arn             = one(aws_cloudfront_distribution.site[*].arn)
+  function_url_auth_type = aws_lambda_function_url.web.authorization_type
 }
 
-resource "aws_lambda_permission" "cloudfront_invoke" {
-  statement_id             = "cloudfront-invoke"
+resource "aws_lambda_permission" "page_invoke" {
+  statement_id             = "page-invoke"
   function_name            = aws_lambda_function.this["web"].function_name
   action                   = "lambda:InvokeFunction"
-  principal                = "cloudfront.amazonaws.com"
-  source_arn               = aws_cloudfront_distribution.site.arn
+  principal                = local.page_on == "cloudfront" ? "cloudfront.amazonaws.com" : "*"
+  source_arn               = one(aws_cloudfront_distribution.site[*].arn)
   invoked_via_function_url = true
 }
 
@@ -73,6 +82,7 @@ resource "aws_s3_bucket_public_access_block" "site" {
 }
 
 data "aws_iam_policy_document" "site" {
+  count = local.page_on == "cloudfront" ? 1 : 0
   statement {
     actions   = ["s3:GetObject"]
     resources = ["${aws_s3_bucket.site.arn}/*"]
@@ -83,14 +93,15 @@ data "aws_iam_policy_document" "site" {
     condition {
       test     = "StringEquals"
       variable = "AWS:SourceArn"
-      values   = [aws_cloudfront_distribution.site.arn]
+      values   = [aws_cloudfront_distribution.site[count.index].arn]
     }
   }
 }
 
 resource "aws_s3_bucket_policy" "site" {
+  count      = local.page_on == "cloudfront" ? 1 : 0
   bucket     = aws_s3_bucket.site.id
-  policy     = data.aws_iam_policy_document.site.json
+  policy     = data.aws_iam_policy_document.site[count.index].json
   depends_on = [aws_s3_bucket_public_access_block.site]
 }
 
@@ -137,6 +148,7 @@ resource "aws_cloudfront_origin_access_control" "this" {
 }
 
 resource "aws_cloudfront_distribution" "site" {
+  count               = local.page_on == "cloudfront" ? 1 : 0
   comment             = local.prefix
   enabled             = true
   is_ipv6_enabled     = true
@@ -152,7 +164,7 @@ resource "aws_cloudfront_distribution" "site" {
 
   origin {
     origin_id                = "server"
-    domain_name              = "${aws_lambda_function_url.web.url_id}.lambda-url.${var.region}.on.aws"
+    domain_name              = local.server_host
     origin_access_control_id = aws_cloudfront_origin_access_control.this["lambda"].id
     custom_origin_config {
       http_port              = 80

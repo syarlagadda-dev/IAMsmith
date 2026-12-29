@@ -17,7 +17,8 @@ from botocore.exceptions import ClientError
 
 from iamsmith import agent, evals, policies, reader, runtime
 from iamsmith.change import VERBS
-from iamsmith.models import BedrockModel, GullibleModel, OllamaModel
+from iamsmith.collector import load_note
+from iamsmith.models import BedrockModel, GullibleModel, OllamaModel, RuleModel
 from iamsmith.sim import ACCOUNT, REGION
 from iamsmith.tools import REVIEW, specs
 
@@ -60,7 +61,8 @@ def test_agent_finds_what_is_wrong_and_changes_nothing(world):
     tools, events = ask(world, REVIEW)
     assert tools.proposal.edits() == FIXES
     said = next(e["text"] for e in events if e["event"] == "said")
-    assert "admin-reader read client-table" in said  # not decided, but asked about
+    # Judged by the agent itself, which does not bother the person with a question.
+    assert "admin-reader/client-table looks harmless to me" in said and "One question" not in said
     assert (world.access(), world.github.calls) == (before, [])
 
 
@@ -93,7 +95,7 @@ def test_a_plan_is_refined_in_the_chat_and_earlier_ones_stay(world):
     assert set(first.allow) - set(second.allow) == {"dev-reader/dev-table"}
     assert second.remove == first.remove
 
-    # The earlier plan can still be built. After the merge, both are outdated.
+    # The earlier plan can still be built. After the merge, neither can.
     number = world.press_build(first, 1)
     pulls = [{"plan": 1, "number": number, "state": "merged"}]
     world.merge(number)
@@ -104,13 +106,122 @@ def test_a_plan_is_refined_in_the_chat_and_earlier_ones_stay(world):
     plans = model.result(0)["plans"]
     keys = ("plan", "allow", "pull_request", "in_place", "outdated")
     assert [tuple(p[k] for k in keys) for p in plans] == [
-        (1, list(first.allow), "merged", True, True),
-        (2, list(second.allow), "none yet", True, True),
+        (1, list(first.allow), "merged", True, False),
+        (2, list(second.allow), "none yet", True, False),
     ]  # fmt: skip
     world.reset()
     model = Script(("list_findings", {}))
     ask(world, "hi", model)
     assert model.result(0)["plans"] == []
+
+
+def test_after_the_merge_it_can_say_that_all_is_done(world):
+    """A real model wrote the finished plan again and again, when asked if everything was fixed."""
+    done = world.ask(REVIEW).proposal
+    world.merge(world.press_build(done))
+    world.run_readers()
+    again = ("propose_change", {"allow": list(done.allow), "remove": list(done.remove)})
+    model = Script(again, says="Yes, there is nothing left to allow.")
+    tools, events = ask(world, "Is everything fixed now?", model)
+    assert tools.proposal is None and "in place already" in model.result(0)["error"]
+    reminders = [m for m in model.seen[-1] if "Reminder" in m["content"][0].get("text", "")]
+    assert len(reminders) == 1 and events[-1]["event"] == "end"
+    assert "nothing left to build" in str([e for e in events if e["event"] == "note"])
+    assert tools.list_findings()["is_anything_wrong"].startswith("No.")
+
+
+def test_a_plan_without_any_access_is_not_called_done(world):
+    """A real model described its change only in the reason, and then said that it was noted."""
+    model = Script(("propose_change", {"reason": "Confirm the first use."}))
+    tools, _ = ask(world, "The first use is fine", model)
+    assert tools.proposal is None and "Only the lists count" in model.result(0)["error"]
+
+
+def test_the_same_plan_again_is_not_a_new_plan(world):
+    """A real model wrote one four times in one answer."""
+    conflict, odd = ["client-reader/admin-table"], ["dev-reader/dev-table"]
+    calls = [("propose_change", {"remove": conflict, "reason": why}) for why in ("a", "b")]
+    calls.append(("propose_change", {"remove": conflict, "allow": odd}))
+    model = Script(*calls)
+    tools, events = ask(world, REVIEW, model)
+    assert [e["plan"] for e in events if e["event"] == "proposed"] == [1, 2]
+    assert [model.result(i)["plan"] for i in range(3)] == [1, 1, 2] and len(tools.plans) == 2
+    assert "Do not send it again" in model.result(1)["next"]
+
+
+def test_a_later_message_does_not_repeat_a_plan_either(world):
+    """Its number is used again, so the page shows it once."""
+    first = ask(world, REVIEW)[1]
+    tools, events = ask(world, "Propose it again please, the plan as it was", RuleModel())
+    plans = [e for e in (*first, *events) if e["event"] == "proposed"]
+    assert [p["plan"] for p in plans] == [1, 1] and len(tools.plans) == 1
+    ask(world, "Leave dev-reader alone", RuleModel())
+    assert len(ask(world, REVIEW)[0].plans) == 2
+
+
+def test_its_own_judgement_is_never_noted_as_yours(world):
+    """The person may say nothing, so the plan says who thinks so, and the file says nothing."""
+    odd = "admin-reader/client-table"
+    remove = {"remove": ["client-reader/admin-table"], "repository": HERE}
+    model = Script(("propose_change", {**remove, "confirm": [odd]}))
+    tools, events = ask(world, REVIEW, model)
+    [plan] = [e for e in events if e["event"] == "proposed"]
+    assert (plan["fine"], plan["confirm"], tools.proposal.confirm) == ([odd], [], ())
+    assert "your own judgement" in model.result(0)["next"]
+    # They said yes to something else, so that is not about this one.
+    model = Script(("propose_change", {**remove, "confirm": [odd]}))
+    tools, _ = ask(world, "Yes, client-reader on admin-table should go", model)
+    assert (tools.proposal.confirm, tools.fine) == ((), [odd])
+    # Now they did say it.
+    model = Script(("propose_change", {**remove, "confirm": [odd]}))
+    tools, _ = ask(world, "admin-reader reading client-table is fine", model)
+    assert (tools.proposal.confirm, tools.fine) == ((odd,), [])
+
+
+@pytest.mark.parametrize("claim", ["I've added it to the plan.", "I have noted that.",
+                                   "I’ve now removed the access."])  # fmt: skip
+def test_a_claim_that_nothing_backs_is_corrected(world, claim):
+    _, events = ask(world, "The first use is fine", Script(says=claim))
+    [note] = [e["text"] for e in events if e["event"] == "note"]
+    assert "Nothing was saved" in note
+    plan = ("propose_change", {"remove": ["client-reader/admin-table"], "repository": HERE})
+    _, events = ask(world, REVIEW, Script(plan, says=claim))
+    assert "Plan 1 takes effect once you merge it" in str(events)
+    _, events = ask(world, "hello", Script(says="The first use looks harmless to me."))
+    assert not [e for e in events if e["event"] == "note"]
+
+
+def test_the_person_always_hears_that_a_plan_overrules_an_owner(world):
+    """A real model wrote that such a plan respects the owner's deny."""
+    plan = ("propose_change", {"allow": ["client-reader/dev-table"], "repository": HERE})
+    asked = "Give client-reader the dev-table too"
+    _, events = ask(world, asked, Script(plan, says="It respects the owner's deny."))
+    [note] = [e["text"] for e in events if e["event"] == "note"]
+    assert note.endswith("owner, who denies client-reader access to dev-table.")
+    _, events = ask(world, asked, Script(plan, says="It overrules the owner."))
+    assert not [e for e in events if e["event"] == "note"]
+
+
+def test_a_model_that_forgets_what_was_just_decided_is_reminded(world):
+    model = Script(says="Everything else is fine.")
+    ask(world, "admin-reader reading client-table is fine.", model)
+    assert "You have not written a plan" in str(model.seen[-1])
+    model = Script(says="It has no permission.")
+    ask(world, "Why can't dev-reader read dev-table? Is that fine?", model)
+    assert "You have not written a plan" not in str(model.seen[-1])
+
+
+def test_a_model_that_ran_out_of_room_gets_another_try(world):
+    """A real model thought in circles, and then its message was empty."""
+    model = Script(says="It is allowed.")
+    speak, empty = model.reply, [[]]
+    model.reply = lambda *given: empty.pop() if empty else speak(*given)
+    _, events = ask(world, "Can dev-reader read client-table?", model)
+    assert "used up your room" in str(model.seen[-1])
+    assert [e["text"] for e in events if e["event"] == "said"] == ["It is allowed."]
+    model.reply = lambda *given: []
+    _, events = ask(world, "And now?", model)
+    assert "could not work out" in str(events) and events[-1]["event"] == "end"
 
 
 def test_you_outrank_a_tables_owner(world):
@@ -149,11 +260,12 @@ def test_nothing_the_agent_does_opens_a_pull_request(cat, world):
 
 
 def test_a_review_cannot_confirm_for_the_person(world):
-    """A real model answered its own question."""
+    """Real models answered their own question, one of them by allowing what works already."""
     fine = {"confirm": ["admin-reader/client-table"]}
-    model = Script(("propose_change", fine))
-    tools, _ = ask(world, REVIEW, model)
-    assert tools.proposal is None and "only the person can" in model.result(0)["error"]
+    for change in (fine, {"allow": fine["confirm"]}):
+        model = Script(("propose_change", change))
+        tools, _ = ask(world, REVIEW, model)
+        assert tools.proposal is None and "your own judgement" in model.result(0)["error"]
     assert ask(world, "It is fine", Script(("propose_change", fine)))[0].proposal
 
 
@@ -229,7 +341,7 @@ def test_a_model_that_never_stops_is_stopped(world):
     model = Script(*[("list_findings", {})] * 100)
     _, events = ask(world, "go", model)
     assert len(model.seen) == agent.MAX_STEPS
-    assert events[-1]["event"] == "end" and "too many steps" in events[-2]["text"]
+    assert events[-1]["event"] == "end" and "too long" in events[-2]["text"]
 
 
 def test_a_failing_model_is_reported(world):
@@ -336,7 +448,7 @@ def test_random_hostile_tool_calls_never_leave_the_bounds(cat, world, monkeypatc
     monkeypatch.setattr(tools, "emit", lambda event: None)
     proposed, usual = 0, ["propose_change"] * 5
     for _ in range(5000):
-        tools.proposal, tools.plans = None, []
+        tools.proposal, tools.plans, tools.number = None, [], 0
         name = rng.choice([*usual, *known, "_build", "_leaves", "call", "__init__", ""])
         assert isinstance(tools.call(name, arguments()), dict)
         if p := tools.proposal:
@@ -461,6 +573,48 @@ def test_the_agentcore_process_answers_in_the_background_one_at_a_time():
     assert got == [{"text": "hi"}]
 
 
+class Limits:
+    """What Lambda tells a function about the time it has."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+    def get_remaining_time_in_millis(self):
+        return self.seconds * 1000
+
+
+def in_lambda(world, monkeypatch, turn, seconds=900):
+    logs = world.client("agent", "logs")
+    monkeypatch.setattr(runtime, "_connect", lambda _cat: (RuleModel(), logs, world.collect))
+    since = load_note(world.ddb, world.cat, "history")["at"]
+    request = {"text": "Please propose a fix", "since": since, "turn": turn, "pulls": []}
+    runtime.handler(request, Limits(seconds))
+    found = world.logs.filter_log_events(logGroupName="/iamsmith/agent", startTime=since)
+    return [json.loads(e["message"]) for e in found["events"]]
+
+
+def test_in_a_lambda_a_repeated_delivery_does_nothing(world, monkeypatch):
+    first = in_lambda(world, monkeypatch, 0)
+    assert [e["event"] for e in first][-2:] == ["said", "end"]
+    assert sum(e["event"] == "proposed" for e in first) == 1
+    assert in_lambda(world, monkeypatch, 0) == first
+    kinds = [e["event"] for e in in_lambda(world, monkeypatch, 1)]
+    assert kinds.count("end") == 2
+
+
+def test_in_a_lambda_it_stops_before_the_time_runs_out(world, monkeypatch):
+    events = in_lambda(world, monkeypatch, 0, seconds=agent.MIN_SECONDS - 1)
+    assert [e["event"] for e in events] == ["asked", "said", "end"]
+    assert "taking too long" in events[1]["text"]
+
+
+def test_one_model_call_fits_in_the_time_kept_for_it(cat, monkeypatch):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
+    limits = runtime._connect(cat)[0].client.meta.config
+    longest = limits.read_timeout * limits.retries["total_max_attempts"]
+    assert longest < agent.MIN_SECONDS
+
+
 def test_the_agent_writes_its_steps_to_its_own_log(cat, world):
     write = runtime.OwnLog(world.client("agent", "logs"), cat)
     write({"event": "said", "text": "é"})
@@ -473,3 +627,14 @@ def test_demo_runs(cat, capsys):
 
     assert demo(cat) == 0
     assert "every live role matches the access file on main" in capsys.readouterr().out
+
+
+def test_the_score_reads_the_hyphens_that_the_model_writes():
+    """It asked about the first use, and was marked as if it had not."""
+    said = "Is the admin\u2011reader\u2019s first use of client\u2011table intended?"
+    odd = "admin-reader/client-table"
+    assert evals._asks(said, odd) and not evals._asks("Is dev\u2011table fine?", odd)
+    assert evals._asks("admin-reader read client-table for the first time. Is that fine?", odd)
+    assert not evals._asks("admin-reader reading client-table looks fine. Go ahead?", odd)
+    said = "admin-reader on client-table is unusual; let me know if you want to confirm it."
+    assert evals._asks(said, odd)

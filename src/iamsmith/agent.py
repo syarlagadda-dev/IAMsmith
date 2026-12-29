@@ -1,21 +1,24 @@
 """The agent: a model in a loop with tools. It decides what to look at and what to propose.
 
-Runs on Bedrock AgentCore (see runtime.py), only when the person writes to it. What it remembers is
-the conversation since the last reset, read from its own log. That is the only log it can read.
+Runs on Bedrock AgentCore or in a Lambda (see runtime.py), only when the person writes to it. What
+it remembers is the conversation since the last reset, read from its own log. That is the only log
+it can read.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterable
 
 from . import access
 from .catalog import Catalog
 from .change import VERBS, build
-from .tools import Toolbox, specs
+from .tools import REMINDER, Toolbox, specs
 
 MAX_REMINDERS = 2
 MAX_STEPS = 20  # model calls per message, so a confused model cannot run up a bill
+MIN_SECONDS = 300  # the longest one step can take, so it is not started with less time than this
 MAX_MEMORY = 20  # earlier messages it is shown
 SYSTEM = """You are IAMsmith, a security agent. You look after which tables a few AWS Lambdas can
 read.
@@ -32,9 +35,14 @@ What each kind of finding calls for:
 - unused: nobody used it in the whole period. Suggest removing it.
 - blocked: the owner denies it, so refusing is right. Change nothing. If it stands out, suggest that
   the person finds out why the Lambda keeps trying.
-- first_time and unusual_volume: these work, and only the person knows whether they should. Ask, and
-  do not put them in a plan before they answer. If they say it is fine, use confirm. If they
-  want it gone, use deny.
+- first_time and unusual_volume: these work. Judge from the facts whether they are harmless. A few
+  reads by a Lambda whose role allows it, on a table whose owner does not deny it, are. Then say
+  so in a few words, as your own judgement, list it under fine if you write a plan, and do not ask.
+  Ask only if the facts are a real reason for concern, such as far more reads than usual. Never
+  say or note that the person confirmed something they did not. If they say it is fine, use confirm.
+  If they want it gone, use deny.
+
+Talk about what is really wrong. Do not dwell on what is fine as it is.
 
 Propose one change that fixes everything you found. If nothing is wrong, say so and propose nothing.
 A plan exists only once you have called propose_change. Never describe a change in words alone.
@@ -44,8 +52,9 @@ Lambda and table, and list_findings says it for all of them. Work out which one 
 and pass it on as `repository`. If the fixes belong in different ones, write a plan for each. If no
 repository was found for something, say so, because it cannot be fixed from here.
 
-Each proposal is a numbered plan. The person may question a plan or ask for changes. A new plan
-stands on its own, so repeat everything they still want in it. Earlier plans stay available to them.
+Each proposal is a numbered plan. The person may question a plan or ask for changes. To change it,
+call propose_change with the whole new plan, which gets the next number by itself. It stands on its
+own, so repeat everything they still want in it. Earlier plans stay available to them.
 A plan is outdated once access has changed. If asked to redo it, propose what is still needed of it.
 
 The person has the final say. If they ask for access that a table's owner denies, write the plan
@@ -55,8 +64,9 @@ how.
 
 You cannot change access yourself. When the person presses Build on a plan, it is opened as a pull
 request on GitHub. When they merge that, the deployment changes the access, which takes a few
-minutes. Do not say that something was changed unless list_findings shows it. If a pull request is
-merged but the access is still the old one, the deployment is not done yet, or it stopped.
+minutes. Do not say that something was changed, noted or fixed unless list_findings shows it. If a
+pull request is merged but the access is still the old one, the deployment is not done yet, or it
+stopped.
 
 Some of the activity is a made-up history, which look_closer counts separately. Treat it like real
 activity, and say so if the person asks.
@@ -108,7 +118,18 @@ def recall(logs, cat: Catalog, since_ms: int) -> list[dict]:
     return [e for e in found if e.get("event") in kinds]
 
 
-def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
+# A model can think in circles until it runs out of room. Then it has said nothing at all.
+SILENT = REMINDER + (
+    "You used up your room for thinking and said nothing. Do not weigh it again. Make one tool "
+    "call now, or give a short answer."
+)
+NO_ANSWER = "I could not work out an answer to that. Please ask again, perhaps in other words."
+
+
+def turn(
+    model, tools: Toolbox, text: str, memory: Iterable[dict] = (),
+    seconds_left: Callable[[], float] = lambda: math.inf,
+) -> str:  # fmt: skip
     """Answer one message, calling tools until the model has nothing more to do."""
     emit, offered = tools.emit, specs(tools.cat)
     tools.asked = text
@@ -116,6 +137,8 @@ def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
     messages = [*remember(memory), {"role": "user", "content": [{"text": text}]}]
     reminders = 0
     for _ in range(MAX_STEPS):
+        if seconds_left() < MIN_SECONDS:
+            break
         content = model.reply(SYSTEM, messages, offered)
         messages.append({"role": "assistant", "content": content or [{"text": "-"}]})
         results = []
@@ -127,33 +150,36 @@ def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
                       "result": result})  # fmt: skip
                 answer = {"toolUseId": call["toolUseId"], "content": [{"text": json.dumps(result)}]}
                 results.append({"toolResult": answer})
-        loose_end = None if results else tools.loose_end(_said(content))
+        loose_end = None if results else tools.loose_end(_said(content)) if content else SILENT
         if loose_end and reminders < MAX_REMINDERS:
             reminders += 1
             results = [{"text": loose_end}]
         if not results:
-            answer = _said(content) or "I have nothing to add."
+            answer = _said(content) or NO_ANSWER
             emit({"event": "said", "text": answer[:4000]})
+            if note := tools.correction(answer):
+                emit({"event": "note", "text": note})
             return answer
         messages.append({"role": "user", "content": results})
-    answer = "I stopped because this was taking too many steps."
+    answer = "I stopped because this was taking too long. Ask me again to go on."
     emit({"event": "said", "text": answer})
     return answer
 
 
 def answer(
     model, request: dict, ask_collector: Callable[[dict], dict], logs, cat: Catalog,
-    emit: Callable[[dict], None],
+    emit: Callable[[dict], None], seconds_left: Callable[[], float] = lambda: math.inf,
 ) -> Toolbox:  # fmt: skip
     """Handle one request from the page: the text, when this round of the experiment started, and
     what became of its pull requests."""
     tools = Toolbox(ask_collector, cat, emit)
     try:
         memory = recall(logs, cat, int(request.get("since", 0)))
-        tools.plans = [build(cat, access.parse(cat, e["before"]), **{v: e[v] for v in VERBS})
-                       for e in memory if e["event"] == "proposed"]  # fmt: skip
+        plans = {e["plan"]: e for e in memory if e["event"] == "proposed"}
+        tools.plans = [(build(cat, access.parse(cat, e["before"]), **{v: e[v] for v in VERBS}),
+                        e["repository"]) for _, e in sorted(plans.items())]  # fmt: skip
         tools.pulls = {p["plan"]: p for p in reversed(request.get("pulls") or [])}
-        turn(model, tools, str(request.get("text", ""))[:2000], memory)
+        turn(model, tools, str(request.get("text", ""))[:2000], memory, seconds_left)
     except Exception as error:  # shown on the page
         emit({"event": "failed", "detail": f"{type(error).__name__}: {error}"[:500]})
     emit({"event": "end"})

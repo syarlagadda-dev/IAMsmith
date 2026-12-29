@@ -26,6 +26,16 @@ from .tools import REVIEW
 
 MAX_LINES = 200
 MAX_TEXT = 2000
+AGENT_MINUTES = 15  # the longest it can work on one message
+
+
+FILES = {"/": "index.html", **{f"/{f}": f for f in ("app.js", "style.css", "catalog.json")}}
+SECURITY = {  # what CloudFront adds when it is in front
+    "strict-transport-security": "max-age=31536000",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "strict-origin-when-cross-origin",
+}
 
 
 class Refused(Exception):
@@ -84,7 +94,7 @@ class Web:
             "case": load_note(self.ddb, self.cat, "case"),
             "pulls": pulls and self._this_round(pulls, since),
             "github": pulls is not None,
-            "agent": self._agent(since),
+            "agent": [e["message"].strip() for e in self._agent(since)][-MAX_LINES:],
             "tables": {t: self._table(t, since) for t in self.cat.tables},
             "problems": audit.check_live(self.iam, self.ddb, self.cat, self.account),
         }
@@ -113,7 +123,9 @@ class Web:
             plan = json.loads(body)
             number, reason = int(plan["plan"]), str(plan["reason"])
             repository = str(plan["repository"])
-            edits = {verb: plan[verb] for verb in VERBS}
+            edits, fine = {verb: plan[verb] for verb in VERBS}, set(plan.get("fine", []))
+            if not fine <= set(self.cat.accesses):
+                raise ValueError
             if not all(isinstance(n, str) for names in edits.values() for n in names):
                 raise ValueError
             change = build(self.cat, access.parse(self.cat, plan["before"]), **edits)
@@ -124,7 +136,7 @@ class Web:
             check_target(self.cat, change, repository, sources)
         except Rejected as error:
             raise Refused(409, "wrong_repository") from error
-        title, text = describe(self.cat, number, change, reason, sources)
+        title, text = describe(self.cat, number, change, reason, sources, fine)
         try:
             return self.github[repository].propose(change.before, change.after, title, text)
         except Moved as error:
@@ -164,27 +176,39 @@ class Web:
     def _ask(self, text: str) -> dict:
         """Each round has its own session, so a reset leaves the old one behind."""
         since = self._round()
+        log = self._agent(since)
+        if self._working(log):
+            raise Refused(409, "busy")
         try:
             pulls = self._this_round(self._look()[1], since)
         except GitHubError:
             pulls = []
-        request = {"text": text, "since": since, "pulls": pulls}
+        turn = len({e["logStreamName"] for e in log})  # in a Lambda, each has its own stream
+        request = {"text": text, "since": since, "pulls": pulls, "turn": turn}
         if not self.ask_agent(f"round-{since:032d}", request).get("ok"):
             raise Refused(409, "busy")
         return {"ok": True}
 
-    def _agent(self, since_ms: int) -> list[str]:
-        """The agent's newest steps, passed on as plain text."""
+    @staticmethod
+    def _working(log: list[dict]) -> bool:
+        """Has the agent begun something in the last minutes that it has not finished?"""
+        kinds = [(json.loads(e["message"]).get("event"), e["timestamp"]) for e in log]
+        begun = max((at for kind, at in kinds if kind == "asked"), default=0)
+        recent = begun > (time.time() - AGENT_MINUTES * 60) * 1000
+        return recent and kinds[-1][0] != "end"
+
+    def _agent(self, since_ms: int) -> list[dict]:
+        """The agent's steps in this round, as they are in its log."""
         found, extra = [], {}
         for _ in range(10):
             page = self.logs.filter_log_events(
                 logGroupName=self.cat.log_group("agent"), startTime=since_ms, **extra
             )
-            found += [e["message"].strip() for e in page["events"] if e["message"][:1] == "{"]
+            found += [e for e in page["events"] if e["message"][:1] == "{"]
             if not page.get("nextToken"):
                 break
             extra = {"nextToken": page["nextToken"]}
-        return found[-MAX_LINES:]
+        return found
 
     def _table(self, name: str, since_ms: int) -> list[dict]:
         """The newest attempts to read one table, the made-up ones of this round included."""
@@ -216,23 +240,42 @@ def _github() -> dict[str, GitHub]:
     return {repository: GitHub(cat, repository, identity) for repository in cat.repositories}
 
 
+def page_file(cat: Catalog, name: str) -> dict:
+    """One of the page's files, which anyone may see. Asked for only without CloudFront in front."""
+    import boto3
+
+    bucket = f"{cat.prefix}-site-{os.environ['ACCOUNT_ID']}"
+    found = boto3.client("s3").get_object(Bucket=bucket, Key=name)
+    return _reply(200, found["ContentType"], found["Body"].read().decode())
+
+
+def _reply(status: int, kind: str, body: str) -> dict:
+    headers = {"content-type": kind, "cache-control": "no-store", **SECURITY}
+    return {"statusCode": status, "headers": headers, "body": body}
+
+
 def handler(event: dict, _context) -> dict:
     import boto3
 
     cat = load()
-    functions, agentcore = boto3.client("lambda"), boto3.client("bedrock-agentcore")
+    method, path = event["requestContext"]["http"]["method"], event["rawPath"]
+    if method == "GET" and path in FILES:
+        return page_file(cat, FILES[path])
+    functions = boto3.client("lambda")
 
     def run_reader(name: str, key: str) -> None:
         payload = json.dumps({"key": key}).encode()
         functions.invoke(FunctionName=cat.role(name), Payload=payload, InvocationType="Event")
 
     def ask_agent(session: str, request: dict) -> dict:
-        if not os.environ["AGENT_ARN"]:
-            raise Refused(503, "no_agent")
-        reply = agentcore.invoke_agent_runtime(
-            agentRuntimeArn=os.environ["AGENT_ARN"], runtimeSessionId=session,
+        payload, arn = json.dumps(request).encode(), os.environ["AGENT_ARN"]
+        if not arn:  # it runs in a Lambda, see infra/agent.tf
+            name = cat.role("agent")
+            functions.invoke(FunctionName=name, Payload=payload, InvocationType="Event")
+            return {"ok": True}
+        reply = boto3.client("bedrock-agentcore").invoke_agent_runtime(
+            agentRuntimeArn=arn, runtimeSessionId=session, payload=payload,
             contentType="application/json", accept="application/json",
-            payload=json.dumps(request).encode(),
         )  # fmt: skip
         return json.loads(reply["response"].read())
 
@@ -254,11 +297,6 @@ def handler(event: dict, _context) -> dict:
     if event.get("isBase64Encoded"):
         body = base64.b64decode(body).decode()
     # Not in the Authorization header, because CloudFront replaces that one with its own.
-    method, path = event["requestContext"]["http"]["method"], event["rawPath"]
     status, answer = web.respond(method, path, event["headers"].get("x-iamsmith-session", ""), body)
     print(json.dumps({"event": "request", "method": method, "path": path[:200], "status": status}))
-    return {
-        "statusCode": status,
-        "headers": {"content-type": "application/json", "cache-control": "no-store"},
-        "body": json.dumps(answer),
-    }
+    return _reply(status, "application/json", json.dumps(answer))

@@ -1,7 +1,10 @@
-"""The agent's process on Bedrock AgentCore, which speaks plain HTTP to it on port 8080.
+"""Where the agent runs: on Bedrock AgentCore (`main`) or in a Lambda (`handler`).
 
-Every session gets its own small virtual machine. The page starts a new session after every reset,
-so no process carries anything from one round of the experiment to the next.
+infra/agent.tf picks one. The agent is the same in both, and remembers only what is in its log.
+
+AgentCore speaks plain HTTP to the agent's process on port 8080. Every session gets its own small
+virtual machine, and the page starts a new session after every reset, so no process carries anything
+from one round of the experiment to the next.
 """
 
 from __future__ import annotations
@@ -73,9 +76,9 @@ def server(answer: Callable[[dict], None], address: tuple[str, int]) -> Threadin
 class OwnLog:
     """Writes every step to the agent's log group, where the page and the agent find it."""
 
-    def __init__(self, logs, cat: Catalog):
+    def __init__(self, logs, cat: Catalog, stream: str = ""):
         self.logs, self.where = logs, {"logGroupName": cat.log_group("agent")}
-        self.where["logStreamName"] = uuid.uuid4().hex
+        self.where["logStreamName"] = stream or uuid.uuid4().hex
         logs.create_log_stream(**self.where)
 
     def __call__(self, event: dict) -> None:
@@ -83,17 +86,17 @@ class OwnLog:
         self.logs.put_log_events(**self.where, logEvents=[line])
 
 
-def main() -> None:
+def _connect(cat: Catalog):
+    """The model, the logs and the collector, all with the agent's own role."""
     import boto3
     from botocore.config import Config
 
     from .models import BedrockModel
 
-    cat = load()
-    patient = Config(read_timeout=180)
-    model = BedrockModel(boto3.client("bedrock-runtime", config=patient), cat.model)
-    logs, functions = boto3.client("logs"), boto3.client("lambda")
-    emit = OwnLog(logs, cat)
+    # At most agent.MIN_SECONDS for one answer, retries included.
+    limits = Config(read_timeout=90, retries={"mode": "standard", "total_max_attempts": 3})
+    model = BedrockModel(boto3.client("bedrock-runtime", config=limits), cat.model)
+    functions = boto3.client("lambda")
 
     def ask_collector(question: dict) -> dict:
         payload = json.dumps(question).encode()
@@ -102,7 +105,36 @@ def main() -> None:
             raise RuntimeError("the collector failed. Its log says why")
         return json.loads(reply["Payload"].read())
 
+    return model, boto3.client("logs"), ask_collector
+
+
+def main() -> None:
+    """On AgentCore."""
+    cat = load()
+    model, logs, ask_collector = _connect(cat)
+    emit = OwnLog(logs, cat)
+
     def answer(request: dict) -> None:
         agent.answer(model, request, ask_collector, logs, cat, emit)
 
     server(answer, ("0.0.0.0", 8080)).serve_forever()  # noqa: S104 - inside its own machine
+
+
+def handler(request: dict, context) -> None:
+    """In a Lambda, which the page's server starts in the background once for every message.
+
+    Lambda may deliver a request twice, and tries again after a crash. Every turn of the
+    conversation has its own log stream, and CloudWatch lets only one of them create it.
+    """
+    cat = load()
+    model, logs, ask_collector = _connect(cat)
+    try:
+        emit = OwnLog(logs, cat, f"{int(request['since'])}/{int(request['turn'])}")
+    except logs.exceptions.ResourceAlreadyExistsException:
+        print(json.dumps({"event": "already_started", "turn": request["turn"]}))
+        return
+
+    def seconds_left() -> float:
+        return context.get_remaining_time_in_millis() / 1000
+
+    agent.answer(model, request, ask_collector, logs, cat, emit, seconds_left)

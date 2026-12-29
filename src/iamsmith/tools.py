@@ -11,8 +11,9 @@ neither a tool for that nor the key to GitHub.
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 from . import access
 from .access import Access
@@ -20,7 +21,20 @@ from .catalog import Catalog
 from .change import VERBS, Change, Rejected, build, check_target
 from .collector import QUIET, SETTINGS
 
-QUESTIONS = ("first_time", "unusual_volume")  # findings that only a person can settle
+QUESTIONS = ("first_time", "unusual_volume")  # findings that may be fine, or not
+# Whether the person just said that something is fine, or that it should go.
+SAYS_FINE = re.compile(
+    r"\b(fine|ok|okay|intended|expected|supposed|legit\w*|normal|keep|confirm\w*|approved?|yes|yeah|yep"
+    r"|that was me)\b",
+    re.IGNORECASE,
+)
+SAYS_GONE = re.compile(r"\b(remove|gone|block|deny|suspicious|stop|revoke)\b", re.IGNORECASE)
+# What a model says when it thinks that it has done something.
+CLAIMS = re.compile(
+    r"\bI(?:['’]ve| have)?\s+(?:(?:now|also|already)\s+)?(?:added|noted|confirmed|recorded|saved"
+    r"|updated|removed|allowed|granted|denied|fixed|changed|applied)\b",
+    re.IGNORECASE,
+)
 
 
 def _spec(name: str, description: str, optional: tuple = (), **arguments) -> dict:
@@ -53,9 +67,11 @@ def specs(cat: Catalog) -> list[dict]:
               "owner's deny if there is one. `remove` takes it from the Lambda's role. `deny` does "
               "that and also denies it on the table, which removing a first use or an "
               "unusual volume always does. `confirm` keeps access and notes that the "
-              "person says it is intended. Nothing changes until they press Build on the plan and "
+              "person said it is intended, so use it only after they did. `fine` changes nothing. "
+              "It tells the reader of the pull request what you judge to be harmless. "
+              "Nothing changes until they press Build on the plan and "
               "merge the pull request.",
-              (*VERBS, "repository"), **lists,
+              ("repository",), **lists, fine=names,
               repository={"type": "string", "description": "Where the pull request should go: the "
                           "repository that manages every Lambda and table in the plan, as "
                           "list_findings gives it."},
@@ -70,12 +86,31 @@ WORDS_ONLY = (
     REMINDER
     + "You have not written a plan in this turn, so the person sees no plan and no button. If you "
     "meant to propose a change, call propose_change now, with everything the person still wants in "
-    "it, including what they just said. If not, give your answer again."
+    "it, including what they just said. If you only answered a question, or what they want is in "
+    "place already, give your answer again."
 )
 LEFT_OPEN = (
     REMINDER + 'Your last plan does not deal with {left}. The person said: "{asked}" If your '
     "answer or their words call for more than the plan holds, call propose_change now with one "
     "complete plan. If the plan is what they want, give your answer again."
+)
+DONE_ALREADY = (
+    "Everything in this plan is in place already, so there is nothing to propose or to deploy. Do "
+    "not call this again with the same lists. Tell the person that it is done, and what is still "
+    "open according to list_findings."
+)
+NOTHING_WRONG = (
+    "No. Every role allows what it should, and there is nothing to fix. Findings that say blocked "
+    "are attempts that are refused because the owner wants that, so they need no plan."
+)
+SENT_ALREADY = "This plan is on the page already. Do not send it again. Give your answer now."
+ONLY_FINE = (
+    "This changes nothing, so it needs no plan and no pull request. Nothing was noted. If you "
+    "judge it to be harmless, just say so in your answer, in a few words and as your own judgement."
+)
+OWN_JUDGEMENT = (
+    "The entries under fine are your own judgement, because the person has not said so. Mention "
+    "them in a few words at most, as what you think, and do not ask about them."
 )
 OVERRULES = (
     "This plan overrules the owner of a table, who denied the access. That is fine if the person "
@@ -89,13 +124,15 @@ UNFINISHED = (
     "propose_change again with one complete plan."
 )
 ASK = (
-    "For each entry in ask_the_person_about: if the person just said that it is fine, call "
+    "For each entry in stands_out_too: if the person just said that it is fine, call "
     "propose_change again with the whole plan and that access under confirm. If they said they "
-    "want it gone, do the same with deny. If they said neither, ask them which it is."
+    "want it gone, do the same with deny. If they said neither, judge it yourself from the facts. "
+    "If it looks harmless, say so in a few words, as your own judgement, and do not ask. Ask only "
+    "if the facts are a real reason for concern, such as far more reads than usual."
 )
 # Asking once too often costs one step. Missing it leaves the person without a button.
 MEANS_CHANGE = re.compile(
-    r"\bpropos|\bplan\b|\bbuild\b|\b(allow|remove|deny|confirm)\b", re.IGNORECASE
+    r"\bpropos|\bplan\b|\bpull request\b|\bbuild\b|\b(allow|remove|deny|confirm)\b", re.IGNORECASE
 )
 
 
@@ -115,12 +152,14 @@ class Toolbox:
         self, ask_collector: Callable[[dict], dict], cat: Catalog, emit: Callable[[dict], None]
     ):
         self.ask_collector, self.cat, self.emit = ask_collector, cat, emit
-        self.plans: list[Change] = []  # every plan of this round, oldest first
+        self.plans: list[tuple[Change, str]] = []  # this round's, and the repository of each
         self.pulls: dict[int, dict] = {}  # the newest pull request for each plan
         self.proposal: Change | None = None  # the newest one written during this message
-        self.repository = ""  # where that one should go
+        self.number = 0  # of that one
+        self.in_place_already = False  # it tried to propose what is there already
+        self.fine: list[str] = []  # what the agent judges to be harmless, next to that one
         self.asked = ""  # what the person just wrote, to remind the model of it
-        self.reminded = False  # of what the plan leaves open, once per message
+        self.reminded: set[str] = set()  # what it was told already, once each per message
         self.case: dict | None = None  # the case file, once it was fetched for this message
 
     def call(self, name: str, arguments: object) -> dict:
@@ -131,7 +170,7 @@ class Toolbox:
                 raise ToolError("no such tool")
             if not isinstance(arguments, dict) or not all(isinstance(k, str) for k in arguments):
                 raise ToolError("arguments must be an object")
-            for key in set(VERBS) & set(arguments):
+            for key in {*VERBS, "fine"} & set(arguments):
                 value = arguments[key]
                 tidied = [tidy(v) for v in value] if isinstance(value, list) else tidy(value)
                 arguments = {**arguments, key: tidied}
@@ -141,24 +180,51 @@ class Toolbox:
                 raise ToolError("wrong arguments") from error
         except Rejected as error:
             self.emit({"event": "rejected", "rule": error.rule, "detail": str(error)})
+            if error.rule == "no_change":
+                self.in_place_already = True
+                return {"error": DONE_ALREADY}
             return {"error": str(error)}
         except ToolError as error:
             return {"error": str(error)}
 
+    def _decided(self) -> bool:
+        """Did the person just say of one thing that stands out whether it is fine?"""
+        if not (SAYS_FINE.search(self.asked) or SAYS_GONE.search(self.asked)):
+            return False
+        return any(
+            f["kind"] in QUESTIONS and f["function"] in self.asked and f["table"] in self.asked
+            for f in self._case()["findings"]
+        )
+
     def loose_end(self, said: str) -> str | None:
         """What to tell a model that is about to stop having only talked about a plan."""
         if not self.proposal:
-            return WORDS_ONLY if MEANS_CHANGE.search(said) else None
-        leaves = self._leaves(self.proposal)
-        # A review leaves open questions to the person. After their answer, none should be left.
-        left = leaves["still_wrong"] + (
-            leaves["ask_the_person_about"] if self.asked != REVIEW else []
-        )
-        if not left or self.reminded:
+            decided = self._decided()  # they just settled something, which belongs in a plan
+            if WORDS_ONLY in self.reminded or not (decided or MEANS_CHANGE.search(said)):
+                return None
+            self.reminded.add(WORDS_ONLY)
+            return WORDS_ONLY
+        leaves = self._leaves(self.proposal, self.fine)
+        answered = SAYS_FINE.search(self.asked) or SAYS_GONE.search(self.asked)
+        left = leaves["still_wrong"] + (leaves["stands_out_too"] if answered else [])
+        if not left or LEFT_OPEN in self.reminded:
             return None
-        self.reminded = True
+        self.reminded.add(LEFT_OPEN)
         names = ", ".join(f"{f['function']}/{f['table']}" for f in left)
         return LEFT_OPEN.format(left=names, asked=self.asked)
+
+    def correction(self, said: str) -> str | None:
+        """What the page adds when the model leaves out something that the person must know: whom
+        the plan overrules, and that nothing was done. It can only write plans."""
+        if self.proposal and self.proposal.lifts and not re.search(r"overrul|overrid", said, re.I):
+            return f"This plan overrules the table's owner, who denies {_and(self.proposal.lifts)}."
+        if self.in_place_already and not self.proposal:
+            return "There is nothing left to build. The access is like that already."
+        if not CLAIMS.search(said):
+            return None
+        if not self.proposal:
+            return "Nothing was saved or changed with this answer. No plan was written."
+        return f"Nothing has changed yet. Plan {self.number} takes effect once you merge it."
 
     # --- looking -----------------------------------------------------------------------------
 
@@ -171,7 +237,11 @@ class Toolbox:
         self.case = None  # somebody asked, so look again
         case = self._case()
         live = access.parse(self.cat, case["access"])
+        kinds = {f["kind"] for f in case["findings"]} - QUIET
+        wrong = "Yes, see the findings." if kinds - set(QUESTIONS) else NOTHING_WRONG
+        judge = " Judge for yourself whether what else stands out is harmless."
         return {
+            "is_anything_wrong": wrong + (judge if kinds & set(QUESTIONS) else ""),
             "findings": case["findings"],
             "period_in_days": case["window_days"],
             "managed_in": {
@@ -189,9 +259,9 @@ class Toolbox:
                     **p.edits(),
                     "pull_request": self.pulls.get(number, {}).get("state", "none yet"),
                     "in_place": in_place(p, live),
-                    "outdated": p.before != live,
+                    "outdated": p.before != live and not in_place(p, live),
                 }
-                for number, p in enumerate(self.plans, 1)
+                for number, (p, _) in enumerate(self.plans, 1)
             ],
         }
 
@@ -206,29 +276,52 @@ class Toolbox:
 
     # --- planning ----------------------------------------------------------------------------
 
-    def _build(self, lists: dict[str, object]) -> Change:
-        for names in lists.values():
+    def _said_fine(self, name: str) -> bool:
+        """Did the person say so, now or before an earlier plan? They need not name it, but if they
+        name a Lambda or a table, it must be this one."""
+        if any(name in p.confirm for p, _ in self.plans):
+            return True
+        words, (reader, table) = self.asked, name.split("/")
+        named = [n for n in (*self.cat.readers, *self.cat.tables) if n in words]
+        return bool(SAYS_FINE.search(words)) and all(n in (reader, table) for n in named)
+
+    def _build(self, lists: dict[str, object], fine: object = ()) -> tuple[Change, list[str]]:
+        """The plan, and what the agent judges to be harmless. That is never noted as something the
+        person said, whatever the model writes."""
+        for names in (*lists.values(), list(fine) if isinstance(fine, tuple) else fine):
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
                 raise ToolError('each list must look like ["dev-reader/dev-table"]')
-        if lists["confirm"] and self.asked == REVIEW:
+        if not any(lists.values()) and not fine:  # a real model put its change into the reason only
+            last = self.plans[-1][0].edits() if self.plans else {"allow": ["dev-reader/dev-table"]}
             raise ToolError(
-                "only the person can confirm, and they have not said anything about it yet. "
-                "Leave confirm empty, and ask them in your answer"
+                "all lists are empty, so this is not a plan and nothing was noted. Only the lists "
+                "count, and not what `reason` says. Send every step in allow, remove, deny or "
+                f"confirm, written as in {json.dumps(last)}"
             )
+        live = access.parse(self.cat, self._case()["access"])
+        if unknown := set(fine) - set(self.cat.accesses):
+            raise ToolError(f"there is no such access: {sorted(n[:80] for n in unknown)}")
+        kept = {*lists["confirm"], *(a for a in lists["allow"] if live.works(a))}
+        own = {a for a in kept if a in self.cat.accesses and not self._said_fine(a)}
         # "Remove it", about access that works but stands out, means that it should stay away. So
         # the table denies it too. Real models kept forgetting that.
         odd = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
                if f["kind"] in QUESTIONS}  # fmt: skip
         remove, deny = lists["remove"], lists["deny"]
         lists = lists | {
+            "allow": [a for a in lists["allow"] if a not in own],
+            "confirm": [a for a in lists["confirm"] if a not in own],
             "remove": [a for a in remove if a not in odd],
             "deny": [*deny, *(a for a in remove if a in odd)],
         }
-        return build(self.cat, access.parse(self.cat, self._case()["access"]), **lists)
+        if not any(lists.values()):
+            raise ToolError(ONLY_FINE)
+        named = {a for names in lists.values() for a in names}
+        return build(self.cat, live, **lists), sorted((own | set(fine)) - named)
 
-    def _leaves(self, p: Change) -> dict:
+    def _leaves(self, p: Change, fine: list[str]) -> dict:
         """Which findings the plan does not deal with. The page works this out for itself too."""
-        named = {a for names in p.edits().values() for a in names}
+        named = {a for names in p.edits().values() for a in names} | set(fine)
         rest = [
             f
             for f in self._case()["findings"]
@@ -237,36 +330,52 @@ class Toolbox:
         return {
             "overrules_the_owner": p.lifts,
             "still_wrong": [f for f in rest if f["kind"] not in QUESTIONS],
-            "ask_the_person_about": [f for f in rest if f["kind"] in QUESTIONS],
+            "stands_out_too": [f for f in rest if f["kind"] in QUESTIONS],
         }
 
     def test_change(
         self, allow: list = (), remove: list = (), deny: list = (), confirm: list = ()
     ) -> dict:
         lists = {"allow": allow, "remove": remove, "deny": deny, "confirm": confirm}
-        p = self._build({verb: names or [] for verb, names in lists.items()})
-        return {"accepted": True, **self._leaves(p)}
+        p, fine = self._build({verb: names or [] for verb, names in lists.items()})
+        return {"accepted": True, **self._leaves(p, fine)}
+
+    def _number(self, p: Change, repository: str) -> int:
+        """The same plan keeps its number, so the page never shows it twice. One that was merged is
+        used up: if access went back to what it was, the plan is a new one."""
+        for number, known in enumerate(self.plans, 1):
+            if known == (p, repository) and self.pulls.get(number, {}).get("state") != "merged":
+                return number
+        self.plans.append((p, repository))
+        return len(self.plans)
 
     def propose_change(
         self, allow: list = (), remove: list = (), deny: list = (), confirm: list = (),
-        repository: str = "", reason: str = "",
+        fine: list = (), repository: str = "", reason: str = "",
     ) -> dict:  # fmt: skip
         lists = {"allow": allow, "remove": remove, "deny": deny, "confirm": confirm}
-        p = self._build({verb: names or [] for verb, names in lists.items()})
+        p, fine = self._build({verb: names or [] for verb, names in lists.items()}, fine or [])
         check_target(self.cat, p, repository, self._case()["sources"])
-        self.repository = repository
-        self.proposal = p
-        self.plans.append(p)
-        number, leaves = len(self.plans), self._leaves(p)
+        number, leaves = self._number(p, repository), self._leaves(p, fine)
+        news = (p, number, fine) != (self.proposal, self.number, self.fine)
+        self.proposal, self.number, self.fine = p, number, fine
         before = access.to_json(self.cat, p.before)
-        self.emit({"event": "proposed", "plan": number, "before": before, **p.edits(),
-                   "repository": repository, "reason": str(reason)[:1000]})  # fmt: skip
-        advice = [OVERRULES] if leaves["overrules_the_owner"] else []
+        written = {"plan": number, **p.edits(), "fine": fine, "repository": repository}
+        if news:  # or the same message would show it twice
+            why = str(reason)[:1000]
+            self.emit({"event": "proposed", "before": before, **written, "reason": why})
+        advice = [] if news else [SENT_ALREADY]
+        advice += [OVERRULES] if leaves["overrules_the_owner"] else []
         advice += [UNFINISHED] if leaves["still_wrong"] else []
-        advice += [ASK] if leaves["ask_the_person_about"] else []
+        advice += [ASK] if leaves["stands_out_too"] else []
+        advice += [OWN_JUDGEMENT] if fine else []
         heard = f'The person just said: "{self.asked}" '
         next_ = {"next": heard + " ".join(advice)} if advice else {}
-        return {"plan": number, **p.edits(), "repository": repository, **leaves, **next_}
+        return {**written, **leaves, **next_}
+
+
+def _and(names: Iterable[str]) -> str:
+    return ", ".join("{} access to {}".format(*name.split("/")) for name in names)
 
 
 def in_place(p: Change, live: Access) -> bool:

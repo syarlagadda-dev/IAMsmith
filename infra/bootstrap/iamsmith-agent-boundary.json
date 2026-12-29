@@ -42,7 +42,8 @@
         "logs:DescribeLogStreams"
       ],
       "Resource": [
-        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/iamsmith_agent-*"
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/iamsmith_agent-*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-agent:*"
       ]
     },
     {
@@ -53,6 +54,7 @@
         "arn:aws:bedrock:${region}::foundation-model/openai.gpt-oss-120b-1:0",
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/iamsmith_agent-*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-agent:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/agent:*"
       ]
     }

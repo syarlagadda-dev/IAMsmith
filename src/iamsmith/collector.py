@@ -32,7 +32,7 @@ WHY = ("explicit deny", "nothing allows it", "unclear")
 MEANING = {
     "conflict": "the role allows it, but the table's owner denies it",
     "missing": "it keeps being refused because nothing allows it, and no owner denies it",
-    "first_time": "first use in the whole period, and nobody has confirmed that this is intended",
+    "first_time": "first use in the whole period",
     "unusual_volume": "far more reads today than usual, and nobody has confirmed it",
     "unused": "allowed, but not used in the whole period",
     "blocked": "it keeps trying although the table's owner denies it. Working as intended",

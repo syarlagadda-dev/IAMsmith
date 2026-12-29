@@ -124,7 +124,8 @@
         "arn:aws:iam::${account_id}:role/iamsmith-collector",
         "arn:aws:iam::${account_id}:role/iamsmith-repo-finder",
         "arn:aws:iam::${account_id}:role/iamsmith-reset",
-        "arn:aws:iam::${account_id}:role/iamsmith-web"
+        "arn:aws:iam::${account_id}:role/iamsmith-web",
+        "arn:aws:iam::${account_id}:role/iamsmith-agent"
       ],
       "Condition": {
         "StringEquals": {
@@ -196,7 +197,8 @@
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector",
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-repo-finder",
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-reset",
-        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-web"
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-web",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-agent"
       ]
     },
     {

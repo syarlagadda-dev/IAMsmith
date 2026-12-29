@@ -1,5 +1,12 @@
-# The agent, on Bedrock AgentCore. AWS starts a small machine for each conversation, charges per
-# second while one is running, and nothing in between.
+# The agent. It runs in one of two places, and is the same in both:
+#
+#   agentcore  Bedrock AgentCore, AWS's service for agents. It starts a small machine for each conversation.
+#   lambda     A Lambda, started for each message. For accounts whose AgentCore limits are 0, as new ones have.
+#
+# Changing this word is the whole switch. Neither place costs anything between conversations.
+locals {
+  agent_on = "agentcore"
+}
 
 data "aws_iam_policy_document" "agent_trust" {
   statement {
@@ -23,7 +30,7 @@ data "aws_iam_policy_document" "agent_trust" {
 
 resource "aws_iam_role" "agent" {
   name                 = "${local.prefix}-agent"
-  assume_role_policy   = data.aws_iam_policy_document.agent_trust.json
+  assume_role_policy   = (local.agent_on == "agentcore" ? data.aws_iam_policy_document.agent_trust : data.aws_iam_policy_document.lambda_trust).json
   permissions_boundary = "${local.policy_arn}-agent-boundary"
   tags                 = { Component = "agent" }
 }
@@ -79,13 +86,10 @@ resource "aws_s3_object" "agent" {
   }
 }
 
-# --- Runtime --------------------------------------------------------------------------------
+# --- On AgentCore --------------------------------------------------------------------------------
 
-# AWS does not let this new account create agents yet (its limit is 0). Until it does, everything else is
-# deployed without the agent. Then undo the commit that
-# added this.
 resource "aws_bedrockagentcore_agent_runtime" "agent" {
-  count              = 0
+  count              = local.agent_on == "agentcore" ? 1 : 0
   agent_runtime_name = "${replace(local.prefix, "-", "_")}_agent"
   description        = "Reviews who can read what and writes plans to fix it"
   role_arn           = aws_iam_role.agent.arn
@@ -109,8 +113,8 @@ resource "aws_bedrockagentcore_agent_runtime" "agent" {
   }
 
   lifecycle_configuration = [{
-    idle_runtime_session_timeout = 60 # the shortest allowed, because idle time costs money
-    max_lifetime                 = 900
+    idle_runtime_session_timeout = 60    # the shortest allowed, because idle time costs money
+    max_lifetime                 = 28800 # the longest, so that a long chat never cuts off an answer
   }]
 
   environment_variables = { AWS_DEFAULT_REGION = var.region }
@@ -124,7 +128,7 @@ resource "aws_bedrockagentcore_agent_runtime" "agent" {
 
 # Whatever the process prints, such as a crash. AgentCore picks the name.
 resource "aws_cloudwatch_log_group" "runtime" {
-  count             = 0
+  count             = local.agent_on == "agentcore" ? 1 : 0
   name              = "/aws/bedrock-agentcore/runtimes/${aws_bedrockagentcore_agent_runtime.agent[count.index].agent_runtime_id}-DEFAULT"
   retention_in_days = 30
   tags              = { Component = "agent" }
