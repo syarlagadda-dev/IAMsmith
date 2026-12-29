@@ -127,6 +127,13 @@ def test_after_the_merge_it_can_say_that_all_is_done(world):
     assert len(reminders) == 1 and events[-1]["event"] == "end"
 
 
+def test_a_plan_without_any_access_is_not_called_done(world):
+    """A real model described its change only in the reason, and then said that it was noted."""
+    model = Script(("propose_change", {"reason": "Confirm the first use."}))
+    tools, _ = ask(world, "The first use is fine", model)
+    assert tools.proposal is None and "nothing was noted" in model.result(0)["error"]
+
+
 def test_the_same_plan_again_is_not_a_new_plan(world):
     """A real model wrote one four times in one answer."""
     conflict, odd = ["client-reader/admin-table"], ["dev-reader/dev-table"]
