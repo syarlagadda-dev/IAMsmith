@@ -71,7 +71,7 @@ def specs(cat: Catalog) -> list[dict]:
               "It tells the reader of the pull request what you judge to be harmless. "
               "Nothing changes until they press Build on the plan and "
               "merge the pull request.",
-              ("fine", "repository"), **lists, fine=names,
+              ("repository",), **lists, fine=names,
               repository={"type": "string", "description": "Where the pull request should go: the "
                           "repository that manages every Lambda and table in the plan, as "
                           "list_findings gives it."},
