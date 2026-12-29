@@ -266,13 +266,17 @@ class Toolbox:
         lists = {"allow": allow, "remove": remove, "deny": deny, "confirm": confirm}
         p = self._build({verb: names or [] for verb, names in lists.items()})
         check_target(self.cat, p, repository, self._case()["sources"])
+        # Real models write the same plan several times over. It stays one plan.
+        same = self.proposal == p and self.repository == repository
         self.repository = repository
         self.proposal = p
-        self.plans.append(p)
+        if not same:
+            self.plans.append(p)
         number, leaves = len(self.plans), self._leaves(p)
-        before = access.to_json(self.cat, p.before)
-        self.emit({"event": "proposed", "plan": number, "before": before, **p.edits(),
-                   "repository": repository, "reason": str(reason)[:1000]})  # fmt: skip
+        if not same:
+            before = access.to_json(self.cat, p.before)
+            self.emit({"event": "proposed", "plan": number, "before": before, **p.edits(),
+                       "repository": repository, "reason": str(reason)[:1000]})  # fmt: skip
         advice = [OVERRULES] if leaves["overrules_the_owner"] else []
         advice += [UNFINISHED] if leaves["still_wrong"] else []
         advice += [ASK] if leaves["ask_the_person_about"] else []
