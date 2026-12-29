@@ -94,7 +94,7 @@ def test_a_plan_is_refined_in_the_chat_and_earlier_ones_stay(world):
     assert set(first.allow) - set(second.allow) == {"dev-reader/dev-table"}
     assert second.remove == first.remove
 
-    # The earlier plan can still be built. After the merge, both are outdated.
+    # The earlier plan can still be built. After the merge, neither can.
     number = world.press_build(first, 1)
     pulls = [{"plan": 1, "number": number, "state": "merged"}]
     world.merge(number)
@@ -105,13 +105,26 @@ def test_a_plan_is_refined_in_the_chat_and_earlier_ones_stay(world):
     plans = model.result(0)["plans"]
     keys = ("plan", "allow", "pull_request", "in_place", "outdated")
     assert [tuple(p[k] for k in keys) for p in plans] == [
-        (1, list(first.allow), "merged", True, True),
-        (2, list(second.allow), "none yet", True, True),
+        (1, list(first.allow), "merged", True, False),
+        (2, list(second.allow), "none yet", True, False),
     ]  # fmt: skip
     world.reset()
     model = Script(("list_findings", {}))
     ask(world, "hi", model)
     assert model.result(0)["plans"] == []
+
+
+def test_after_the_merge_it_can_say_that_all_is_done(world):
+    """A real model wrote the finished plan again and again, when asked if everything was fixed."""
+    done = world.ask(REVIEW).proposal
+    world.merge(world.press_build(done))
+    world.run_readers()
+    again = ("propose_change", {"allow": list(done.allow), "remove": list(done.remove)})
+    model = Script(again, says="Yes, there is nothing left to allow.")
+    tools, events = ask(world, "Is everything fixed now?", model)
+    assert tools.proposal is None and "in place already" in model.result(0)["error"]
+    reminders = [m for m in model.seen[-1] if "Reminder" in m["content"][0].get("text", "")]
+    assert len(reminders) == 1 and events[-1]["event"] == "end"
 
 
 def test_you_outrank_a_tables_owner(world):
@@ -517,3 +530,9 @@ def test_demo_runs(cat, capsys):
 
     assert demo(cat) == 0
     assert "every live role matches the access file on main" in capsys.readouterr().out
+
+
+def test_the_score_reads_the_hyphens_that_the_model_writes():
+    """It asked about the first use, and was marked as if it had not."""
+    said = "Is the admin\u2011reader\u2019s first use of client\u2011table intended?"
+    assert evals._asks(said) and not evals._asks("Is dev\u2011table fine?")

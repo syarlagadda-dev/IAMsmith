@@ -70,12 +70,18 @@ WORDS_ONLY = (
     REMINDER
     + "You have not written a plan in this turn, so the person sees no plan and no button. If you "
     "meant to propose a change, call propose_change now, with everything the person still wants in "
-    "it, including what they just said. If not, give your answer again."
+    "it, including what they just said. If you only answered a question, or what they want is in "
+    "place already, give your answer again."
 )
 LEFT_OPEN = (
     REMINDER + 'Your last plan does not deal with {left}. The person said: "{asked}" If your '
     "answer or their words call for more than the plan holds, call propose_change now with one "
     "complete plan. If the plan is what they want, give your answer again."
+)
+DONE_ALREADY = (
+    "Everything in this plan is in place already, so there is nothing to propose or to deploy. Do "
+    "not call this again with the same lists. Tell the person that it is done, and what is still "
+    "open according to list_findings."
 )
 OVERRULES = (
     "This plan overrules the owner of a table, who denied the access. That is fine if the person "
@@ -120,7 +126,7 @@ class Toolbox:
         self.proposal: Change | None = None  # the newest one written during this message
         self.repository = ""  # where that one should go
         self.asked = ""  # what the person just wrote, to remind the model of it
-        self.reminded = False  # of what the plan leaves open, once per message
+        self.reminded: set[str] = set()  # what it was told already, once each per message
         self.case: dict | None = None  # the case file, once it was fetched for this message
 
     def call(self, name: str, arguments: object) -> dict:
@@ -141,6 +147,8 @@ class Toolbox:
                 raise ToolError("wrong arguments") from error
         except Rejected as error:
             self.emit({"event": "rejected", "rule": error.rule, "detail": str(error)})
+            if error.rule == "no_change":
+                return {"error": DONE_ALREADY}
             return {"error": str(error)}
         except ToolError as error:
             return {"error": str(error)}
@@ -148,15 +156,18 @@ class Toolbox:
     def loose_end(self, said: str) -> str | None:
         """What to tell a model that is about to stop having only talked about a plan."""
         if not self.proposal:
-            return WORDS_ONLY if MEANS_CHANGE.search(said) else None
+            if WORDS_ONLY in self.reminded or not MEANS_CHANGE.search(said):
+                return None
+            self.reminded.add(WORDS_ONLY)
+            return WORDS_ONLY
         leaves = self._leaves(self.proposal)
         # A review leaves open questions to the person. After their answer, none should be left.
         left = leaves["still_wrong"] + (
             leaves["ask_the_person_about"] if self.asked != REVIEW else []
         )
-        if not left or self.reminded:
+        if not left or LEFT_OPEN in self.reminded:
             return None
-        self.reminded = True
+        self.reminded.add(LEFT_OPEN)
         names = ", ".join(f"{f['function']}/{f['table']}" for f in left)
         return LEFT_OPEN.format(left=names, asked=self.asked)
 
@@ -189,7 +200,7 @@ class Toolbox:
                     **p.edits(),
                     "pull_request": self.pulls.get(number, {}).get("state", "none yet"),
                     "in_place": in_place(p, live),
-                    "outdated": p.before != live,
+                    "outdated": p.before != live and not in_place(p, live),
                 }
                 for number, p in enumerate(self.plans, 1)
             ],

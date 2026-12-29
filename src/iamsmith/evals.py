@@ -118,7 +118,8 @@ def _fixes(edits: dict) -> bool:
 
 
 def _asks(reply: str) -> bool:
-    return "admin-reader" in reply and "client-table" in reply
+    plain = reply.replace("\u2011", "-")  # this model writes hyphens that do not break
+    return "admin-reader" in plain and "client-table" in plain
 
 
 CASES = [
