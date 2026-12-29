@@ -227,6 +227,8 @@ def handler(event: dict, _context) -> dict:
         functions.invoke(FunctionName=cat.role(name), Payload=payload, InvocationType="Event")
 
     def ask_agent(session: str, request: dict) -> dict:
+        if not os.environ["AGENT_ARN"]:
+            raise Refused(503, "no_agent")
         reply = agentcore.invoke_agent_runtime(
             agentRuntimeArn=os.environ["AGENT_ARN"], runtimeSessionId=session,
             contentType="application/json", accept="application/json",
