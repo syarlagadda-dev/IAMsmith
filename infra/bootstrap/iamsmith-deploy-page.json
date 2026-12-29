@@ -163,7 +163,9 @@
       "Sid": "CreateAgent",
       "Effect": "Allow",
       "Action": [
-        "bedrock-agentcore:CreateAgentRuntime"
+        "bedrock-agentcore:CreateAgentRuntime",
+        "bedrock-agentcore:CreateAgentRuntimeEndpoint",
+        "bedrock-agentcore:TagResource"
       ],
       "Resource": [
         "*"
@@ -175,7 +177,7 @@
       "Action": [
         "bedrock-agentcore:UpdateAgentRuntime",
         "bedrock-agentcore:DeleteAgentRuntime",
-        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:DeleteAgentRuntimeEndpoint",
         "bedrock-agentcore:UntagResource"
       ],
       "Resource": [
