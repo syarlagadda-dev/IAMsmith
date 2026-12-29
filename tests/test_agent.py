@@ -126,7 +126,7 @@ def test_a_partial_plan_is_pointed_out(world):
     result = model.result(0)
     assert [f["id"] for f in result["still_wrong"]] == [
         "missing:dev-reader/dev-table", "missing:admin-reader/dev-table"]  # fmt: skip
-    assert "leaves something wrong" in result["next"] and "ask the person" in result["next"]
+    assert "still_wrong unfixed" in result["next"] and REVIEW in result["next"]
 
 
 def test_nothing_the_agent_does_opens_a_pull_request(cat, world):
@@ -148,10 +148,13 @@ def test_unwanted_access_should_be_denied_on_the_table_too(world):
     """A real model only took it from the role."""
     access = "admin-reader/client-table"
     tools, _ = ask(world, "Remove it", Script(("propose_change", {"remove": [access]})))
-    assert f"unwanted: {access}" in tools.call("propose_change", {"remove": [access]})["next"]
-    assert "unwanted" not in tools.call("propose_change", {"deny": [access]})["next"]
+    assert (
+        f"move {access} from remove to deny"
+        in tools.call("propose_change", {"remove": [access]})["next"]
+    )
+    assert "to deny" not in tools.call("propose_change", {"deny": [access]})["next"]
     conflict = {"remove": ["client-reader/admin-table"]}
-    assert "unwanted" not in tools.call("propose_change", conflict)["next"]
+    assert "to deny" not in tools.call("propose_change", conflict)["next"]
 
 
 @pytest.mark.parametrize(

@@ -70,18 +70,18 @@ OVERRULES = (
     "write a new plan without it."
 )
 UNFINISHED = (
-    "This plan leaves something wrong. Unless the person asked you to leave it, propose one "
-    "complete change now that also fixes what is listed under still_wrong. If they did ask, tell "
-    "them what stays wrong."
+    "This plan leaves the entries under still_wrong unfixed. If the person said to leave one of "
+    "them alone, keep it out and tell them that it stays wrong. Fix all the others too: call "
+    "propose_change again now with one complete plan."
 )
 ASK = (
-    "Now ask the person about each entry in ask_the_person_about: is it intended, or should it be "
-    "removed? Do not decide that for them."
+    "For each entry in ask_the_person_about: if the person just said that it is fine, call "
+    "propose_change again with the whole plan and that access under confirm. If they said they "
+    "want it gone, do the same with deny. If they said neither, ask them which it is."
 )
 ONLY_THE_ROLE = (
-    "This plan takes access that works from a role, but no table denies it, so nothing shows that "
-    "it is unwanted: {}. If the person said they want it gone, write the whole plan again now with "
-    "it under deny instead of remove."
+    "If the person wants {0} gone, call propose_change again now with the whole plan, and move {0} "
+    "from remove to deny. Otherwise no table denies it, so it could come back unnoticed."
 )
 # Asking once too often costs one step. Missing it leaves the person without a button.
 MEANS_CHANGE = re.compile(
@@ -108,6 +108,7 @@ class Toolbox:
         self.plans: list[Change] = []  # every plan of this round, oldest first
         self.pulls: dict[int, dict] = {}  # the newest pull request for each plan
         self.proposal: Change | None = None  # the newest one written during this message
+        self.asked = ""  # what the person just wrote, to remind the model of it
         self.case: dict | None = None  # the case file, once it was fetched for this message
 
     def call(self, name: str, arguments: object) -> dict:
@@ -224,7 +225,8 @@ class Toolbox:
                  if f["kind"] in QUESTIONS}  # fmt: skip
         if undenied := [a for a in p.remove if a in works]:
             advice.append(ONLY_THE_ROLE.format(", ".join(undenied)))
-        next_ = {"next": " ".join(advice)} if advice else {}
+        heard = f'The person just said: "{self.asked}" '
+        next_ = {"next": heard + " ".join(advice)} if advice else {}
         return {"plan": number, **p.edits(), **leaves, **next_}
 
 

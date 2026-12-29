@@ -103,6 +103,7 @@ def recall(logs, cat: Catalog, since_ms: int) -> list[dict]:
 def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
     """Answer one message, calling tools until the model has nothing more to do."""
     emit, offered = tools.emit, specs(tools.cat)
+    tools.asked = text
     emit({"event": "asked", "text": text})
     messages = [*remember(memory), {"role": "user", "content": [{"text": text}]}]
     reminders = 0
