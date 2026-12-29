@@ -99,13 +99,18 @@ def sentence(verb: str, access: str) -> str:
 
 
 def describe(
-    cat: Catalog, number: int, change: Change, reason: str, sources: dict
+    cat: Catalog, number: int, change: Change, reason: str, sources: dict, fine: Iterable[str] = ()
 ) -> tuple[str, str]:
     """The title and text of the pull request. Everything but the quote is worked out here."""
     edits, after = change.edits(), change.after
     over = " (**overrules the table's owner, who denied it**)"
     lines = [f"- {sentence(verb, a)}{over if a in change.lifts else ''}"
              for verb, names in edits.items() for a in names]  # fmt: skip
+
+    if fine := sorted(fine):
+        names = ", ".join("{} reading {}".format(*a.split("/")) for a in fine)
+        lines += ["", "The agent also looked at this and thinks that it is fine as it is: "
+                  f"{names}. That is the agent's judgement, not yours."]  # fmt: skip
 
     def cell(access: str) -> str:
         if after.works(access):

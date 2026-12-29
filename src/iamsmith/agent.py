@@ -35,9 +35,14 @@ What each kind of finding calls for:
 - unused: nobody used it in the whole period. Suggest removing it.
 - blocked: the owner denies it, so refusing is right. Change nothing. If it stands out, suggest that
   the person finds out why the Lambda keeps trying.
-- first_time and unusual_volume: these work, and only the person knows whether they should. Ask, and
-  do not put them in a plan before they answer. If they say it is fine, use confirm. If they
-  want it gone, use deny.
+- first_time and unusual_volume: these work. Judge from the facts whether they are harmless. A few
+  reads by a Lambda whose role allows it, on a table whose owner does not deny it, are. Then say
+  so in a few words, as your own judgement, list it under fine if you write a plan, and do not ask.
+  Ask only if the facts are a real reason for concern, such as far more reads than usual. Never
+  say or note that the person confirmed something they did not. If they say it is fine, use confirm.
+  If they want it gone, use deny.
+
+Talk about what is really wrong. Do not dwell on what is fine as it is.
 
 Propose one change that fixes everything you found. If nothing is wrong, say so and propose nothing.
 A plan exists only once you have called propose_change. Never describe a change in words alone.
@@ -58,8 +63,9 @@ how.
 
 You cannot change access yourself. When the person presses Build on a plan, it is opened as a pull
 request on GitHub. When they merge that, the deployment changes the access, which takes a few
-minutes. Do not say that something was changed unless list_findings shows it. If a pull request is
-merged but the access is still the old one, the deployment is not done yet, or it stopped.
+minutes. Do not say that something was changed, noted or fixed unless list_findings shows it. If a
+pull request is merged but the access is still the old one, the deployment is not done yet, or it
+stopped.
 
 Some of the activity is a made-up history, which look_closer counts separately. Treat it like real
 activity, and say so if the person asks.
@@ -142,6 +148,8 @@ def turn(
         if not results:
             answer = _said(content) or "I have nothing to add."
             emit({"event": "said", "text": answer[:4000]})
+            if note := tools.correction(answer):
+                emit({"event": "note", "text": note})
             return answer
         messages.append({"role": "user", "content": results})
     answer = "I stopped because this was taking too long. Ask me again to go on."
@@ -158,8 +166,9 @@ def answer(
     tools = Toolbox(ask_collector, cat, emit)
     try:
         memory = recall(logs, cat, int(request.get("since", 0)))
-        tools.plans = [build(cat, access.parse(cat, e["before"]), **{v: e[v] for v in VERBS})
-                       for e in memory if e["event"] == "proposed"]  # fmt: skip
+        plans = {e["plan"]: e for e in memory if e["event"] == "proposed"}
+        tools.plans = [(build(cat, access.parse(cat, e["before"]), **{v: e[v] for v in VERBS}),
+                        e["repository"]) for _, e in sorted(plans.items())]  # fmt: skip
         tools.pulls = {p["plan"]: p for p in reversed(request.get("pulls") or [])}
         turn(model, tools, str(request.get("text", ""))[:2000], memory, seconds_left)
     except Exception as error:  # shown on the page
