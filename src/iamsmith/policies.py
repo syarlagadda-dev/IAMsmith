@@ -423,10 +423,16 @@ def deploy_page(a: Arns) -> dict:
                     "s3:PutObject", "s3:DeleteObject", "s3:PutBucketTagging",
                     "s3:TagResource", "s3:UntagResource"],
                    [arn for bucket in (a.site, a.code) for arn in (bucket, f"{bucket}/*")]),
-            _allow("CreateAgent", ["bedrock-agentcore:CreateAgentRuntime"], ["*"]),
+            # An agent has no name yet while AWS checks these. Every agent comes with an endpoint.
+            _allow("CreateAgent",
+                   ["bedrock-agentcore:CreateAgentRuntime",
+                    "bedrock-agentcore:CreateAgentRuntimeEndpoint",
+                    "bedrock-agentcore:TagResource"],
+                   ["*"]),
             _allow("KeepAgent",
                    ["bedrock-agentcore:UpdateAgentRuntime", "bedrock-agentcore:DeleteAgentRuntime",
-                    "bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"],
+                    "bedrock-agentcore:DeleteAgentRuntimeEndpoint",
+                    "bedrock-agentcore:UntagResource"],
                    [a.runtime()]),
             # AgentCore registers one of these for every agent, on behalf of whoever creates it.
             _allow("RegisterAgent",
