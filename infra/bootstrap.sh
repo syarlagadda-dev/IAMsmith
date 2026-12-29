@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One-time setup, run by you in AWS CloudShell (us-east-1). Safe to run again.
+# One-time setup, run by you in a terminal that is signed in to AWS. Safe to
+# run again. The README says how to sign in.
 #
 #   git clone https://github.com/syarlagadda-dev/IAMsmith.git
 #   bash IAMsmith/infra/bootstrap.sh

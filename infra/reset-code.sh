@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# For a lost or replaced phone, run by you in AWS CloudShell (us-east-1).
+# For a lost or replaced phone, run by you in a terminal that is signed in to AWS.
 #
 #   bash IAMsmith/infra/reset-code.sh
 #

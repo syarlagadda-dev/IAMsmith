@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Store the key of the page's GitHub App, run by you in AWS CloudShell (us-east-1).
+# Store the key of the page's GitHub App, run by you in a terminal that is signed in to AWS.
 #
 #   bash IAMsmith/infra/connect-github.sh
 #
-# First upload the .pem file you got from GitHub: Actions > Upload file, at the top right of
-# CloudShell. This puts it in Parameter Store, encrypted, and deletes the file. Only the page's
+# It asks where the .pem file is that you got from GitHub. A Windows path works too, from Ubuntu on
+# Windows. This puts the key in Parameter Store, encrypted, and deletes the file. Only the page's
 # server can read it there. To replace the key, make a new one on GitHub and run this again.
 set -euo pipefail
 
@@ -22,8 +22,11 @@ if [[ $APPROVALS -lt 1 ]]; then
 fi
 
 read -rp "The App's client ID (starts with Iv): " CLIENT_ID
-read -rp "Name of the .pem file you uploaded: " FILE
-[[ -f $FILE ]] || FILE=$HOME/$FILE
+read -rp "Path of the .pem file (in CloudShell, upload it first and enter its name): " FILE
+FILE=${FILE//\"/} # Windows puts quotes around a copied path
+[[ $FILE != [A-Za-z]:\\* ]] || FILE=$(wslpath "$FILE")
+[[ -f $FILE ]] || FILE=$HOME/${FILE#"~/"}
+[[ -f $FILE ]] || { echo "There is no such file: $FILE" >&2; exit 1; }
 
 VALUE=$(mktemp)
 trap 'rm -f "$VALUE"' EXIT
