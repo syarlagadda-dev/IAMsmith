@@ -17,7 +17,8 @@ from botocore.exceptions import ClientError
 
 from iamsmith import agent, evals, policies, reader, runtime
 from iamsmith.change import VERBS
-from iamsmith.models import BedrockModel, GullibleModel, OllamaModel
+from iamsmith.collector import load_note
+from iamsmith.models import BedrockModel, GullibleModel, OllamaModel, RuleModel
 from iamsmith.sim import ACCOUNT, REGION
 from iamsmith.tools import REVIEW, specs
 
@@ -149,11 +150,12 @@ def test_nothing_the_agent_does_opens_a_pull_request(cat, world):
 
 
 def test_a_review_cannot_confirm_for_the_person(world):
-    """A real model answered its own question."""
+    """Real models answered their own question, one of them by allowing what works already."""
     fine = {"confirm": ["admin-reader/client-table"]}
-    model = Script(("propose_change", fine))
-    tools, _ = ask(world, REVIEW, model)
-    assert tools.proposal is None and "only the person can" in model.result(0)["error"]
+    for change in (fine, {"allow": fine["confirm"]}):
+        model = Script(("propose_change", change))
+        tools, _ = ask(world, REVIEW, model)
+        assert tools.proposal is None and "only the person can" in model.result(0)["error"]
     assert ask(world, "It is fine", Script(("propose_change", fine)))[0].proposal
 
 
@@ -229,7 +231,7 @@ def test_a_model_that_never_stops_is_stopped(world):
     model = Script(*[("list_findings", {})] * 100)
     _, events = ask(world, "go", model)
     assert len(model.seen) == agent.MAX_STEPS
-    assert events[-1]["event"] == "end" and "too many steps" in events[-2]["text"]
+    assert events[-1]["event"] == "end" and "too long" in events[-2]["text"]
 
 
 def test_a_failing_model_is_reported(world):
@@ -459,6 +461,48 @@ def test_the_agentcore_process_answers_in_the_background_one_at_a_time():
             time.sleep(0.05)
         assert call(f"{url}/ping")["status"] == "Healthy"
     assert got == [{"text": "hi"}]
+
+
+class Limits:
+    """What Lambda tells a function about the time it has."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+    def get_remaining_time_in_millis(self):
+        return self.seconds * 1000
+
+
+def in_lambda(world, monkeypatch, turn, seconds=900):
+    logs = world.client("agent", "logs")
+    monkeypatch.setattr(runtime, "_connect", lambda _cat: (RuleModel(), logs, world.collect))
+    since = load_note(world.ddb, world.cat, "history")["at"]
+    request = {"text": "Please propose a fix", "since": since, "turn": turn, "pulls": []}
+    runtime.handler(request, Limits(seconds))
+    found = world.logs.filter_log_events(logGroupName="/iamsmith/agent", startTime=since)
+    return [json.loads(e["message"]) for e in found["events"]]
+
+
+def test_in_a_lambda_a_repeated_delivery_does_nothing(world, monkeypatch):
+    first = in_lambda(world, monkeypatch, 0)
+    assert [e["event"] for e in first][-2:] == ["said", "end"]
+    assert sum(e["event"] == "proposed" for e in first) == 1
+    assert in_lambda(world, monkeypatch, 0) == first
+    kinds = [e["event"] for e in in_lambda(world, monkeypatch, 1)]
+    assert kinds.count("end") == 2
+
+
+def test_in_a_lambda_it_stops_before_the_time_runs_out(world, monkeypatch):
+    events = in_lambda(world, monkeypatch, 0, seconds=agent.MIN_SECONDS - 1)
+    assert [e["event"] for e in events] == ["asked", "said", "end"]
+    assert "taking too long" in events[1]["text"]
+
+
+def test_one_model_call_fits_in_the_time_kept_for_it(cat, monkeypatch):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
+    limits = runtime._connect(cat)[0].client.meta.config
+    longest = limits.read_timeout * limits.retries["total_max_attempts"]
+    assert longest < agent.MIN_SECONDS
 
 
 def test_the_agent_writes_its_steps_to_its_own_log(cat, world):

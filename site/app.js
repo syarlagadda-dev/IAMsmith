@@ -153,7 +153,6 @@ async function load() {
 
 const PROBLEMS = {
   busy: "The agent is still working on your last request. Try again shortly.",
-  no_agent: "The agent is not deployed yet, because AWS has not allowed it on this account. Everything else works.",
   outdated: "No pull request was opened, because the access file on GitHub has changed since this plan was written. Ask the agent for a new one.",
   wrong_repository: "No pull request was opened, because the repository in this plan is not the one that manages these. Press Check now, then ask the agent for a new plan.",
   github: "No pull request was opened, because GitHub did not accept it. The server's log says why.",
@@ -218,7 +217,7 @@ async function ask(path, body, accepted = () => {}) {
 
 async function follow(before) {
   following = before;
-  await until(() => turnsDone() > before, 300);
+  await until(() => turnsDone() > before, 900);
 }
 
 const review = () => act("The agent is reviewing…", () => ask("api/review", {}));

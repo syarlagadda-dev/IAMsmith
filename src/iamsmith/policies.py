@@ -79,6 +79,11 @@ class Arns:
         base = f"arn:aws:logs:{self.region}:{self.account}:log-group"
         return f"{base}:{self.cat.runtime_logs}*"
 
+    def crash_logs(self) -> list[str]:
+        """What the agent's process prints, on AgentCore or in a Lambda."""
+        group = f"log-group:/aws/lambda/{self.cat.role('agent')}"
+        return [self.runtime_logs(), f"arn:aws:logs:{self.region}:{self.account}:{group}:*"]
+
     def function(self, name: str) -> str:
         return f"arn:aws:lambda:{self.region}:{self.account}:function:{self.cat.role(name)}"
 
@@ -153,7 +158,7 @@ def agent(a: Arns) -> dict:
         _allow("AskCollector", ["lambda:InvokeFunction"], [a.function("collector")]),
         _allow("AskModel", ["bedrock:InvokeModel"], [a.model()]),
         _allow("Remember", ["logs:FilterLogEvents", *LOG_WRITE], [a.logs("agent")]),
-        _allow("WriteCrashLog", [*LOG_WRITE, "logs:DescribeLogStreams"], [a.runtime_logs()]),
+        _allow("WriteCrashLog", [*LOG_WRITE, "logs:DescribeLogStreams"], a.crash_logs()),
     ]
     return _doc([*allows, _only_on(allows)])
 
@@ -223,8 +228,11 @@ def web(a: Arns) -> dict:
             _allow("ReadNotes", ["dynamodb:GetItem"], [a.table("state")]),
             _allow("ReadLogs", ["logs:FilterLogEvents"],
                    [a.logs(n) for n in (*cat.tables, "agent")]),
+            _allow("ReadPage", ["s3:GetObject"], [f"{a.site}/*"]),
             _allow("RunFunctions", ["lambda:InvokeFunction"],
                    [a.function(n) for n in (*cat.readers, "reset", "collector")]),
+            # The agent runs in one of two places, see infra/agent.tf.
+            _allow("TalkToAgentInLambda", ["lambda:InvokeFunction"], [a.function("agent")]),
             _allow("TalkToAgent", ["bedrock-agentcore:InvokeAgentRuntime"], [a.runtime()]),
             _allow("ReadGitHubKey", ["ssm:GetParameter"], [key]),
             # Parameter Store encrypts it with a key of its own, whose id AWS picks.
@@ -259,12 +267,12 @@ PLAN_READS = {
 
 def _deployed(a: Arns) -> dict[str, list[str]]:
     cat = a.cat
-    lambdas = [*cat.readers, *OWN]
+    lambdas = [*cat.readers, *OWN, "agent"]
     groups = f"arn:aws:logs:{a.region}:{a.account}:log-group"
     # The Lambdas' logs by their prefix, because spelling them out twice each is too long for IAM.
     mine = [f"{groups}:/aws/lambda/{cat.prefix}-*", f"{groups}:/{cat.prefix}/*"]
     return {
-        "Roles": [a.role(n) for n in (*lambdas, "agent")],
+        "Roles": [a.role(n) for n in lambdas],
         "Tables": [a.table(t) for t in (*cat.tables, "state")],
         "Logs": [*mine, a.runtime_logs()],
         "Functions": [a.function(n) for n in lambdas],
@@ -333,7 +341,7 @@ def deploy(a: Arns) -> dict:
     under_agent = {"iam:PermissionsBoundary": a.policy(cat.agent_boundary)}
     grants = [a.read_policy(t) for t in cat.tables]
     grants += [a.policy(cat.baseline_policy(r)) for r in cat.readers]
-    functions = [*cat.readers, *OWN]
+    functions = [*cat.readers, *OWN, "agent"]
     lambda_only = {"iam:PassedToService": "lambda.amazonaws.com"}
     state = f"{arns['State'][0]}/terraform.tfstate"
     return _doc(

@@ -210,11 +210,6 @@ class Toolbox:
         for names in lists.values():
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
                 raise ToolError('each list must look like ["dev-reader/dev-table"]')
-        if lists["confirm"] and self.asked == REVIEW:
-            raise ToolError(
-                "only the person can confirm, and they have not said anything about it yet. "
-                "Leave confirm empty, and ask them in your answer"
-            )
         # "Remove it", about access that works but stands out, means that it should stay away. So
         # the table denies it too. Real models kept forgetting that.
         odd = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
@@ -224,7 +219,13 @@ class Toolbox:
             "remove": [a for a in remove if a not in odd],
             "deny": [*deny, *(a for a in remove if a in odd)],
         }
-        return build(self.cat, access.parse(self.cat, self._case()["access"]), **lists)
+        p = build(self.cat, access.parse(self.cat, self._case()["access"]), **lists)
+        if p.confirm and self.asked == REVIEW:  # also what it lists under allow but works already
+            raise ToolError(
+                f"only the person can confirm {', '.join(p.confirm)}, and they have not said "
+                "anything about it yet. Leave it out of every list, and ask them in your answer"
+            )
+        return p
 
     def _leaves(self, p: Change) -> dict:
         """Which findings the plan does not deal with. The page works this out for itself too."""

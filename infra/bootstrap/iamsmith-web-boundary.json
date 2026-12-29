@@ -51,6 +51,16 @@
       ]
     },
     {
+      "Sid": "ReadPage",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::iamsmith-site-${account_id}/*"
+      ]
+    },
+    {
       "Sid": "RunFunctions",
       "Effect": "Allow",
       "Action": [
@@ -62,6 +72,16 @@
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-admin-reader",
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-reset",
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector"
+      ]
+    },
+    {
+      "Sid": "TalkToAgentInLambda",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:InvokeFunction"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-agent"
       ]
     },
     {

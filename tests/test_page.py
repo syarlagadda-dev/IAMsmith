@@ -1,11 +1,13 @@
 """The web page: its server alone, then the whole thing in a real browser."""
 
+import io
 import json
 import os
 import re
 import threading
 import time
 
+import boto3
 import pytest
 from botocore.exceptions import ClientError
 from playwright.sync_api import expect, sync_playwright
@@ -80,8 +82,45 @@ def test_a_busy_agent_says_so(world):
     assert answer == (409, {"error": "busy"})
 
 
-def test_without_an_agent_the_page_says_so(world, monkeypatch):
-    ready = world.web()
+def test_the_agent_gets_one_message_at_a_time(cat, world):
+    logs, group = world.logs, cat.log_group("agent")
+    server, sent = world.web(), []
+    server.ask_agent = lambda _session, request: sent.append(request["turn"]) or {"ok": True}
+
+    def write(turn, event, minutes_ago=0):
+        name = str(turn)
+        if event == "asked":
+            logs.create_log_stream(logGroupName=group, logStreamName=name)
+        at = int((time.time() - minutes_ago * 60) * 1000)
+        line = {"timestamp": at, "message": json.dumps({"event": event})}
+        logs.put_log_events(logGroupName=group, logStreamName=name, logEvents=[line])
+
+    def chat():
+        return server.respond("POST", "/api/chat", world.session(), '{"text": "hi"}')[0]
+
+    round_start = server._round
+    server._round = lambda: round_start() - 60 * 60 * 1000
+    assert chat() == 200
+    write(0, "asked", minutes_ago=20)  # and then its Lambda was stopped
+    assert chat() == 200
+    write(1, "asked")
+    assert chat() == 409
+    write(1, "end")
+    assert chat() == 200
+    assert sent == [0, 1, 2]
+
+
+def test_in_a_lambda_the_agent_is_started_in_the_background(world, monkeypatch):
+    ready, calls = world.web(), []
+
+    class Functions:
+        def invoke(self, **call):
+            calls.append(call)
+
+    real = boto3.client
+    monkeypatch.setattr(
+        boto3, "client", lambda name, **k: Functions() if name == "lambda" else real(name, **k)
+    )
     monkeypatch.setattr(web, "_sign_in", lambda *_: ready.sign_in)
     monkeypatch.setattr(web, "_github", lambda: ready.github)
     settings = {"ISSUER": "", "CONFIRMED": "{}", "ACCOUNT_ID": ACCOUNT, "AGENT_ARN": ""}
@@ -90,7 +129,45 @@ def test_without_an_agent_the_page_says_so(world, monkeypatch):
     event = {"requestContext": {"http": {"method": "POST"}}, "rawPath": "/api/review",
              "headers": {"x-iamsmith-session": world.session()}}  # fmt: skip
     answer = web.handler(event, None)
-    assert (answer["statusCode"], json.loads(answer["body"])) == (503, {"error": "no_agent"})
+    assert (answer["statusCode"], json.loads(answer["body"])) == (200, {"ok": True})
+    (call,) = calls
+    assert (call["FunctionName"], call["InvocationType"]) == ("iamsmith-agent", "Event")
+    assert {"text", "since", "pulls", "turn"} == set(json.loads(call["Payload"]))
+
+
+def test_without_cloudfront_the_server_hands_out_the_page_and_nothing_else(world, monkeypatch):
+    ready, asked = world.web(), []
+
+    class Bucket:
+        def get_object(self, **what):
+            asked.append(what)
+            return {
+                "ContentType": "text/html; charset=utf-8",
+                "Body": io.BytesIO(b"<title>\xc3\xa9"),
+            }
+
+    real = boto3.client
+    monkeypatch.setattr(
+        boto3, "client", lambda name, **k: Bucket() if name == "s3" else real(name, **k)
+    )
+    monkeypatch.setattr(web, "_sign_in", lambda *_: ready.sign_in)
+    monkeypatch.setattr(web, "_github", lambda: ready.github)
+    settings = {"ISSUER": "", "CONFIRMED": "{}", "ACCOUNT_ID": ACCOUNT, "AGENT_ARN": ""}
+    for name, value in {**settings, "AWS_DEFAULT_REGION": "us-east-1"}.items():
+        monkeypatch.setenv(name, value)
+
+    def get(path, method="GET"):
+        call = {"requestContext": {"http": {"method": method}}, "rawPath": path, "headers": {}}
+        return web.handler(call, None)
+
+    page = get("/")
+    assert (page["statusCode"], page["body"]) == (200, "<title>é")
+    assert page["headers"]["content-type"].startswith("text/html")
+    assert {"x-frame-options", "strict-transport-security"} < set(page["headers"])
+    assert asked == [{"Bucket": f"iamsmith-site-{ACCOUNT}", "Key": "index.html"}]
+    for path in ("/api/state", "/../agent.zip", "/index.html/..", "//", "/other"):
+        assert get(path)["statusCode"] == 401
+    assert get("/", "POST")["statusCode"] == 401 and len(asked) == 1
 
 
 def test_a_reset_starts_a_new_agent_session(world):
@@ -240,7 +317,7 @@ def test_the_server_role_cannot_change_or_read_data(cat, world):
         with pytest.raises(ClientError, match="AccessDenied"):
             call()
     with pytest.raises(PermissionError):
-        world.web().run_reader("agent", "1")
+        world.web().run_reader("repo-finder", "1")
 
 
 @pytest.fixture

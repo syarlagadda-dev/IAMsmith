@@ -72,7 +72,7 @@ resource "aws_dynamodb_table" "data" {
 }
 
 resource "aws_cloudwatch_log_group" "this" {
-  for_each          = setunion(local.readers, ["collector", "repo-finder", "reset", "web"])
+  for_each          = setunion(local.readers, ["collector", "repo-finder", "reset", "web"], local.agent_on == "lambda" ? ["agent"] : [])
   name              = "/aws/lambda/${local.prefix}-${each.key}"
   retention_in_days = 30
   tags              = { Component = contains(local.readers, each.key) ? "reader" : each.key }
@@ -148,12 +148,15 @@ locals {
     { for name in local.readers : name => {
       role = aws_iam_role.reader[name].arn, module = "reader", env = { READER_NAME = name }, timeout = 60
     } },
+    { for name in local.agent_on == "lambda" ? ["agent"] : [] : name => {
+      role = aws_iam_role.agent.arn, module = "runtime", env = {}, timeout = 900 # see agent.tf
+    } },
     {
       repo-finder = { role = aws_iam_role.repo_finder.arn, module = "finder", env = {}, timeout = 60 }
       reset       = { role = aws_iam_role.reset.arn, module = "reset", env = {}, timeout = 180 }
       web = { role = aws_iam_role.web.arn, module = "web", env = {
         ACCOUNT_ID = local.account_id
-        AGENT_ARN  = join("", aws_bedrockagentcore_agent_runtime.agent[*].agent_runtime_arn) # empty without one
+        AGENT_ARN  = join("", aws_bedrockagentcore_agent_runtime.agent[*].agent_runtime_arn) # empty in a Lambda
         CONFIRMED  = jsonencode(local.confirmed)
         ISSUER     = "https://${aws_cognito_user_pool.page.endpoint}"
       }, timeout = 60 }
@@ -184,6 +187,8 @@ resource "aws_lambda_function" "this" {
   depends_on = [
     aws_cloudwatch_log_group.this,
     aws_cloudwatch_log_group.table,
+    aws_cloudwatch_log_group.agent,
+    aws_iam_role_policy.agent,
     aws_iam_role_policy.repo_finder,
     aws_iam_role_policy.reset,
     aws_iam_role_policy.web,

@@ -286,6 +286,10 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
                 RESOURCE,
             ),
         ),
+        z3.And(
+            _is(ACTION, "logs:createlogstream", "logs:putlogevents", "logs:describelogstreams"),
+            _logs(f"/aws/lambda/{cat.prefix}-agent"),
+        ),
     )
     hostile_agent = effective([ANY_POLICY], docs[f"{cat.prefix}-agent-boundary"])
     results.append(
@@ -322,7 +326,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         decrypts_key,
         z3.And(
             _is(ACTION, "lambda:invokefunction"),
-            functions(*readers, "reset", "collector"),
+            functions(*readers, "reset", "collector", "agent"),
         ),
         z3.And(
             _is(ACTION, "bedrock-agentcore:invokeagentruntime"),
@@ -332,6 +336,10 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
                 ),
                 RESOURCE,
             ),
+        ),
+        z3.And(
+            _is(ACTION, "s3:getobject"),
+            z3.PrefixOf(z3.StringVal(f"arn:aws:s3:::{cat.prefix}-site-{ACCOUNT}/"), RESOURCE),
         ),
         _writes_log(f"/aws/lambda/{cat.prefix}-web"),
     )

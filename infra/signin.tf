@@ -90,6 +90,6 @@ resource "aws_cognito_managed_login_branding" "page" {
 }
 
 locals {
-  page_url    = "https://${aws_cloudfront_distribution.site.domain_name}/"
+  page_url    = "https://${local.page_on == "cloudfront" ? aws_cloudfront_distribution.site[0].domain_name : local.server_host}/"
   sign_in_url = "https://${aws_cognito_user_pool_domain.page.domain}.auth.${var.region}.amazoncognito.com"
 }

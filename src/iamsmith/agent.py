@@ -1,12 +1,14 @@
 """The agent: a model in a loop with tools. It decides what to look at and what to propose.
 
-Runs on Bedrock AgentCore (see runtime.py), only when the person writes to it. What it remembers is
-the conversation since the last reset, read from its own log. That is the only log it can read.
+Runs on Bedrock AgentCore or in a Lambda (see runtime.py), only when the person writes to it. What
+it remembers is the conversation since the last reset, read from its own log. That is the only log
+it can read.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterable
 
 from . import access
@@ -16,6 +18,7 @@ from .tools import Toolbox, specs
 
 MAX_REMINDERS = 2
 MAX_STEPS = 20  # model calls per message, so a confused model cannot run up a bill
+MIN_SECONDS = 300  # the longest one step can take, so it is not started with less time than this
 MAX_MEMORY = 20  # earlier messages it is shown
 SYSTEM = """You are IAMsmith, a security agent. You look after which tables a few AWS Lambdas can
 read.
@@ -108,7 +111,10 @@ def recall(logs, cat: Catalog, since_ms: int) -> list[dict]:
     return [e for e in found if e.get("event") in kinds]
 
 
-def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
+def turn(
+    model, tools: Toolbox, text: str, memory: Iterable[dict] = (),
+    seconds_left: Callable[[], float] = lambda: math.inf,
+) -> str:  # fmt: skip
     """Answer one message, calling tools until the model has nothing more to do."""
     emit, offered = tools.emit, specs(tools.cat)
     tools.asked = text
@@ -116,6 +122,8 @@ def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
     messages = [*remember(memory), {"role": "user", "content": [{"text": text}]}]
     reminders = 0
     for _ in range(MAX_STEPS):
+        if seconds_left() < MIN_SECONDS:
+            break
         content = model.reply(SYSTEM, messages, offered)
         messages.append({"role": "assistant", "content": content or [{"text": "-"}]})
         results = []
@@ -136,14 +144,14 @@ def turn(model, tools: Toolbox, text: str, memory: Iterable[dict] = ()) -> str:
             emit({"event": "said", "text": answer[:4000]})
             return answer
         messages.append({"role": "user", "content": results})
-    answer = "I stopped because this was taking too many steps."
+    answer = "I stopped because this was taking too long. Ask me again to go on."
     emit({"event": "said", "text": answer})
     return answer
 
 
 def answer(
     model, request: dict, ask_collector: Callable[[dict], dict], logs, cat: Catalog,
-    emit: Callable[[dict], None],
+    emit: Callable[[dict], None], seconds_left: Callable[[], float] = lambda: math.inf,
 ) -> Toolbox:  # fmt: skip
     """Handle one request from the page: the text, when this round of the experiment started, and
     what became of its pull requests."""
@@ -153,7 +161,7 @@ def answer(
         tools.plans = [build(cat, access.parse(cat, e["before"]), **{v: e[v] for v in VERBS})
                        for e in memory if e["event"] == "proposed"]  # fmt: skip
         tools.pulls = {p["plan"]: p for p in reversed(request.get("pulls") or [])}
-        turn(model, tools, str(request.get("text", ""))[:2000], memory)
+        turn(model, tools, str(request.get("text", ""))[:2000], memory, seconds_left)
     except Exception as error:  # shown on the page
         emit({"event": "failed", "detail": f"{type(error).__name__}: {error}"[:500]})
     emit({"event": "end"})
