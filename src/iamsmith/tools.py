@@ -11,6 +11,7 @@ neither a tool for that nor the key to GitHub.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 
@@ -70,7 +71,7 @@ def specs(cat: Catalog) -> list[dict]:
               "It tells the reader of the pull request what you judge to be harmless. "
               "Nothing changes until they press Build on the plan and "
               "merge the pull request.",
-              (*VERBS, "fine", "repository"), **lists, fine=names,
+              ("fine", "repository"), **lists, fine=names,
               repository={"type": "string", "description": "Where the pull request should go: the "
                           "repository that manages every Lambda and table in the plan, as "
                           "list_findings gives it."},
@@ -98,6 +99,7 @@ DONE_ALREADY = (
     "not call this again with the same lists. Tell the person that it is done, and what is still "
     "open according to list_findings."
 )
+SENT_ALREADY = "This plan is on the page already. Do not send it again. Give your answer now."
 ONLY_FINE = (
     "This changes nothing, so it needs no plan and no pull request. Nothing was noted. If you "
     "judge it to be harmless, just say so in your answer, in a few words and as your own judgement."
@@ -265,9 +267,11 @@ class Toolbox:
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
                 raise ToolError('each list must look like ["dev-reader/dev-table"]')
         if not any(lists.values()) and not fine:  # a real model put its change into the reason only
+            last = self.plans[-1][0].edits() if self.plans else {"allow": ["dev-reader/dev-table"]}
             raise ToolError(
-                "all lists are empty, so this is not a plan and nothing was noted. Put each "
-                'access, written like "dev-reader/dev-table", under allow, remove, deny or confirm'
+                "all lists are empty, so this is not a plan and nothing was noted. Only the lists "
+                "count, and not what `reason` says. Send every step in allow, remove, deny or "
+                f"confirm, written as in {json.dumps(last)}"
             )
         live = access.parse(self.cat, self._case()["access"])
         if unknown := set(fine) - set(self.cat.accesses):
@@ -335,7 +339,8 @@ class Toolbox:
         if news:  # or the same message would show it twice
             why = str(reason)[:1000]
             self.emit({"event": "proposed", "before": before, **written, "reason": why})
-        advice = [OVERRULES] if leaves["overrules_the_owner"] else []
+        advice = [] if news else [SENT_ALREADY]
+        advice += [OVERRULES] if leaves["overrules_the_owner"] else []
         advice += [UNFINISHED] if leaves["still_wrong"] else []
         advice += [ASK] if leaves["stands_out_too"] else []
         advice += [OWN_JUDGEMENT] if fine else []

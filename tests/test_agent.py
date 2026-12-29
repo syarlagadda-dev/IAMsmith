@@ -132,7 +132,7 @@ def test_a_plan_without_any_access_is_not_called_done(world):
     """A real model described its change only in the reason, and then said that it was noted."""
     model = Script(("propose_change", {"reason": "Confirm the first use."}))
     tools, _ = ask(world, "The first use is fine", model)
-    assert tools.proposal is None and "nothing was noted" in model.result(0)["error"]
+    assert tools.proposal is None and "Only the lists count" in model.result(0)["error"]
 
 
 def test_the_same_plan_again_is_not_a_new_plan(world):
@@ -144,6 +144,7 @@ def test_the_same_plan_again_is_not_a_new_plan(world):
     tools, events = ask(world, REVIEW, model)
     assert [e["plan"] for e in events if e["event"] == "proposed"] == [1, 2]
     assert [model.result(i)["plan"] for i in range(3)] == [1, 1, 2] and len(tools.plans) == 2
+    assert "Do not send it again" in model.result(1)["next"]
 
 
 def test_a_later_message_does_not_repeat_a_plan_either(world):
