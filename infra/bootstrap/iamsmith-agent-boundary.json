@@ -1,0 +1,60 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AskCollector",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:InvokeFunction"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector"
+      ]
+    },
+    {
+      "Sid": "AskModel",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:InvokeModel"
+      ],
+      "Resource": [
+        "arn:aws:bedrock:${region}::foundation-model/openai.gpt-oss-120b-1:0"
+      ]
+    },
+    {
+      "Sid": "Remember",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/agent:*"
+      ]
+    },
+    {
+      "Sid": "WriteCrashLog",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents",
+        "logs:DescribeLogStreams"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/iamsmith_agent-*"
+      ]
+    },
+    {
+      "Sid": "DenyElsewhere",
+      "Effect": "Deny",
+      "Action": "*",
+      "NotResource": [
+        "arn:aws:bedrock:${region}::foundation-model/openai.gpt-oss-120b-1:0",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/iamsmith_agent-*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/agent:*"
+      ]
+    }
+  ]
+}

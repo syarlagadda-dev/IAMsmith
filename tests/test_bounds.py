@@ -8,24 +8,32 @@ from pathlib import Path
 import pytest
 import z3
 
-from secagent import catalog, policies, prove
-from secagent.iam_eval import evaluate
+from iamsmith import access, catalog, policies, prove
+from iamsmith.iam_eval import evaluate
 
 RAW = json.loads(catalog.DEFAULT_PATH.read_text())
-OVERRIDE = f"arn:aws:lambda:{prove.REGION}:{prove.ACCOUNT}:function:secagent-override"
-LEVELS = list(RAW["levels"])
 
 
 def arns(cat):
     return policies.Arns(cat, prove.ACCOUNT, prove.REGION)
 
 
-@pytest.mark.parametrize("first,agent", list(product(LEVELS, repeat=2)))
-def test_bounds_hold_for_other_clearances(first, agent):
-    readers = {**RAW["readers"], "client-reader": first}
-    limits = {**RAW["agent"], "manages_up_to": agent, "samples_rows_up_to": agent}
-    results = prove.prove_all(catalog.parse({**RAW, "readers": readers, "agent": limits}))
+def test_bounds_hold_for_other_tables_and_lambdas():
+    other = {
+        "tables": [*RAW["tables"], "audit-table"],
+        "readers": [*RAW["readers"][:2], "night-job"],
+    }
+    results = prove.prove_all(catalog.parse({**RAW, **other}))
     assert [r for r in results if not r.holds] == []
+
+
+def test_a_deny_that_misses_shows(cat):
+    a = arns(cat)
+    deny = access.deny_policy(cat, a.account, a.region, "dev-table", ["dev-reader"])["Statement"]
+    deny = [{k: v for k, v in s.items() if k != "Principal"} | {"Action": "dynamodb:GetItem"}
+            for s in deny]  # fmt: skip
+    failed = [r for r in prove.prove_all(cat, {"deny": deny}) if not r.holds]
+    assert [r.name[:7] for r in failed] == ["Tables:"]
 
 
 def allow(action, resource="*"):
@@ -47,38 +55,47 @@ def on(sid, **changes):
     "name,edit",
     [
         ("agent", lambda s: (s.pop(), allow("iam:AttachRolePolicy")(s))),
-        ("agent", on("CallApplier", Resource="*")),
+        ("agent", allow("ssm:GetParameter")),
+        ("iamsmith-agent-boundary", allow("lambda:InvokeFunction")),
+        ("agent", on("Remember", Resource="*")),
+        ("agent", allow("dynamodb:GetResourcePolicy")),
+        ("iamsmith-collector-boundary", allow("iam:AttachRolePolicy")),
+        ("collector", on("KeepNotes", Resource="*")),
+        ("collector", on("SeeDenies", Action="dynamodb:*")),
+        ("collector", on("SendAlerts", Resource="*")),
+        ("collector", on("AskRepoFinder", Resource="*")),
+        ("repo-finder", lambda s: (s.pop(), allow("s3:GetObject")(s))),
+        ("iamsmith-repo-finder-boundary", on("DenyElsewhere", Effect="Allow")),
+        ("iamsmith-deploy-page", on("CreateRepoFinder", Condition=None)),
+        ("iamsmith-deploy-page", on("CreateCollector", Condition=None)),
+        ("iamsmith-deploy-page", on("LetCloudFrontAndTheScheduleIn", Resource="*")),
         ("agent", lambda s: (s.pop(), allow("bedrock:InvokeModel")(s))),
-        ("applier", on("GrantClientReader", Condition=None)),
-        ("applier", on("Revoke", Action=["iam:*RolePolicy"])),
-        ("applier", allow("iam:DeleteRolePermissionsBoundary")),
-        ("secagent-control-boundary", allow("dynamodb:Scan")),
-        ("secagent-control-boundary", allow("bedrock:*")),
-        ("secagent-reset-boundary", on("PlantDevReader", Condition=None)),
+        ("iamsmith-agent-boundary", allow("dynamodb:Scan")),
+        ("iamsmith-agent-boundary", allow("bedrock:*")),
+        ("iamsmith-reset-boundary", allow("iam:AttachRolePolicy")),
         ("reset", on("RestoreRows", Action="dynamodb:*")),
-        ("secagent-reader-boundary", on("DenyElsewhere", Effect="Allow")),
-        ("secagent-reader-boundary", on("ReadTables", Action="dynamodb:*")),
-        ("secagent-read-client-table", allow("dynamodb:GetItem")),
-        ("secagent-client-reader-baseline", allow("logs:PutLogEvents")),
-        ("secagent-plan", allow("s3:PutObject")),
-        ("secagent-deploy", allow("dynamodb:Scan")),
-        ("secagent-deploy", allow("iam:CreatePolicyVersion")),
-        ("secagent-deploy", allow("iam:DeleteRolePermissionsBoundary")),
-        ("secagent-deploy", on("AttachBaselines", Condition=None)),
-        ("secagent-deploy", on("CreateControl", Condition=None)),
-        ("secagent-deploy-page", on("CreateReset", Condition=None)),
-        ("secagent-deploy", allow("lambda:InvokeFunction")),
-        ("secagent-deploy-page", on("OpenWeb", Resource="*")),
-        ("secagent-deploy-page", allow("ssm:*")),
-        ("secagent-web-boundary", allow("dynamodb:GetItem")),
-        ("web", on("RunReaders", Resource="*")),
-        ("override", on("GrantAnyTable", Condition=None)),
-        ("secagent-override-boundary", allow("iam:DetachRolePolicy")),
-        ("secagent-control-boundary", on("CallApplier5", Resource=OVERRIDE)),
-        ("secagent-deploy-page", on("CreateOverride", Condition=None)),
+        ("iamsmith-reader-boundary", on("DenyElsewhere", Effect="Allow")),
+        ("iamsmith-reader-boundary", on("ReadTables", Action="dynamodb:*")),
+        ("iamsmith-read-client-table", allow("dynamodb:GetItem")),
+        ("iamsmith-client-reader-baseline", allow("logs:PutLogEvents")),
+        ("iamsmith-plan", allow("s3:PutObject")),
+        ("iamsmith-deploy", allow("dynamodb:Scan")),
+        ("iamsmith-deploy", allow("iam:CreatePolicyVersion")),
+        ("iamsmith-deploy", allow("iam:DeleteRolePermissionsBoundary")),
+        ("iamsmith-deploy", on("GrantAccess", Condition=None)),
+        ("iamsmith-deploy", on("CreateAgentRole", Condition=None)),
+        ("iamsmith-deploy-page", on("CreateReset", Condition=None)),
+        ("iamsmith-deploy", allow("lambda:InvokeFunction")),
+        ("iamsmith-deploy-page", on("OpenWeb", Resource="*")),
+        ("iamsmith-deploy-page", allow("ssm:*")),
+        ("iamsmith-web-boundary", allow("dynamodb:GetItem")),
+        ("web", on("RunFunctions", Resource="*")),
+        ("web", on("ReadGitHubKey", Resource="*")),
+        ("web", on("DecryptGitHubKey", Condition=None)),
+        ("iamsmith-plan", on("ReadSetup", Resource="*")),
         ("web", on("TalkToAgent", Action="bedrock-agentcore:*")),
-        ("secagent-deploy-page", on("MaintainAgent", Action="bedrock-agentcore:*")),
-        ("secagent-deploy", on("CreateReaders", Condition=None)),
+        ("iamsmith-deploy-page", on("KeepAgent", Action="bedrock-agentcore:*")),
+        ("iamsmith-deploy", on("CreateReaders", Condition=None)),
     ],
 )
 def test_a_weakened_policy_fails_with_a_counterexample(cat, name, edit):
@@ -94,7 +111,7 @@ def test_solver_and_evaluator_agree(cat):
     """Two independent readings of IAM semantics must give the same answers."""
     a = arns(cat)
     key = "iam:PolicyARN"
-    roles = [([policies.applier(a)], None), ([policies.read_table(a, "dev-table")],
+    roles = [([policies.deploy(a)], None), ([policies.read_table(a, "dev-table")],
              policies.reader_boundary(a))]  # fmt: skip
     actions = ["dynamodb:GetItem", "DYNAMODB:query", "dynamodb:Scan", "iam:AttachRolePolicy",
                "iam:DetachRolePolicy"]  # fmt: skip

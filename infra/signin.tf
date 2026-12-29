@@ -2,7 +2,7 @@
 #
 # Invite only. Nobody can register themselves, and Terraform adds nobody either: you add people from
 # CloudShell with add-user.sh, so no email address appears in this public repository or its logs.
-# Whoever signs in is trusted to approve changes, so this is the front door to everything.
+# Whoever signs in is trusted to open pull requests, so this is the front door to everything.
 
 resource "aws_cognito_user_pool" "page" {
   name                = local.prefix
@@ -12,7 +12,7 @@ resource "aws_cognito_user_pool" "page" {
   tags                = { Component = "sign-in" }
 
   # A six-digit code from an authenticator app, after the password. Required for everyone, because
-  # whoever signs in can approve changes. No text messages, which cost money.
+  # whoever signs in can open pull requests. No text messages, which cost money.
   mfa_configuration = "ON"
   software_token_mfa_configuration {
     enabled = true
@@ -43,11 +43,11 @@ resource "aws_cognito_user_pool" "page" {
 resource "aws_cognito_resource_server" "page" {
   user_pool_id = aws_cognito_user_pool.page.id
   identifier   = local.prefix
-  name         = "Security Agent page"
+  name         = "IAMsmith page"
 
   scope {
     scope_name        = "page"
-    scope_description = "Use the page and approve changes"
+    scope_description = "Use the page and open pull requests"
   }
 }
 

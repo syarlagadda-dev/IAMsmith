@@ -1,0 +1,227 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadRoles",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetRole",
+        "iam:GetRolePolicy",
+        "iam:ListRolePolicies",
+        "iam:ListAttachedRolePolicies",
+        "iam:ListInstanceProfilesForRole",
+        "iam:ListRoleTags"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/iamsmith-client-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-dev-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-admin-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-collector",
+        "arn:aws:iam::${account_id}:role/iamsmith-repo-finder",
+        "arn:aws:iam::${account_id}:role/iamsmith-reset",
+        "arn:aws:iam::${account_id}:role/iamsmith-web",
+        "arn:aws:iam::${account_id}:role/iamsmith-agent"
+      ]
+    },
+    {
+      "Sid": "ReadTables",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:DescribeTable",
+        "dynamodb:DescribeContinuousBackups",
+        "dynamodb:DescribeTimeToLive",
+        "dynamodb:ListTagsOfResource",
+        "dynamodb:GetResourcePolicy"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-client-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-dev-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-admin-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-state"
+      ]
+    },
+    {
+      "Sid": "ReadLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/iamsmith_agent-*"
+      ]
+    },
+    {
+      "Sid": "ReadFunctions",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:GetFunction",
+        "lambda:GetFunctionConfiguration",
+        "lambda:GetFunctionCodeSigningConfig",
+        "lambda:ListVersionsByFunction",
+        "lambda:ListTags",
+        "lambda:GetPolicy",
+        "lambda:GetFunctionUrlConfig"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-client-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-dev-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-admin-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-repo-finder",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-reset",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-web"
+      ]
+    },
+    {
+      "Sid": "ReadBudget",
+      "Effect": "Allow",
+      "Action": [
+        "budgets:ViewBudget",
+        "budgets:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:budgets::${account_id}:budget/iamsmith-tripwire"
+      ]
+    },
+    {
+      "Sid": "ReadAlerts",
+      "Effect": "Allow",
+      "Action": [
+        "sns:GetTopicAttributes",
+        "sns:GetSubscriptionAttributes",
+        "sns:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:sns:${region}:${account_id}:iamsmith-alerts",
+        "arn:aws:sns:${region}:${account_id}:iamsmith-alerts:*"
+      ]
+    },
+    {
+      "Sid": "ReadSchedule",
+      "Effect": "Allow",
+      "Action": [
+        "events:DescribeRule",
+        "events:ListTargetsByRule",
+        "events:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:events:${region}:${account_id}:rule/iamsmith-daily"
+      ]
+    },
+    {
+      "Sid": "ListLogGroups",
+      "Effect": "Allow",
+      "Action": [
+        "logs:DescribeLogGroups"
+      ],
+      "Resource": [
+        "*"
+      ]
+    },
+    {
+      "Sid": "ReadSetup",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetParameter"
+      ],
+      "Resource": [
+        "arn:aws:ssm:${region}:${account_id}:parameter/iamsmith/*"
+      ]
+    },
+    {
+      "Sid": "FindState",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::iamsmith-tfstate-${account_id}"
+      ]
+    },
+    {
+      "Sid": "ReadSite",
+      "Effect": "Allow",
+      "Action": [
+        "s3:Get*",
+        "s3:List*"
+      ],
+      "Resource": [
+        "arn:aws:s3:::iamsmith-site-${account_id}",
+        "arn:aws:s3:::iamsmith-site-${account_id}/*",
+        "arn:aws:s3:::iamsmith-code-${account_id}",
+        "arn:aws:s3:::iamsmith-code-${account_id}/*"
+      ]
+    },
+    {
+      "Sid": "ReadAgent",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock-agentcore:GetAgentRuntime",
+        "bedrock-agentcore:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:${region}:${account_id}:runtime/iamsmith_agent-*"
+      ]
+    },
+    {
+      "Sid": "ReadFrontDoor",
+      "Effect": "Allow",
+      "Action": [
+        "cloudfront:GetDistribution",
+        "cloudfront:GetOriginAccessControl",
+        "cloudfront:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:cloudfront::${account_id}:distribution/*",
+        "arn:aws:cloudfront::${account_id}:origin-access-control/*"
+      ]
+    },
+    {
+      "Sid": "ReadSignIn",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:DescribeUserPool",
+        "cognito-idp:GetUserPoolMfaConfig",
+        "cognito-idp:DescribeUserPoolClient",
+        "cognito-idp:DescribeResourceServer",
+        "cognito-idp:DescribeManagedLoginBranding*",
+        "cognito-idp:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:cognito-idp:${region}:${account_id}:userpool/*"
+      ]
+    },
+    {
+      "Sid": "FindSignInPage",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:DescribeUserPoolDomain"
+      ],
+      "Resource": [
+        "*"
+      ]
+    },
+    {
+      "Sid": "ReadGroup",
+      "Effect": "Allow",
+      "Action": [
+        "resource-groups:Get*"
+      ],
+      "Resource": [
+        "arn:aws:resource-groups:${region}:${account_id}:group/iamsmith"
+      ]
+    },
+    {
+      "Sid": "ReadState",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::iamsmith-tfstate-${account_id}/terraform.tfstate"
+      ]
+    }
+  ]
+}

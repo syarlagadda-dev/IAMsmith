@@ -1,23 +1,58 @@
-# Pull requests show the Terraform plan. Merging to main deploys, once you approve the run.
-# Every apply also resets the experiment. To reset without a change, use "Run workflow".
+# Pull requests show the Terraform plan. Merging one is the approval: the deployment then plans
+# again, and applies only if that gives the same plan as the one that was reviewed.
 # GitHub signs in to AWS with a short-lived token, so there are no stored credentials.
-# Everything is skipped until infra/bootstrap.sh has run and AWS_ACCOUNT_ID is set.
+# Everything but "scope" is skipped until infra/bootstrap.sh has run and AWS_ACCOUNT_ID is set.
 name: deploy
 on:
   pull_request:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      fingerprint:
+        description: "Only if a deployment stopped: the fingerprint of the new plan, once you have read it"
+        default: ""
 
 permissions:
   contents: read
 
 env:
   AWS_REGION: us-east-1
-  STATE: -backend-config=bucket=secagent-tfstate-${{ vars.AWS_ACCOUNT_ID }}
+  STATE: -backend-config=bucket=iamsmith-tfstate-${{ vars.AWS_ACCOUNT_ID }}
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
+  # The page opens pull requests as a GitHub App. Those may change who can read what, and nothing
+  # else. The App has no right to edit workflows, so it cannot take this away. This looks at the same
+  # merge commit that the plan runs on. Terraform code could do anything, so the file must also hold
+  # nothing but the blocks that access.py writes.
+  scope:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      FROM_APP: ${{ github.event.pull_request.user.type == 'Bot' || github.event.sender.type == 'Bot' }}
+    steps:
+      - if: env.FROM_APP == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - if: env.FROM_APP == 'true'
+        run: |
+          changed=$(git diff --name-status HEAD^1 HEAD)
+          echo "$changed"
+          if [[ "$changed" != $'M\tinfra/access.tf' ]]; then
+            echo "::error::Pull requests from the App may only change infra/access.tf"
+            exit 1
+          fi
+      - if: env.FROM_APP == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - if: env.FROM_APP == 'true'
+        run: uv run --locked --no-dev iamsmith check-access
+
   plan:
+    needs: scope
     # Pull requests from forks get no token, so they are skipped.
     if: >-
       vars.AWS_ACCOUNT_ID != '' && github.event_name == 'pull_request' &&
@@ -27,23 +62,35 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    steps: &prepare
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      pull-requests: write # for the comment with the plan
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      - &uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - &terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: 1.17.3
           terraform_wrapper: false
-      - run: scripts/build.sh
+      - &build
+        run: scripts/build.sh
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           aws-region: us-east-1
           mask-aws-account-id: true
-          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/secagent-${{ github.event_name == 'pull_request' && 'plan' || 'deploy' }}
-      - run: terraform -chdir=infra init -input=false "$STATE"
-      - run: terraform -chdir=infra ${{ github.event_name == 'pull_request' && 'plan -lock=false' || 'apply -auto-approve' }} -input=false
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/iamsmith-plan
+      - run: scripts/plan.sh -lock=false
+      - run: gh pr comment "$PULL" --edit-last --create-if-none --body-file build/review.md
+        env:
+          PULL: ${{ github.event.pull_request.html_url }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reviewed
+          path: build/fingerprint.txt
+          overwrite: true
 
   deploy:
     if: vars.AWS_ACCOUNT_ID != '' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -55,4 +102,20 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    steps: *prepare
+      actions: read # to find the plan that was reviewed
+      pull-requests: read
+    steps:
+      - *checkout
+      - *uv
+      - *terraform
+      - *build
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          mask-aws-account-id: true
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/iamsmith-deploy
+      - run: scripts/plan.sh
+      - run: scripts/same-plan.sh
+        env:
+          TYPED: ${{ inputs.fingerprint }}
+      - run: terraform -chdir=infra apply -input=false ../build/plan.tfplan

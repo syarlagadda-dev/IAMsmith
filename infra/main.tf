@@ -40,81 +40,31 @@ data "aws_ssm_parameter" "alert_email" {
 
 locals {
   account_id = data.aws_caller_identity.current.account_id
-  catalog    = jsondecode(file("${path.module}/../src/secagent/catalog.json"))
+  catalog    = jsondecode(file("${path.module}/../src/iamsmith/catalog.json"))
   prefix     = local.catalog.prefix
   vars       = { account_id = local.account_id, region = var.region }
 
-  readers = keys(local.catalog.readers)
+  readers = toset(local.catalog.readers)
+  tables  = toset(local.catalog.tables)
 
-  # Labels for people. Clearance is decided by catalog.json, never by a tag.
+  # Labels for people. Nothing looks at them to decide about access.
   project_tag = "Security-Agent-Project" # bootstrap.sh uses the same one
-  function_tags = merge(
-    { for name in ["applier", "override", "reset", "web"] : name => { Component = name } },
-    { for name, level in local.catalog.readers : name => { Component = "reader", Clearance = level } },
-  )
-  policy_arn = "arn:aws:iam::${local.account_id}:policy/${local.prefix}"
+  policy_arn  = "arn:aws:iam::${local.account_id}:policy/${local.prefix}"
 }
 
 # --- Data -----------------------------------------------------------------------------------
 # Provisioned capacity on purpose: the always-free DynamoDB allowance (25 read and 25 write
-# units) does not cover on-demand requests. Five tables use 5 of each.
+# units) does not cover on-demand requests. Four tables use 4 of each.
 
 resource "aws_dynamodb_table" "data" {
-  for_each       = local.catalog.tables
+  for_each       = setunion(local.tables, ["state"]) # the last one has the collector's notes
   name           = "${local.prefix}-${each.key}"
   billing_mode   = "PROVISIONED"
   read_capacity  = 1
   write_capacity = 1
   hash_key       = "id"
-  tags           = { Component = "table", Clearance = each.value }
+  tags           = { Component = each.key == "state" ? "collector" : "table" }
 
-  attribute {
-    name = "id"
-    type = "S"
-  }
-}
-
-resource "aws_dynamodb_table" "ledger" {
-  name                        = "${local.prefix}-ledger"
-  billing_mode                = "PROVISIONED"
-  read_capacity               = 1
-  write_capacity              = 1
-  hash_key                    = "pk"
-  range_key                   = "seq"
-  deletion_protection_enabled = true
-  tags                        = { Component = "ledger" }
-
-  attribute {
-    name = "pk"
-    type = "S"
-  }
-  attribute {
-    name = "seq"
-    type = "N"
-  }
-}
-
-# What people approved. Only the page's server can write here, and the agent cannot even look.
-# DynamoDB deletes each record after a week, at no charge. The ledger keeps who approved what.
-resource "aws_dynamodb_table" "approvals" {
-  name                        = "${local.prefix}-approvals"
-  billing_mode                = "PROVISIONED"
-  read_capacity               = 1
-  write_capacity              = 1
-  hash_key                    = "pk"
-  range_key                   = "id"
-  deletion_protection_enabled = true
-  tags                        = { Component = "approvals" }
-
-  ttl {
-    attribute_name = "expires"
-    enabled        = true
-  }
-
-  attribute {
-    name = "pk"
-    type = "S"
-  }
   attribute {
     name = "id"
     type = "S"
@@ -122,10 +72,18 @@ resource "aws_dynamodb_table" "approvals" {
 }
 
 resource "aws_cloudwatch_log_group" "this" {
-  for_each          = toset(concat(local.readers, ["applier", "override", "reset", "web"]))
+  for_each          = setunion(local.readers, ["collector", "repo-finder", "reset", "web"])
   name              = "/aws/lambda/${local.prefix}-${each.key}"
   retention_in_days = 30
-  tags              = local.function_tags[each.key]
+  tags              = { Component = contains(local.readers, each.key) ? "reader" : each.key }
+}
+
+# Every attempt to read a table, written by the Lambda that tried. The collector reads all three.
+resource "aws_cloudwatch_log_group" "table" {
+  for_each          = local.tables
+  name              = "/${local.prefix}/${each.key}"
+  retention_in_days = 30
+  tags              = { Component = "table" }
 }
 
 # --- Roles ----------------------------------------------------------------------------------
@@ -141,59 +99,40 @@ data "aws_iam_policy_document" "lambda_trust" {
 }
 
 # The policies and boundaries named here are created by bootstrap.sh. The deploy role can use
-# them but not edit them. Table access is not managed here: the applier changes it, and the reset
-# at the end of every apply puts it back to the start.
+# them but not edit them.
 resource "aws_iam_role" "reader" {
-  for_each             = toset(local.readers)
+  for_each             = local.readers
   name                 = "${local.prefix}-${each.key}"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
   permissions_boundary = "${local.policy_arn}-reader-boundary"
-  tags                 = local.function_tags[each.key]
-}
-
-resource "aws_iam_role_policy_attachment" "baseline" {
-  for_each   = aws_iam_role.reader
-  role       = each.value.name
-  policy_arn = "${local.policy_arn}-${each.key}-baseline"
-}
-
-resource "aws_iam_role" "applier" {
-  name                 = "${local.prefix}-applier"
-  assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
-  permissions_boundary = "${local.policy_arn}-control-boundary"
-  tags                 = local.function_tags["applier"]
-}
-
-resource "aws_iam_role_policy" "applier" {
-  name   = "applier"
-  role   = aws_iam_role.applier.id
-  policy = templatefile("${path.module}/generated/applier.json.tftpl", local.vars)
-}
-
-resource "aws_iam_role" "override" {
-  name                 = "${local.prefix}-override"
-  assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
-  permissions_boundary = "${local.policy_arn}-override-boundary"
-  tags                 = local.function_tags["override"]
-}
-
-resource "aws_iam_role_policy" "override" {
-  name   = "override"
-  role   = aws_iam_role.override.id
-  policy = templatefile("${path.module}/generated/override.json.tftpl", local.vars)
+  tags                 = { Component = "reader" }
 }
 
 resource "aws_iam_role" "reset" {
   name                 = "${local.prefix}-reset"
   assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
   permissions_boundary = "${local.policy_arn}-reset-boundary"
-  tags                 = local.function_tags["reset"]
+  tags                 = { Component = "reset" }
 }
 
 resource "aws_iam_role_policy" "reset" {
   name   = "reset"
   role   = aws_iam_role.reset.id
   policy = templatefile("${path.module}/generated/reset.json.tftpl", local.vars)
+}
+
+# Reads Terraform code from public repositories, and nothing in AWS.
+resource "aws_iam_role" "repo_finder" {
+  name                 = "${local.prefix}-repo-finder"
+  assume_role_policy   = data.aws_iam_policy_document.lambda_trust.json
+  permissions_boundary = "${local.policy_arn}-repo-finder-boundary"
+  tags                 = { Component = "repo-finder" }
+}
+
+resource "aws_iam_role_policy" "repo_finder" {
+  name   = "repo-finder"
+  role   = aws_iam_role.repo_finder.id
+  policy = templatefile("${path.module}/generated/repo-finder.json.tftpl", local.vars)
 }
 
 # --- Functions ------------------------------------------------------------------------------
@@ -205,19 +144,19 @@ data "archive_file" "lambda" {
 }
 
 locals {
-  account_env = { ACCOUNT_ID = local.account_id }
   functions = merge(
     { for name in local.readers : name => {
-      role = aws_iam_role.reader[name].arn, module = "reader", env = { READER_NAME = name }
+      role = aws_iam_role.reader[name].arn, module = "reader", env = { READER_NAME = name }, timeout = 60
     } },
     {
-      applier  = { role = aws_iam_role.applier.arn, module = "applier", env = local.account_env }
-      override = { role = aws_iam_role.override.arn, module = "override", env = local.account_env }
-      reset    = { role = aws_iam_role.reset.arn, module = "reset", env = local.account_env }
-      web = { role = aws_iam_role.web.arn, module = "web", env = merge(local.account_env, {
-        AGENT_ARN = aws_bedrockagentcore_agent_runtime.agent.agent_runtime_arn
-        ISSUER    = "https://${aws_cognito_user_pool.page.endpoint}"
-      }) }
+      repo-finder = { role = aws_iam_role.repo_finder.arn, module = "finder", env = {}, timeout = 60 }
+      reset       = { role = aws_iam_role.reset.arn, module = "reset", env = {}, timeout = 180 }
+      web = { role = aws_iam_role.web.arn, module = "web", env = {
+        ACCOUNT_ID = local.account_id
+        AGENT_ARN  = aws_bedrockagentcore_agent_runtime.agent.agent_runtime_arn
+        CONFIRMED  = jsonencode(local.confirmed)
+        ISSUER     = "https://${aws_cognito_user_pool.page.endpoint}"
+      }, timeout = 60 }
     },
   )
 }
@@ -226,43 +165,28 @@ resource "aws_lambda_function" "this" {
   for_each         = local.functions
   function_name    = "${local.prefix}-${each.key}"
   role             = each.value.role
-  handler          = "secagent.${each.value.module}.handler"
+  handler          = "iamsmith.${each.value.module}.handler"
   runtime          = "python3.13"
   architectures    = ["arm64"]
-  timeout          = 60
+  timeout          = each.value.timeout
   memory_size      = 256
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
-  tags             = local.function_tags[each.key]
+  tags             = { Component = contains(local.readers, each.key) ? "reader" : each.key }
 
-  environment {
-    variables = each.value.env
+  dynamic "environment" {
+    for_each = length(each.value.env) > 0 ? [each.value.env] : []
+    content {
+      variables = environment.value
+    }
   }
 
   depends_on = [
     aws_cloudwatch_log_group.this,
-    aws_iam_role_policy.applier,
-    aws_iam_role_policy.override,
+    aws_cloudwatch_log_group.table,
+    aws_iam_role_policy.repo_finder,
     aws_iam_role_policy.reset,
     aws_iam_role_policy.web,
-  ]
-}
-
-# --- Reset ----------------------------------------------------------------------------------
-# The timestamp differs on every run, so every apply starts a new round of the experiment, even
-# when nothing else changed. If the function fails, so does the apply.
-
-resource "aws_lambda_invocation" "reset" {
-  function_name = aws_lambda_function.this["reset"].function_name
-  input         = "{}"
-  triggers      = { always = plantimestamp() }
-
-  depends_on = [
-    aws_dynamodb_table.data,
-    aws_dynamodb_table.ledger,
-    aws_iam_role_policy_attachment.baseline,
-    aws_lambda_function.this,
-    aws_iam_role_policy.agent,
   ]
 }
 

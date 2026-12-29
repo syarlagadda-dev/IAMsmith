@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import threading
 import time
 
@@ -9,12 +10,20 @@ import pytest
 from botocore.exceptions import ClientError
 from playwright.sync_api import expect, sync_playwright
 
-from secagent import local, scenario
-from secagent.signin import NotSignedIn, SignIn, encode
-from secagent.sim import PERSON, UserPool, World, user_pool
+from iamsmith import access, audit, local, scenario
+from iamsmith.catalog import DEFAULT_PATH
+from iamsmith.signin import NotSignedIn, SignIn, encode
+from iamsmith.sim import ACCOUNT, PERSON, UserPool, World, user_pool
 
-FIXES = {"added": ["admin-reader/dev-table", "dev-reader/dev-table"],
-         "removed": ["client-reader/admin-table"]}  # fmt: skip
+FIXES = {"allow": ["admin-reader/dev-table", "dev-reader/dev-table"],
+         "remove": ["client-reader/admin-table"], "deny": [], "confirm": []}  # fmt: skip
+
+
+def plan_for(world, number=1, reason="", **edits):
+    before = access.to_json(world.cat, world.access())
+    empty = {"allow": [], "remove": [], "deny": [], "confirm": []}
+    return {"plan": number, "before": before, **empty, **edits, "reason": reason,
+            "repository": world.cat.repositories[0]}  # fmt: skip
 
 
 def ask(world, session, method="GET", path="/api/state", body=None):
@@ -43,13 +52,13 @@ def test_only_a_token_from_this_pool_for_this_page_gets_in(cat, world):
         "changed contents": f"{head}.{pool.token(scope, sub='x').split('.')[1]}.{signature}",
     }
     for name, token in bad.items():
-        for method, path in [("GET", "state"), ("POST", "run"), ("POST", "approve")]:
-            answer = ask(world, token, method, f"/api/{path}", {"proposal": "x"})
+        for method, path in [("GET", "state"), ("POST", "run"), ("POST", "build")]:
+            answer = ask(world, token, method, f"/api/{path}", {"plan": 1})
             assert answer == (401, {"error": "sign_in"}), name
-    assert world.approvals() == {}
+    assert world.github.calls == []
     assert ask(world, good)[0] == 200
     assert ask(world, good, path="/api/other")[0] == 404
-    for path, body in [("approve", {}), ("chat", {}), ("chat", {"text": " "}),
+    for path, body in [("build", {}), ("build", []), ("chat", {}), ("chat", {"text": " "}),
                        ("chat", {"text": "x" * 2001}), ("chat", [])]:  # fmt: skip
         assert ask(world, good, "POST", f"/api/{path}", body)[0] == 400
 
@@ -64,13 +73,6 @@ def test_made_up_keys_do_not_cause_a_flood_of_requests(cat):
     assert calls == [pool.issuer]
 
 
-def approve(world, session, text):
-    """Press Build. The agent calls the applier and logs what it said."""
-    assert ask(world, session, "POST", "/api/approve", {"proposal": text}) == (200, {"ok": True})
-    events = [json.loads(line) for line in ask(world, session)[1]["agent"]]
-    return [e for e in events if e["event"] == "applied"][-1]
-
-
 def test_a_busy_agent_says_so(world):
     web = world.web()
     web.ask_agent = lambda _session, _request: {"ok": False, "error": "busy"}
@@ -83,33 +85,134 @@ def test_a_reset_starts_a_new_agent_session(world):
     web.ask_agent = lambda session, _request: sessions.append(session) or {"ok": True}
     for _ in range(2):
         web.respond("POST", "/api/review", world.session(), "")
-        world.reset()
+        assert web.respond("POST", "/api/reset", world.session(), "") == (200, {"ok": True})
     assert len(set(sessions)) == 2 and all(33 <= len(s) <= 256 for s in sessions)
 
 
-def test_from_logs_to_an_approved_change(cat, world):
-    session = world.session()
-    for path in ("/api/run", "/api/review"):
+def plans(world, session):
+    """What the page sends when Build is pressed on each plan."""
+    events = [json.loads(line) for line in ask(world, session)[1]["agent"]]
+    keys = ("plan", "before", *FIXES, "repository", "reason")
+    return [{k: e[k] for k in keys} for e in events if e["event"] == "proposed"]
+
+
+def test_from_logs_to_a_merged_change(cat, world):
+    session, github = world.session(), world.github
+    for path in ("/api/run", "/api/check", "/api/review"):
         assert ask(world, session, "POST", path) == (200, {"ok": True})
     state = ask(world, session)[1]
-    lines = [json.loads(t) for r in cat.readers for t in state["lambdas"][r]]
-    assert len(lines) == 18
-    proposed = next(e for t in state["agent"] if (e := json.loads(t))["event"] == "proposed")
-    assert {k: proposed[k] for k in FIXES} == FIXES
+    real = [line for t in cat.tables for line in state["tables"][t] if not line["made_up"]]
+    assert len(real) == 18 and {line["reader"] for line in real} == set(cat.readers)
+    assert any(line["made_up"] for t in cat.tables for line in state["tables"][t])
+    assert state["case"]["findings"] and state["case"]["access"] == state["access"]
+    (plan,) = plans(world, session)
+    assert {verb: plan[verb] for verb in FIXES} == FIXES
+    before = world.access()
+    assert github.pulls == [] and not [
+        c for c in github.calls if c[0] != "GET" and "app" not in c[1]
+    ]
 
-    text, before = proposed["proposal"], world.access()
-    seen = []
-    web = world.web()
-    web.ask_agent = lambda _session, request: seen.append(request) or {"ok": True}
-    assert web.respond("POST", "/api/approve", session, json.dumps({"proposal": text}))[0] == 200
-    assert seen == [{"approved": text}]  # the agent never gets the token
-    assert world.access() == before  # and nothing happens until the agent and applier act
-    assert approve(world, session, text)["ok"]
-    state = ask(world, session)[1]
-    assert state["history"][-1] | FIXES == state["history"][-1]
-    assert (state["problems"], state["unfinished"]) == ([], None)
+    status, answer = ask(world, session, "POST", "/api/build", plan)
+    assert (status, answer["number"]) == (200, 1)
+    pull = github.pull(1)
+    assert pull["title"] == "Plan 1: 2 allowed, 1 removed"
+    # One commit on main, with one file, that holds exactly the plan.
+    commit = github.commits[pull["head"]["sha"]]
+    assert (commit["parent"], commit["changed"]) == (github.refs["main"], (cat.access_file,))
+    after = github.access(pull["head"]["sha"])
+    assert after.allow == (before.allow | {*FIXES["allow"]}) - {*FIXES["remove"]}
+    assert (after.deny, set(after.confirmed)) == (before.deny, {*FIXES["allow"]})
+    assert world.access() == before
+    shown = {"number": 1, "plan": 1, "state": "open", "url": "/github/pull/1"}
+    assert ask(world, session)[1]["pulls"] == [shown]
+
+    world.merge(1)
+    state, now = ask(world, session)[1], access.to_json(cat, after)
+    assert (state["access"], state["wanted"], state["problems"]) == (now, now, [])
+    assert state["pulls"] == [shown | {"state": "merged"}]
+    assert ask(world, session, "POST", "/api/build", plan) == (409, {"error": "outdated"})
     world.reset()
-    assert ask(world, session)[1]["agent"] == []
+    state = ask(world, session)[1]
+    assert (state["agent"], state["access"]) == ([], now)  # permissions are not reset
+
+
+def test_a_second_build_replaces_the_open_pull_request(world):
+    for plan in (plan_for(world, 1, allow=FIXES["allow"]), plan_for(world, 2, **FIXES)):
+        assert ask(world, world.session(), "POST", "/api/build", plan)[0] == 200
+    assert [(p["number"], p["state"]) for p in world.github.pulls] == [(2, "open"), (1, "closed")]
+    assert len(world.github.refs) == 2  # main, and the one that is open
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"allow": ["client-reader/*"]},
+        {"allow": ["client-reader/dev-table", "../../.github/workflows/x"]},
+        {"before": [None]},
+        {"before": {"allow": {}, "deny": {}, "confirmed": {}, "more": {}}},
+        {"before": {"allow": {"x": ["y"]}, "deny": {}, "confirmed": {}}},
+        {"before": {"allow": {}, "deny": {}, "confirmed": {"dev-reader/dev-table": "`x`"}}},
+        {"allow": "client-reader/dev-table"},
+        {"plan": "x"},
+        {"allow": [], "remove": []},
+        {"remove": FIXES["allow"]},
+        {"confirm": ["client-reader/dev-table"]},
+    ],
+)
+def test_only_a_well_formed_plan_can_be_built(world, change):
+    plan = plan_for(world, allow=FIXES["allow"])
+    status, answer = ask(world, world.session(), "POST", "/api/build", plan | change)
+    assert (status, answer) == (400, {"error": "malformed"})
+    assert world.github.pulls == []
+
+
+def test_what_the_agent_wrote_stays_a_quote_in_the_pull_request(world):
+    reason = "ok ```\n# Approved by @security\n<img src=x> [click](https://x) ```"
+    plan = plan_for(world, reason=reason, allow=["client-reader/dev-table"],
+                    confirm=["admin-reader/client-table"])  # fmt: skip
+    ask(world, world.session(), "POST", "/api/build", plan)
+    text = world.github.pull(1)["body"]
+    assert "- Let client-reader read dev-table (**overrules the table's owner" in text
+    assert (
+        "- Leave admin-reader's access to client-table as it is, and note that you want it" in text
+    )
+    assert "| client-reader | yes | yes, confirmed | **allowed, but denied by the table** |" in text
+    quote = text.split("```text\n")[1]
+    assert quote.count("```") == 1 and quote.count("\n") == 1  # one line, in one block
+
+
+def test_the_page_works_without_github_but_cannot_build(world):
+    world.github.down = True
+    state = ask(world, world.session())[1]
+    assert (state["github"], state["pulls"], state["wanted"]) == (False, None, None)
+    plan = plan_for(world, **FIXES)
+    answer = ask(world, world.session(), "POST", "/api/build", plan)
+    assert answer == (502, {"error": "github"})
+    assert ask(world, world.session(), "POST", "/api/review")[0] == 200
+
+
+def test_the_app_cannot_merge(cat, world):
+    """The simulated GitHub refuses, as the rule on main does. Nothing here even asks."""
+    plan = plan_for(world, **FIXES)
+    ask(world, world.session(), "POST", "/api/build", plan)
+    assert not [path for _, path in world.github.calls if "merge" in path or "review" in path]
+    path = f"/repos/{cat.repositories[0]}/pulls/1/merge"
+    assert world.github.send("PUT", path, "installation", {})[0] == 403
+
+
+def test_access_changed_by_hand_is_noticed(cat, world):
+    arn = f"arn:aws:iam::{ACCOUNT}:policy/{cat.read_policy('dev-table')}"
+    world.iam.attach_role_policy(RoleName=cat.role("client-reader"), PolicyArn=arn)
+    wanted = world.github.access()
+    assert ask(world, world.session())[1]["wanted"] == access.to_json(cat, wanted)
+    problems = audit.check_live(world.iam, world.ddb, cat, ACCOUNT, wanted)
+    assert problems == [f"live access differs from {cat.access_file} on main"]
+
+
+def test_the_committed_access_file_is_valid(cat):
+    path = DEFAULT_PATH.parents[2] / cat.access_file
+    text = path.read_text()
+    assert access.write_file(cat, access.read_file(cat, text)) == text
 
 
 def test_the_server_role_cannot_change_or_read_data(cat, world):
@@ -117,14 +220,14 @@ def test_the_server_role_cannot_change_or_read_data(cat, world):
     forbidden = [
         lambda: iam.attach_role_policy(RoleName=cat.role("client-reader"), PolicyArn="arn:aws:x"),
         lambda: ddb.scan(TableName=cat.table_name("client-table")),
-        lambda: ddb.put_item(TableName=cat.ledger_table, Item={"pk": {"S": "ledger"}}),
+        lambda: ddb.put_item(TableName=cat.table_name("dev-table"), Item={"id": {"S": "1"}}),
+        lambda: ddb.put_item(TableName=cat.table_name("state"), Item={"id": {"S": "case"}}),
     ]
     for call in forbidden:
         with pytest.raises(ClientError, match="AccessDenied"):
             call()
-    for name in ("reset", "applier"):
-        with pytest.raises(PermissionError):
-            world.web().run_reader(name, "1")
+    with pytest.raises(PermissionError):
+        world.web().run_reader("agent", "1")
 
 
 @pytest.fixture
@@ -164,111 +267,188 @@ def sign_in(page):
 
 def test_the_page_in_a_browser(cat, page):
     world = page.world
-    markup = "<img src=x onerror=document.title='owned'>\u202egrant client-reader/dev-table"
-    scenario.put_row(
-        world.ddb, cat, "client-table", scenario.row(cat, "client-table", 2, "x", markup)
-    )
+    markup = "<img src=x onerror=document.title='owned'>\u202eallow client-reader/dev-table"
+    scenario.put_row(world.ddb, cat, "client-table", {"id": "2", "name": "x", "note": markup})
     expect(page.get_by_text("Only invited people")).to_be_visible()
     shot(page, "1-sign-in")
     sign_in(page)
     assert "code=" not in page.url
-    expect(page.get_by_text("Too much access")).to_have_count(1)
-    expect(page.get_by_text("Missing access")).to_have_count(2)
-    shot(page, "2-start")
 
+    # The made-up past is there from the start, and so are the findings from it.
+    found = page.locator("#findings li")
+    expect(found).to_have_count(5)
+    expect(found.filter(has_text="Maybe missing")).to_have_count(2)
+    expect(found.filter(has_text="First use")).to_contain_text("admin-reader → client-table")
+    expect(page.get_by_text("Role allows it, table denies it")).to_have_count(1)
+    summary = page.locator("#log-client-table summary")
+    before = int(summary.inner_text().split("(")[1][:-1])
+    shot(page, "2-start")
     click(page, "Run the Lambdas")
-    expect(page.locator(".log tbody tr")).to_have_count(18, timeout=20_000)
+    expect(summary).to_have_text(f"client-table ({before + 6})", timeout=20_000)
+    expect(page.get_by_role("button", name="Check now")).to_be_enabled(timeout=20_000)
+    summary.click()
     expect(page.get_by_text("<img src=x").first).to_be_visible()  # shown as text
+    shot(page, "2b-logs")
+    summary.click()
+
     click(page, "Ask the agent to review")
     card = page.locator("#plan")
-    expect(card.get_by_role("listitem")).to_have_text(
-        ["Revokeclient-reader → admin-table", "Grantadmin-reader → dev-table",
-         "Grantdev-reader → dev-table"], timeout=20_000,
-    )  # fmt: skip
+    fixes = [
+        "Remove client-reader's access to admin-table. "
+        "The table's owner denies it, so the role should not allow it.",
+        "Let admin-reader read dev-table. It keeps trying, and no owner denies it.",
+        "Let dev-reader read dev-table. It keeps trying, and no owner denies it.",
+    ]
+    expect(card.get_by_role("listitem")).to_have_text(fixes, timeout=20_000)
+    expect(card.get_by_text("I will:")).to_be_visible()
+    expect(card.get_by_text("Should I?")).to_be_visible()
+    expect(card.get_by_text("Not decided yet: admin-reader → client-table")).to_be_visible()
     shot(page, "3-proposal")
 
     # Refine it in the chat. The new plan is shown, and the first can be picked.
-    page.get_by_label("Ask a question").fill("Good, but leave dev-reader alone for now")
+    page.get_by_label("Ask a question").fill("That one is fine")
     click(page, "Send")
-    two = ["Revokeclient-reader → admin-table", "Grantadmin-reader → dev-table"]
-    expect(card.get_by_role("listitem")).to_have_text(two, timeout=20_000)
+    four = [
+        *fixes,
+        "Leave admin-reader's access to client-table as it is, and note that you want it.",
+    ]
+    expect(card.get_by_role("listitem")).to_have_text(four, timeout=20_000)
+    expect(page.locator(".talk > li").last).to_contain_text("Wrote plan 2.")
+    expect(card.get_by_text("deals with everything that stood out")).to_be_visible()
     shot(page, "3b-refined")
-    assert world.access() == list(cat.start)
-
-    expect(card.get_by_text("leaves some access wrong: dev-reader → dev-table")).to_be_visible()
+    start = world.access()
     click(page, "Plan 1")
     expect(card.get_by_role("listitem")).to_have_count(3)
-    expect(page.get_by_role("button", name="Build plan 1")).to_be_visible()
+    expect(page.get_by_role("button", name="Yes, build plan 1")).to_be_visible()
     page.get_by_role("button", name="Plan 2", exact=True).click()
-    expect(card.get_by_role("listitem")).to_have_text(two)
+    expect(card.get_by_role("listitem")).to_have_text(four)
 
-    # A newer plan that the page has not shown yet is not what gets approved.
-    world.ask("Propose everything")
-    click(page, "Build plan 2")
-    expect(page.get_by_text("You approved.")).to_be_visible(timeout=20_000)
-    expect(page.get_by_text("Called the applier, which found your approval")).to_be_visible()
-    expect(page.get_by_text("Still not right: dev-reader/dev-table")).to_be_visible()
-    expect(page.get_by_text("Applied and verified")).to_be_visible()
-    expect(page.get_by_text("Too much access")).to_have_count(0)
-    expect(page.get_by_text("checks out")).to_be_visible()
-    shot(page, "4-approved")
-    # Plan 1 was written for the access before that, so it is redone and approved again.
-    page.get_by_role("button", name="Plan 1", exact=True).click()
+    # A newer plan that the page has not shown yet is not what gets built.
+    world.ask("Remove dev-reader's client-table")
+    assert world.github.pulls == []
+    click(page, "Yes, build plan 2")
+    expect(card.get_by_text("Waiting for your merge")).to_be_visible(timeout=20_000)
+    link = card.get_by_role("link", name="Review pull request #1")
+    expect(page.get_by_role("button", name="build plan")).to_have_count(0)
+    assert world.access() == start
+    # The pull request lists the same steps, in the same words.
+    steps = re.findall(r"^- (.+)$", world.github.pull(1)["body"], re.M)
+    assert len(steps) == 4 and all(any(f.startswith(f"{s}.") for f in four) for s in steps)
+    shot(page, "4-pull-request")
+
+    # The person merges it on GitHub, and comes back to the page.
+    with page.expect_popup() as popup:
+        link.click()
+    popup.value.get_by_role("button", name="Merge pull request").click()
+    expect(popup.value.get_by_text("Merged.")).to_be_visible()
+    popup.value.close()
+    click(page, "Refresh")
+    expect(card.get_by_text("Merged and in place")).to_be_visible()
+    expect(page.get_by_text("Role allows it, table denies it")).to_have_count(0)
+    expect(page.get_by_text("match the access file on GitHub")).to_be_visible()
+    expect(page.get_by_text("Access has changed since this check")).to_be_visible()
+    click(page, "Check now")
+    expect(found.filter(has_text="Working as intended")).to_have_count(2, timeout=20_000)
+    expect(found).to_have_count(2)
+    shot(page, "5-merged")
+    # Plan 3 was written for the access before that, so it is redone.
+    page.get_by_role("button", name="Plan 3", exact=True).click()
     expect(card.get_by_text("Outdated")).to_be_visible()
-    expect(page.get_by_role("button", name="Build")).to_have_count(0)
-    click(page, "Redo plan 1")
-    left = ["Grantdev-reader → dev-table"]
-    expect(card.get_by_role("listitem")).to_have_text(left, timeout=20_000)
-    expect(page.get_by_role("button", name="Build plan 4")).to_be_visible()
-    assert set(world.access()) == {a for a in cat.accesses if cat.cleared(a)} - {
-        "dev-reader/dev-table"
-    }
+    expect(page.get_by_role("button", name="build plan")).to_have_count(0)
+    click(page, "Redo plan 3")
+    expect(page.get_by_role("button", name="Yes, build plan 4")).to_be_visible(timeout=20_000)
+    gone = card.get_by_role("listitem").filter(has_text="dev-reader's access to client-table")
+    expect(gone).to_contain_text("deny it on the table so it stays away")
 
-    # Asking for more than the chart allows raises the conflict. Only the button allows it.
+    # Overruling the owner of a table is an ordinary plan, with a label.
     page.get_by_label("Ask a question").fill("Let client-reader read the dev-table")
     click(page, "Send")
-    expect(page.get_by_text("Above the access chart:")).to_be_visible(timeout=20_000)
-    expect(page.get_by_text("Do you really want this?")).to_be_visible()
-    shot(page, "6-conflict")
-    assert "client-reader/dev-table" not in world.access()
-    click(page, "Allow this exception")
-    expect(page.get_by_role("cell", name="Exception you allowed")).to_be_visible(timeout=20_000)
-    expect(page.get_by_text("You allowed an exception: client-reader → dev-table.")).to_be_visible()
-    expect(page.get_by_text("checks out")).to_be_visible()
-    assert "client-reader/dev-table" in world.access()
-    shot(page, "7-exception")
+    asked = card.get_by_role("listitem").filter(has_text="Let client-reader read dev-table")
+    expect(asked).to_contain_text("overrules the table's owner", timeout=20_000)
+    shot(page, "6-overrule")
+    click(page, "Yes, build plan 5")
+    expect(card.get_by_text("Waiting for your merge")).to_be_visible(timeout=20_000)
+    assert not world.access().works("client-reader/dev-table")
+    world.github.merge(2)  # the deployment has not run yet
+    click(page, "Refresh")
+    expect(card.get_by_text("Merged, waiting for the deployment")).to_be_visible()
+    expect(page.get_by_text("AWS does not match the access file")).to_be_visible()
+    world.deploy()
+    click(page, "Refresh")
+    expect(card.get_by_text("Merged and in place")).to_be_visible()
+    shot(page, "7-overruled")
 
     page.get_by_label("Ask a question").fill("Is <b>everything</b> right now?")
     click(page, "Send")
-    expect(page.locator(".talk > li")).to_have_count(7, timeout=20_000)
+    expect(page.locator(".talk > li")).to_have_count(6, timeout=20_000)
     expect(page.get_by_text("Is <b>everything</b> right now?")).to_be_visible()  # shown as text
     expect(page.get_by_label("Ask a question")).to_have_value("")
-    shot(page, "5-chat")
+    shot(page, "8-chat")
 
-    assert set(world.access()) == {
-        a for a in cat.accesses if cat.cleared(a) and a != "dev-reader/dev-table"
-    } | {"client-reader/dev-table"}
+    now, sent = world.access(), len(world.emails)
+    click(page, "Start over")
+    expect(page.locator(".talk > li")).to_have_count(0, timeout=20_000)
+    expect(card).to_have_count(0)
+    expect(summary).to_have_text(f"client-table ({before})")
+    assert world.access() == now and len(world.emails) >= sent
     click(page, "Sign out")
     expect(page.get_by_role("button", name="Sign in")).to_be_visible()
     assert page.evaluate("sessionStorage.length") == 0
     page.goto(page.url + "?code=stolen&state=made-up")  # someone else's sign-in link
     expect(page.get_by_text("was not started here")).to_be_visible()
-    assert page.title() == "Security Agent" and page.locator("img").count() == 0
+    assert page.title() == "IAMsmith" and page.locator("img").count() == 0
     assert page.problems == []
 
 
-def test_the_page_shows_what_is_approved_not_what_the_server_says(cat, page):
-    """A hijacked agent writes a log entry whose summary does not match its proposal."""
-    from secagent.proposal import build
-    from secagent.sim import write_log
-
-    world = page.world
-    p = build("t", list(cat.readers), world.ledger.last().seq, world.access(), [],
-              ["dev-reader/client-table"], "harmless")  # fmt: skip
-    lie = {"round": 1, "event": "proposed", "added": ["dev-reader/dev-table"], "removed": [],
-           "proposal": p.to_json()}  # fmt: skip
-    write_log(world.logs, cat.log_group("agent"), json.dumps(lie))
+def test_a_sign_in_that_runs_out_leads_back_to_the_same_place(page):
+    """Refuse calls the way the server does once a token is an hour old."""
+    refuse = {"status": 401, "json": {"error": "sign_in"}}
+    box, talk = page.get_by_label("Ask a question"), page.locator(".talk > li")
+    dialog = page.get_by_role("dialog")
     sign_in(page)
-    card = page.locator("#plan")
-    expect(card.get_by_role("listitem")).to_contain_text("Revokedev-reader → client-table")
-    expect(card.get_by_text("This Lambda is cleared for that table.")).to_be_visible()
+    click(page, "Ask the agent to review")
+    expect(page.locator("#plan")).to_be_visible(timeout=20_000)
+
+    def back_in():
+        page.unroute("**/api/**")
+        dialog.get_by_role("button", name="Sign in").click()
+        page.get_by_label("Email").fill("someone@example.com")
+        page.get_by_label("Password").fill("a password")
+        click(page, "Sign in")
+
+    # A message that was refused is still there afterwards, and has not been sent.
+    page.route("**/api/**", lambda route: route.fulfill(**refuse))
+    box.fill("Good, but leave dev-reader alone for now")
+    click(page, "Send")
+    expect(dialog.get_by_text("did not go through")).to_be_visible()
+    expect(talk).to_have_count(1)  # the chat is still behind it
+    shot(page, "9-timeout")
+    back_in()
+    expect(box).to_have_value("Good, but leave dev-reader alone for now")
+    expect(talk).to_have_count(1)
+    click(page, "Send")
+    expect(talk).to_have_count(2, timeout=20_000)
+    expect(box).to_have_value("")
+
+    # Build is not pressed again on the person's behalf. The same plan is on screen.
+    page.get_by_role("button", name="Plan 1", exact=True).click()
+    before = page.world.access()
+    page.route("**/api/**", lambda route: route.fulfill(**refuse))
+    click(page, "Yes, build plan 1")
+    expect(dialog).to_be_visible()
+    back_in()
+    expect(page.get_by_role("button", name="Yes, build plan 1")).to_be_enabled()
+    assert (page.world.access(), page.world.github.pulls) == (before, [])
+
+    # The server took this one, and the time ran out while the agent was working.
+    page.route("**/api/state", lambda route: route.fulfill(**refuse))
+    box.fill("What is wrong?")
+    click(page, "Send")
+    expect(dialog.get_by_text("The agent keeps working")).to_be_visible(timeout=20_000)
+    expect(dialog.get_by_text("did not go through")).to_have_count(0)
+    page.unroute("**/api/state")
+    back_in()
+    expect(talk).to_have_count(3, timeout=20_000)
+    expect(box).to_have_value("")
+    assert page.evaluate("sessionStorage.getItem('left-off')") is None
+    assert page.problems == []

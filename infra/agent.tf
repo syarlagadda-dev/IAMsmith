@@ -24,7 +24,7 @@ data "aws_iam_policy_document" "agent_trust" {
 resource "aws_iam_role" "agent" {
   name                 = "${local.prefix}-agent"
   assume_role_policy   = data.aws_iam_policy_document.agent_trust.json
-  permissions_boundary = "${local.policy_arn}-control-boundary"
+  permissions_boundary = "${local.policy_arn}-agent-boundary"
   tags                 = { Component = "agent" }
 }
 
@@ -83,7 +83,7 @@ resource "aws_s3_object" "agent" {
 
 resource "aws_bedrockagentcore_agent_runtime" "agent" {
   agent_runtime_name = "${replace(local.prefix, "-", "_")}_agent"
-  description        = "Reviews who can read what, proposes fixes, applies them once approved"
+  description        = "Reviews who can read what and writes plans to fix it"
   role_arn           = aws_iam_role.agent.arn
   tags               = { Component = "agent" }
 

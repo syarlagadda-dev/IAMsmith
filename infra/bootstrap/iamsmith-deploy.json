@@ -1,0 +1,225 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CreateReaders",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:PutRolePermissionsBoundary"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/iamsmith-client-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-dev-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-admin-reader"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/iamsmith-reader-boundary"
+        }
+      }
+    },
+    {
+      "Sid": "GrantAccess",
+      "Effect": "Allow",
+      "Action": [
+        "iam:AttachRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/iamsmith-client-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-dev-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-admin-reader"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/iamsmith-reader-boundary"
+        },
+        "ArnEquals": {
+          "iam:PolicyARN": [
+            "arn:aws:iam::${account_id}:policy/iamsmith-read-client-table",
+            "arn:aws:iam::${account_id}:policy/iamsmith-read-dev-table",
+            "arn:aws:iam::${account_id}:policy/iamsmith-read-admin-table",
+            "arn:aws:iam::${account_id}:policy/iamsmith-client-reader-baseline",
+            "arn:aws:iam::${account_id}:policy/iamsmith-dev-reader-baseline",
+            "arn:aws:iam::${account_id}:policy/iamsmith-admin-reader-baseline"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "RevokeAccess",
+      "Effect": "Allow",
+      "Action": [
+        "iam:DetachRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/iamsmith-client-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-dev-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-admin-reader"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/iamsmith-reader-boundary"
+        }
+      }
+    },
+    {
+      "Sid": "CreateAgentRole",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:PutRolePermissionsBoundary",
+        "iam:PutRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/iamsmith-agent"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::${account_id}:policy/iamsmith-agent-boundary"
+        }
+      }
+    },
+    {
+      "Sid": "KeepAgentRole",
+      "Effect": "Allow",
+      "Action": [
+        "iam:DeleteRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/iamsmith-agent"
+      ]
+    },
+    {
+      "Sid": "KeepRoles",
+      "Effect": "Allow",
+      "Action": [
+        "iam:DeleteRole",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:UpdateRole",
+        "iam:TagRole",
+        "iam:UntagRole"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/iamsmith-client-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-dev-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-admin-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-collector",
+        "arn:aws:iam::${account_id}:role/iamsmith-repo-finder",
+        "arn:aws:iam::${account_id}:role/iamsmith-reset",
+        "arn:aws:iam::${account_id}:role/iamsmith-web",
+        "arn:aws:iam::${account_id}:role/iamsmith-agent"
+      ]
+    },
+    {
+      "Sid": "PassRoles",
+      "Effect": "Allow",
+      "Action": [
+        "iam:PassRole"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/iamsmith-client-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-dev-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-admin-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-collector",
+        "arn:aws:iam::${account_id}:role/iamsmith-repo-finder",
+        "arn:aws:iam::${account_id}:role/iamsmith-reset",
+        "arn:aws:iam::${account_id}:role/iamsmith-web"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "lambda.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "KeepTables",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:CreateTable",
+        "dynamodb:UpdateTable",
+        "dynamodb:DeleteTable",
+        "dynamodb:TagResource",
+        "dynamodb:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-client-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-dev-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-admin-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-state"
+      ]
+    },
+    {
+      "Sid": "DenyAccess",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:PutResourcePolicy",
+        "dynamodb:DeleteResourcePolicy"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-client-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-dev-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-admin-table"
+      ]
+    },
+    {
+      "Sid": "KeepLogGroups",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:DeleteLogGroup",
+        "logs:PutRetentionPolicy",
+        "logs:TagResource",
+        "logs:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/iamsmith_agent-*"
+      ]
+    },
+    {
+      "Sid": "KeepFunctions",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:CreateFunction",
+        "lambda:UpdateFunctionCode",
+        "lambda:UpdateFunctionConfiguration",
+        "lambda:DeleteFunction",
+        "lambda:TagResource",
+        "lambda:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-client-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-dev-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-admin-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-repo-finder",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-reset",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-web"
+      ]
+    },
+    {
+      "Sid": "WriteState",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::iamsmith-tfstate-${account_id}/terraform.tfstate",
+        "arn:aws:s3:::iamsmith-tfstate-${account_id}/terraform.tfstate.tflock"
+      ]
+    },
+    {
+      "Sid": "ReleaseLock",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:DeleteObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::iamsmith-tfstate-${account_id}/terraform.tfstate.tflock"
+      ]
+    }
+  ]
+}

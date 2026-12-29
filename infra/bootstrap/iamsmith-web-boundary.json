@@ -1,0 +1,115 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SeeAccess",
+      "Effect": "Allow",
+      "Action": [
+        "iam:ListAttachedRolePolicies",
+        "iam:ListRolePolicies",
+        "iam:GetRole"
+      ],
+      "Resource": [
+        "arn:aws:iam::${account_id}:role/iamsmith-client-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-dev-reader",
+        "arn:aws:iam::${account_id}:role/iamsmith-admin-reader"
+      ]
+    },
+    {
+      "Sid": "SeeDenies",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetResourcePolicy"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-client-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-dev-table",
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-admin-table"
+      ]
+    },
+    {
+      "Sid": "ReadNotes",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:${region}:${account_id}:table/iamsmith-state"
+      ]
+    },
+    {
+      "Sid": "ReadLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/client-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/dev-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/admin-table:*",
+        "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/agent:*"
+      ]
+    },
+    {
+      "Sid": "RunFunctions",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:InvokeFunction"
+      ],
+      "Resource": [
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-client-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-dev-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-admin-reader",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-reset",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector"
+      ]
+    },
+    {
+      "Sid": "TalkToAgent",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock-agentcore:InvokeAgentRuntime"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:${region}:${account_id}:runtime/iamsmith_agent-*"
+      ]
+    },
+    {
+      "Sid": "ReadGitHubKey",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetParameter"
+      ],
+      "Resource": [
+        "arn:aws:ssm:${region}:${account_id}:parameter/iamsmith-github/app"
+      ]
+    },
+    {
+      "Sid": "DecryptGitHubKey",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt"
+      ],
+      "Resource": [
+        "arn:aws:kms:${region}:${account_id}:key/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "kms:ViaService": "ssm.${region}.amazonaws.com",
+          "kms:EncryptionContext:PARAMETER_ARN": "arn:aws:ssm:${region}:${account_id}:parameter/iamsmith-github/app"
+        }
+      }
+    },
+    {
+      "Sid": "WriteOwnLog",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-web:*"
+      ]
+    }
+  ]
+}

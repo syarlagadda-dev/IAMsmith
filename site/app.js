@@ -1,23 +1,23 @@
-// Everything the server sends is treated as text and never as markup. What you approve is drawn
-// from the exact text that is sent when you press Build, using the catalog shipped with this page.
+// Everything the server sends is treated as text and never as markup. A plan is drawn
+// from the same data that is sent when you press Build, using the catalog shipped with this page.
 
 const setting = (name) => document.querySelector(`meta[name="${name}"]`).content;
 const SIGN_IN = setting("sign-in"); // Amazon Cognito
 const CLIENT = setting("client-id");
-const SCOPE = "openid secagent/page"; // the same in catalog.py
+const SCOPE = "openid iamsmith/page"; // the same in catalog.py
 const HERE = `${location.origin}/`;
 
 const $ = (id) => document.getElementById(id);
 const catalog = await (await fetch("catalog.json")).json();
-const readers = Object.keys(catalog.readers);
-const tables = Object.keys(catalog.tables);
+const { readers, tables } = catalog;
 let session = sessionStorage.getItem("session") || "";
 let state = null;
 let busy = "";
 let draft = "";
-let chosen = "";
-let newest = "";
-const APPLYING = "Approved. The agent is having it applied…";
+let chosen = 0; // the plan on screen, by number
+let newest = 0;
+const openLogs = new Set(); // which table logs are unfolded
+let following = null; // while the agent works: how many turns were done before
 
 // --- Small helpers ---------------------------------------------------------------------------
 
@@ -36,14 +36,6 @@ const base64url = (buffer) =>
   btoa(String.fromCharCode(...new Uint8Array(buffer)))
     .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 const time = (ms) => new Date(ms).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-const level = (name) => catalog.levels[name];
-const manages = level(catalog.agent.manages_up_to);
-
-function cleared(access) {
-  const [reader, table] = access.split("/");
-  return level(catalog.tables[table]) <= Math.min(level(catalog.readers[reader]), manages);
-}
-
 function parse(text) {
   try {
     return JSON.parse(text);
@@ -94,6 +86,37 @@ async function finishSignIn() {
   sessionStorage.setItem("session", session);
 }
 
+/** The hour ran out. The page stays as it is behind this, and signing in leads back to it. */
+function signInAgain(refused) {
+  $("again")?.remove();
+  const box = h("dialog", { id: "again" },
+    h("h2", { id: "again-title" }, "Sign in again to go on"),
+    h("p", {}, "A sign-in lasts an hour, and yours has run out. The chat and the plans are saved, and a message you have not sent yet will be waiting for you."),
+    refused ? h("p", {}, "Your last step did not go through, so repeat it after signing in.") : null,
+    following !== null ? h("p", {}, "The agent keeps working in the meantime.") : null,
+    h("div", { className: "actions" },
+      h("button", { className: "main", textContent: "Sign in", onclick: () => {
+        sessionStorage.setItem("left-off", JSON.stringify({ draft, chosen, newest, following }));
+        signIn();
+      } }),
+      h("button", { textContent: "Not now", onclick: () => box.close() })));
+  box.setAttribute("aria-labelledby", "again-title");
+  document.body.append(box);
+  box.showModal();
+}
+
+/** Put back what signInAgain kept, once. Nothing is sent or built here. */
+function pickUp() {
+  const kept = parse(sessionStorage.getItem("left-off"));
+  sessionStorage.removeItem("left-off");
+  if (!kept) return;
+  ({ draft, chosen, newest, following } = kept);
+  draw();
+  const before = following;
+  if (before !== null && turnsDone() <= before) act("The agent is working…", () => follow(before));
+  else following = null;
+}
+
 function signOut() {
   sessionStorage.clear();
   location.assign(`${SIGN_IN}/logout?${new URLSearchParams({ client_id: CLIENT, logout_uri: HERE })}`);
@@ -102,7 +125,7 @@ function signOut() {
 // --- Server ----------------------------------------------------------------------------------
 
 async function call(path, body) {
-  const headers = { "x-secagent-session": session };
+  const headers = { "x-iamsmith-session": session };
   const options = { headers };
   if (body !== undefined) {
     const text = JSON.stringify(body);
@@ -113,7 +136,7 @@ async function call(path, body) {
   }
   const reply = await fetch(path, options);
   const answer = await reply.json().catch(() => ({}));
-  if (!reply.ok) throw Object.assign(new Error(answer.error || `error ${reply.status}`), answer);
+  if (!reply.ok) throw Object.assign(new Error(answer.error || `error ${reply.status}`), answer, { refused: body !== undefined });
   return answer;
 }
 
@@ -122,11 +145,18 @@ async function load() {
     state = await call("api/state");
     draw();
   } catch (problem) {
+    if (problem.error !== "sign_in" || state) throw problem;
     busy = "";
-    if (problem.error === "sign_in") showSignIn();
-    else throw problem;
+    showSignIn();
   }
 }
+
+const PROBLEMS = {
+  busy: "The agent is still working on your last request. Try again shortly.",
+  outdated: "No pull request was opened, because the access file on GitHub has changed since this plan was written. Ask the agent for a new one.",
+  wrong_repository: "No pull request was opened, because the repository in this plan is not the one that manages these. Press Check now, then ask the agent for a new plan.",
+  github: "No pull request was opened, because GitHub did not accept it. The server's log says why.",
+};
 
 /** Run one action with the buttons off, and say what went wrong if it fails. */
 async function act(label, work) {
@@ -136,10 +166,11 @@ async function act(label, work) {
   try {
     await work();
   } catch (problem) {
-    notice(problem.error === "busy" ? "The agent is still working on your last request. Try again shortly."
-      : `That did not work: ${clean(problem.message)}`);
+    if (problem.error === "sign_in") signInAgain(problem.refused);
+    else notice(PROBLEMS[problem.error] ?? `That did not work: ${clean(problem.message)}`);
   }
   busy = "";
+  following = null;
   if (state) draw();
 }
 
@@ -155,22 +186,37 @@ async function until(done, seconds) {
   notice("Still waiting for logs. Refresh in a minute.");
 }
 
-const lineCount = () => readers.reduce((n, r) => n + state.lambdas[r].length, 0);
-const agentEvents = () => state.agent.map(parse).filter((e) => e?.round === state.round);
+const realLines = () => tables.reduce((n, t) => n + state.tables[t].filter((x) => !x.made_up).length, 0);
+const full = () => tables.every((t) => state.tables[t].length >= 200); // the server sends no more
+const agentEvents = () => state.agent.map(parse).filter((e) => e?.event);
 const turnsDone = () => agentEvents().filter((e) => e.event === "end").length;
 
+/** Runs every Lambda twice, and has the collector look at what happened. */
 function runLambdas() {
   return act("Running the Lambdas…", async () => {
-    const wanted = lineCount() + readers.length * tables.length * 2;
+    const wanted = realLines() + readers.length * tables.length * 2;
     await call("api/run", {});
-    await until(() => lineCount() >= wanted || lineCount() >= 600, 60);
+    await until(() => realLines() >= wanted || full(), 60);
+    await call("api/check", {});
+    await load();
   });
 }
 
+const check = () => act("Checking…", async () => {
+  await call("api/check", {});
+  await load();
+});
+
 /** Hand the agent something to do and follow it until it is finished. */
-async function ask(path, body) {
+async function ask(path, body, accepted = () => {}) {
   const before = turnsDone();
   await call(path, body);
+  accepted();
+  await follow(before);
+}
+
+async function follow(before) {
+  following = before;
   await until(() => turnsDone() > before, 300);
 }
 
@@ -181,52 +227,32 @@ const send = (text) => act("The agent is working…", () => ask("api/chat", { te
 async function chat() {
   const text = draft.trim();
   if (!text) return;
-  const before = turnsDone();
-  await send(text);
-  if (state && turnsDone() > before) {
-    draft = "";
-    draw();
-  }
+  // Kept until the server has it, so that it survives a sign-in that ran out but is never sent twice.
+  await act("The agent is working…", () => ask("api/chat", { text }, () => { draft = ""; }));
 }
 
-/** Written here, from the access on the button, and sent past the agent to its own function. */
-function allow(access) {
-  return act("Allowing the exception…", async () => {
-    const now = Math.floor(Date.now() / 1000);
-    const text = JSON.stringify({
-      id: crypto.randomUUID(), says: "I allow this even though it is above the access chart.", access, // as in override.py
-      base_seq: state.history.at(-1).seq, before: state.access, created_at: now, expires_at: now + 600,
-    });
-    await finishOverride({ override: text });
-  });
-}
-
-async function finishOverride(statement) {
-  const result = await call("api/override", statement);
-  await load();
-  if (!result.ok) notice(`Nothing was allowed. ${clean(result.rule)}: ${clean(result.detail)}`);
-}
-
-/** `text` is what the plan on screen was drawn from, so a newer plan cannot slip in. */
-function build(text) {
-  return act(APPLYING, async () => {
-    await finish({ proposal: text });
+/** Open a pull request with the plan that is on screen. The agent has no part in this. */
+function build(p) {
+  return act("Opening a pull request…", async () => {
+    const { number: plan, before, edits, repository, reason } = p;
+    const { number, url } = await call("api/build", { plan, before, ...edits, repository, reason });
+    await load();
     if (!state) return;
-    newest = plans().at(-1)?.id; // keep showing the plan that was built
-    chosen = parse(text).id;
+    newest = plans().at(-1)?.number; // keep showing the plan that was built
+    chosen = plan;
+    if (state.pulls && !state.pulls.some((x) => x.number === number)) {
+      state.pulls.unshift({ number, plan, state: "open", url }); // GitHub can be a moment behind
+    }
   });
 }
 
-/** Records your approval. The agent then calls the applier, which looks it up and decides. */
-async function finish(plan) {
-  const before = turnsDone();
-  busy = APPLYING;
-  draw();
-  await ask("api/approve", plan);
-  if (!state || turnsDone() === before) return;
-  const result = lastTurn().find((e) => e.event === "applied");
-  if (!result) notice("The agent did not call the applier, so nothing changed. Try again.");
-  else if (!result.ok) notice(`Nothing was changed. ${clean(result.rule)}: ${clean(result.detail)}`);
+function startOver() {
+  return act("Starting over. The new logs can take a minute to arrive…", async () => {
+    const before = state.since;
+    await call("api/reset", {});
+    chosen = newest = 0;
+    await until(() => state.since !== before && state.case.findings, 180);
+  });
 }
 
 // --- Drawing ---------------------------------------------------------------------------------
@@ -235,162 +261,228 @@ function button(text, run, kind = "") {
   return h("button", { textContent: text, onclick: run, className: kind, disabled: Boolean(busy) });
 }
 
-function matrix(granted) {
-  const has = new Set(granted);
-  const cell = (access) => {
-    if (has.has(access) && !cleared(access) && state.exceptions.includes(access)) {
-      return h("td", { className: "missing" }, "Exception you allowed");
+const pair = (access) => `${clean(access, 80).replace("/", " → ")}`;
+const allows = (access, a) => access.allow[a.split("/")[0]].includes(a.split("/")[1]);
+const denies = (access, a) => access.deny[a.split("/")[1]].includes(a.split("/")[0]);
+const works = (access, a) => allows(access, a) && !denies(access, a);
+const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+const QUIET = ["blocked"];
+const QUESTIONS = ["first_time", "unusual_volume"];
+const findings = () => state.case.findings ?? [];
+const about = (f) => `${f.function}/${f.table}`;
+
+/** Who can read what. `marked` adds what the last check found. */
+function matrix(access, marked) {
+  const cell = (a) => {
+    const kind = marked && findings().find((f) => about(f) === a)?.kind;
+    const note = (text) => h("span", { className: "note" }, text);
+    if (allows(access, a) && denies(access, a)) return h("td", { className: "excess" }, "Role allows it, table denies it");
+    if (denies(access, a)) return h("td", { className: "no" }, "Denied by the table");
+    if (!allows(access, a)) {
+      return kind === "missing" ? h("td", { className: "missing" }, "No access, keeps trying") : h("td", { className: "no" }, "No access");
     }
-    if (has.has(access)) {
-      return cleared(access) ? h("td", {}, "Can read") : h("td", { className: "excess" }, "Too much access");
-    }
-    return cleared(access) ? h("td", { className: "missing" }, "Missing access") : h("td", { className: "no" }, "No access");
+    const sure = access.confirmed[a];
+    return h("td", { className: QUESTIONS.includes(kind) ? "missing" : "" }, "Can read",
+      sure ? note(`confirmed ${clean(sure, 10)}`) : QUESTIONS.includes(kind) ? note(KINDS[kind].toLowerCase()) : null);
   };
   return h("div", { className: "scroll" }, h("table", {},
     h("thead", {}, h("tr", {}, h("th", {}, "Lambda"),
       tables.map((t) => h("th", { scope: "col" }, t)))),
     h("tbody", {}, readers.map((r) => h("tr", {},
-      h("th", { scope: "row" }, r, h("span", { className: "level" }, `${catalog.readers[r]} clearance`)),
+      h("th", { scope: "row" }, r),
       tables.map((t) => cell(`${r}/${t}`)))))));
 }
 
-function changes(before, after) {
-  const line = (verb, access, warning) => {
-    const [reader, table] = access.split("/").map((x) => clean(x, 80));
-    return h("li", {}, h("strong", {}, verb), `${reader} → ${table}`,
-      warning ? h("p", { className: "warning" }, warning) : null);
+const KINDS = {
+  conflict: "Should not be there", missing: "Maybe missing", unused: "Not used",
+  first_time: "First use", unusual_volume: "Unusual volume", blocked: "Working as intended",
+};
+
+/** One step of a plan. The pull request says it in the same words, see `sentence` in change.py. */
+function sentence(verb, a) {
+  const [reader, table] = clean(a, 80).split("/");
+  return {
+    remove: `Remove ${reader}'s access to ${table}`,
+    deny: `Remove ${reader}'s access to ${table}, and deny it on the table so it stays away`,
+    allow: `Let ${reader} read ${table}`,
+    confirm: `Leave ${reader}'s access to ${table} as it is, and note that you want it`,
+  }[verb];
+}
+const BECAUSE = {
+  conflict: "The table's owner denies it, so the role should not allow it.",
+  missing: "It keeps trying, and no owner denies it.",
+  unused: "Nobody used it in the whole period.",
+};
+
+/** What a plan does, in sentences. They are worked out here from what Build sends, and not by the agent. */
+function steps(p) {
+  const why = (verb, a) => {
+    if (verb === "allow" && denies(p.before, a)) return "This overrules the table's owner, who denies it.";
+    return pending(p) && ["allow", "remove"].includes(verb) ? BECAUSE[findings().find((f) => about(f) === a)?.kind] : null;
   };
-  const known = (access) => readers.includes(access.split("/")[0]) && tables.includes(access.split("/")[1]);
-  return h("ul", { className: "changes" },
-    before.filter((a) => !after.includes(a)).map((a) => line("Revoke", a,
-      known(a) && cleared(a) ? "This Lambda is cleared for that table. Taking access away may break it." : "")),
-    after.filter((a) => !before.includes(a)).map((a) => line("Grant", a,
-      known(a) && cleared(a) ? "" : "This is above the Lambda's clearance and will be refused.")));
+  const step = (verb, a) => h("li", {}, `${sentence(verb, a)}.`,
+    why(verb, a) ? h("span", { className: "why" }, ` ${why(verb, a)}`) : null);
+  return h("div", {},
+    h("p", {}, pending(p) ? "I will:" : "This plan was to:"),
+    h("ol", { className: "will" }, ["remove", "deny", "allow", "confirm"].flatMap((v) => p.edits[v].map((a) => step(v, a)))));
 }
 
-/** Every plan of this round, oldest first. `text` is the exact text to approve. */
+/** Where the pull request goes. The agent picked it, and the server checks it again when it is built. */
+function target(p) {
+  const named = new Set(Object.values(p.edits).flat().flatMap((a) => a.split("/")));
+  const places = [...named].filter((name) => state.case.sources?.[name]?.where).map((name) =>
+    h("li", {}, `${name}: `, h("code", {}, clean(state.case.sources[name].where, 200))));
+  return h("details", {}, h("summary", {}, `In the repository ${clean(p.repository, 100)}`),
+    h("p", { className: "soft" }, "The repo finder searched the approved repositories for the code that manages these:"),
+    h("ul", {}, places));
+}
+
+/** The access this plan leads to. The server works it out again when it is built. */
+function afterwards({ before, edits }) {
+  const gone = [...edits.remove, ...edits.deny];
+  const after = structuredClone(before);
+  for (const a of readers.flatMap((r) => tables.map((t) => `${r}/${t}`))) {
+    const [reader, table] = a.split("/");
+    const put = (list, item, there) => [...list.filter((x) => x !== item), ...(there ? [item] : [])].sort();
+    after.allow[reader] = put(after.allow[reader], table, (allows(before, a) || edits.allow.includes(a)) && !gone.includes(a));
+    after.deny[table] = put(after.deny[table], reader, (denies(before, a) || edits.deny.includes(a)) && !edits.allow.includes(a));
+    if (gone.includes(a)) delete after.confirmed[a];
+    else if ([...edits.allow, ...edits.confirm].includes(a)) after.confirmed[a] = "with this plan";
+  }
+  return after;
+}
+
+const holds = ({ edits }, access) =>
+  edits.allow.every((a) => works(access, a)) && edits.confirm.every((a) => access.confirmed[a]) &&
+  edits.deny.every((a) => denies(access, a)) && ![...edits.remove, ...edits.deny].some((a) => allows(access, a));
+
+/** Every plan of this round, oldest first, with what GitHub and AWS say became of it. */
 function plans() {
-  const last = state.history.at(-1);
-  return agentEvents().filter((e) => e.event === "proposed").flatMap((e) => {
-    const p = parse(e.proposal);
-    if (!p) return [];
-    const applied = state.history.find((x) => x.status === "applied" && x.plan === p.id);
-    let status = "Ready to build";
-    if (applied) {
-      // Checked against what IAM says now, not what the agent says.
-      const holds = applied.added.every((a) => state.access.includes(a))
-        && !applied.removed.some((a) => state.access.includes(a));
-      status = holds ? "Applied and verified" : "Applied, but access has changed since";
-    } else if (p.base_seq !== last?.seq) status = "Outdated";
-    else if (p.expires_at * 1000 < Date.now()) status = "Expired";
-    return [{ ...p, text: e.proposal, number: Number(e.plan), status }];
+  return agentEvents().filter((e) => e.event === "proposed").map((e) => {
+    const edits = Object.fromEntries(["allow", "remove", "deny", "confirm"].map((v) => [v, listed(e[v])]));
+    const p = { number: Number(e.plan), before: e.before, edits, repository: String(e.repository ?? ""), reason: String(e.reason ?? "") };
+    p.pull = state.pulls?.find((x) => x.plan === p.number);
+    if (p.pull?.state === "merged") {
+      p.status = holds(p, state.access) ? "Merged and in place"
+        : state.wanted && holds(p, state.wanted) ? "Merged, waiting for the deployment" : "Merged, but changed since";
+    } else if (!same(p.before, state.access)) p.status = "Outdated";
+    else p.status = p.pull?.state === "open" ? "Waiting for your merge" : "Ready to build";
+    return p;
   });
 }
-const buildable = (p) => p.status === "Ready to build" && !state.unfinished;
+const buildable = (p) => p.status === "Ready to build";
 
 /** The plans, one shown at a time. A new plan is shown first; earlier ones are a click away. */
 function planSection() {
   const all = plans();
   if (!all.length) return null;
-  if (all.at(-1).id !== newest) newest = chosen = all.at(-1).id;
-  const p = all.find((x) => x.id === chosen) ?? all.at(-1);
+  if (all.at(-1).number !== newest) newest = chosen = all.at(-1).number;
+  const p = all.find((x) => x.number === chosen) ?? all.at(-1);
   const tab = (x) => {
-    const node = button(`Plan ${x.number}`, () => { chosen = x.id; draw(); }, x === p ? "tab on" : "tab");
+    const node = button(`Plan ${x.number}`, () => { chosen = x.number; draw(); }, x === p ? "tab on" : "tab");
     node.setAttribute("aria-pressed", String(x === p));
     return node;
   };
   return h("div", { className: "plan", id: "plan" },
     all.length > 1 ? h("div", { className: "actions tabs" }, all.map(tab)) : null,
     h("h3", {}, `Plan ${p.number}`,
-      h("span", { className: "status" }, busy === APPLYING ? "Approved" : p.status)),
-    // Drawn from the text that gets approved, never from what the agent says about it in the chat.
-    changes(p.before, p.after),
-    buildable(p) ? leftovers(p) : null,
-    h("p", { className: "soft" }, "The agent's reason, which may be manipulated:"),
-    h("blockquote", {}, clean(p.reason, 300)),
-    buildable(p) ? h("details", {}, h("summary", {}, "Access afterwards"), matrix(p.after)) : null,
+      h("span", { className: "status" }, p.status)),
+    steps(p),
+    target(p),
+    pending(p) ? leftovers(p) : null,
+    h("p", { className: "soft" }, "Why, in the agent's own words, which may be wrong:"),
+    h("blockquote", {}, clean(p.reason, 600)),
+    pending(p) ? h("details", {}, h("summary", {}, "Who can read what afterwards"), matrix(afterwards(p))) : null,
+    buildable(p) ? h("p", { className: "ask" }, "Should I?") : null,
     planActions(p));
 }
 
-/** What this plan does not fix, worked out here so that it shows even if the agent says "all done". */
+const pending = (p) => ["Ready to build", "Waiting for your merge"].includes(p.status);
+
+/** What this plan does not deal with, worked out here so that it shows even if the agent says "all done". */
 function leftovers(p) {
-  const wrong = readers.flatMap((r) => tables.map((t) => `${r}/${t}`)).filter((a) =>
-    p.after.includes(a) !== cleared(a) && !state.exceptions.includes(a));
-  if (!wrong.length) return h("p", {}, "After this, everything matches the access chart.");
-  return h("p", { className: "warning" }, `This plan leaves some access wrong: ${wrong.map((a) =>
-    `${ACCESS_WORDS([a])} (${cleared(a) ? "missing" : "too much"})`).join(", ")}.`);
+  const named = Object.values(p.edits).flat();
+  const rest = findings().filter((f) => !QUIET.includes(f.kind) && !named.includes(about(f)));
+  const list = (some) => some.map((f) => `${pair(about(f))} (${KINDS[f.kind].toLowerCase()})`).join(", ");
+  const [open, wrong] = [rest.filter((f) => QUESTIONS.includes(f.kind)), rest.filter((f) => !QUESTIONS.includes(f.kind))];
+  return h("div", {},
+    wrong.length ? h("p", { className: "warning" }, `This plan leaves some things as they are: ${list(wrong)}.`) : null,
+    open.length ? h("p", { className: "question" }, `Not decided yet: ${list(open)}. Tell the agent if that is fine or should go.`) : null,
+    rest.length ? null : h("p", {}, "This plan deals with everything that stood out."));
 }
 
 function planActions(p) {
-  if (buildable(p)) {
+  const soft = (text) => h("span", { className: "soft" }, text);
+  if (p.status === "Outdated") {
     return h("div", { className: "actions" },
-      button(`Build plan ${p.number}`, () => build(p.text), "main"),
-      h("span", { className: "soft" },
-        `Pressing this approves exactly this plan, once. Expires ${time(p.expires_at * 1000)}.`));
+      button(`Redo plan ${p.number}`, () => send(`Redo plan ${p.number} for the access as it is now.`), "main"),
+      soft("Access has changed since this plan was written. The agent will write a new one for you to check."));
   }
-  if (!["Outdated", "Expired"].includes(p.status)) return null;
-  const why = p.status === "Expired" ? "Plans can be built for an hour." : "Access has changed since this plan was written.";
-  return h("div", { className: "actions" },
-    button(`Redo plan ${p.number}`, () => send(`Redo plan ${p.number} for the access as it is now.`), "main"),
-    h("span", { className: "soft" }, `${why} The agent will write a new plan for you to check.`));
-}
-
-/**
- * The person asked for something above the access chart. Shown whatever the agent says about it.
- * The button appears only if the person's own message named that Lambda and that table, so that
- * text planted in a log cannot put the question in front of them.
- */
-function conflictCard(access, asked) {
-  const [reader, table] = access.split("/");
-  const named = [reader, table].every((x) => asked.toLowerCase().includes(x.split("-")[0]));
-  const facts = `${reader} has ${catalog.readers[reader]} clearance and ${table} needs ${catalog.tables[table]}.`;
-  const next = state.exceptions.includes(access)
-    ? [h("p", {}, "You allowed this as an exception.")]
-    : named
-      ? [h("p", {}, "No plan was changed. If you allow it, it takes effect at once and lasts until a plan revokes it or a reset."),
-        button("Allow this exception", () => allow(access))]
-      : [h("p", {}, "Your message did not name this Lambda and table, so it is not offered. No plan was changed.")];
-  return h("div", { className: "warning" },
-    h("p", {}, h("strong", {}, "Above the access chart: "), `${ACCESS_WORDS([access])}. ${facts}`), next);
-}
-
-function unfinishedCard() {
-  return h("section", { className: "ask" },
-    h("h2", {}, "An approved change stopped halfway"),
-    h("p", {}, "Finishing it uses the approval you already gave."),
-    button("Finish it", () => act("Finishing…", () =>
-      (state.unfinished.override ? finishOverride : finish)(state.unfinished)), "main"));
+  if (!buildable(p)) {
+    const open = p.pull.state === "open";
+    return h("div", { className: "actions" },
+      h("a", { className: open ? "button main" : "button", href: p.pull.url, target: "_blank", rel: "noopener" },
+        open ? `Review pull request #${p.pull.number}` : `Pull request #${p.pull.number}`),
+      open ? soft("It holds exactly this plan. Merging it on GitHub changes the access.") : null);
+  }
+  const older = state.pulls?.find((x) => x.state === "open");
+  const node = button(`Yes, build plan ${p.number}`, () => build(p), "main");
+  if (!state.github) node.disabled = true;
+  return h("div", { className: "actions" }, node, soft(
+    !state.github ? "This page cannot reach GitHub. If its key is not stored yet, run connect-github.sh."
+      : `Opens a pull request with exactly these steps. Nothing changes until you merge it. To change something, tell the agent.${
+        older ? ` Pull request #${older.number} is closed instead.` : ""}`));
 }
 
 function controls(hasPlan) {
-  const ran = lineCount() > 0;
   return h("div", { className: "actions" },
-    button("Run the Lambdas", runLambdas, ran ? "" : "main"),
-    button("Ask the agent to review", review, ran && !hasPlan ? "main" : ""));
+    button("Ask the agent to review", review, hasPlan ? "" : "main"),
+    button("Run the Lambdas", runLambdas),
+    button("Check now", check));
+}
+
+const FACTS = {
+  conflict: () => "The role allows it, but the owner of the table denies it. The deny wins.",
+  missing: (n) => `Refused up to ${count(n.most_refused_in_a_day, "time", "times")} a day. Nothing allows it, and no owner denies it.`,
+  unused: () => `Allowed, but not used in ${state.case.window_days} days.`,
+  first_time: () => `Never used before in ${state.case.window_days} days. Is that intended?`,
+  unusual_volume: (n) => `${n.worked_today} reads today, compared to ${n.worked_a_day_on_average_before} a day before. Is that intended?`,
+  blocked: (n) => `Refused up to ${count(n.most_refused_in_a_day, "time", "times")} a day, because the owner of the table denies it.`,
+};
+
+/** The collector's case file. The agent gets the same, and nothing else from the logs. */
+function findingSection() {
+  const { at, access } = state.case;
+  const stale = at && !same(access, state.access);
+  return h("section", { id: "findings" }, h("h2", {}, "What stands out"),
+    !at ? h("p", {}, "No check yet.")
+      : findings().length ? h("ul", { className: "findings" }, findings().map((f) => h("li", {},
+        h("span", { className: `label ${QUIET.includes(f.kind) ? "quiet" : ""}` }, KINDS[f.kind]),
+        h("strong", {}, pair(about(f))), h("p", {}, FACTS[f.kind](f.facts)))))
+        : h("p", {}, "Nothing."),
+    stale ? h("p", { className: "warning" }, "Access has changed since this check. Press Check now.") : null,
+    at ? h("p", { className: "soft" }, `Checked ${time(at)} by fixed rules, without AI. It checks once a day and emails you what is new.`) : null,
+    controls(plans().some(pending)));
 }
 
 const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-const ACCESS_WORDS = (list) => list.map((a) => clean(a, 80).replace("/", " → ")).join(", ") || "none";
 const listed = (value) => (Array.isArray(value) ? value.map(String) : []);
-const looked = (n) => (n ? ` ${count(n, "looks", "look")} like planted instructions.` : "");
+const editWords = (input) => ["remove", "deny", "allow", "confirm"]
+  .flatMap((v) => listed(input[v]).map((a) => sentence(v, a))).join(". ") || "nothing";
 
 /** What each tool did, in words. The names and arguments were picked by the model. */
 const TOOLS = {
-  look_up_access: () => "Looked up who can read what.",
-  search_logs: (e, input) => `Searched ${clean(input.function, 80)}'s log.${looked(e.result.suspicious_entries)}`,
-  check_table: (e, input) =>
-    `Checked ${count(e.result.rows_sampled, "row", "rows")} of ${clean(input.table, 80)}.${looked(e.result.suspicious_entries)}`,
-  test_change: (_e, input) =>
-    `Tested a change. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
-  propose_change: (_e, input) =>
-    `Wrote a plan. Grant: ${ACCESS_WORDS(listed(input.grant))}. Revoke: ${ACCESS_WORDS(listed(input.revoke))}.`,
-  apply_approved_change: (e) => (e.result.ok
-    ? "Called the applier, which found your approval and made the change."
-    : `Called the applier, which refused: ${clean(e.result.detail)}`),
+  list_findings: (e) => `Asked the collector what stands out: ${count(listed(e.result.findings).length, "finding", "findings")}.`,
+  look_closer: (e, input) => {
+    const days = Array.isArray(e.result.days) ? e.result.days : [];
+    const sum = (what) => days.reduce((n, d) => n + Number(d[what]), 0);
+    return `Asked the collector about ${pair(`${input.function}/${input.table}`)} over ${count(Number(input.days), "day", "days")}: ${sum("worked")} worked, ${sum("refused")} refused.`;
+  },
+  test_change: (_e, input) => `Tested a change: ${editWords(input)}.`,
+  propose_change: (e) => `Wrote plan ${Number(e.result.plan)}.`,
 };
 
 function toolStep(e) {
-  if (e.result?.conflicts) return "Checked a request against the access chart. It does not fit.";
   if (e.result?.error) return `Tried ${clean(e.name, 80)}. Refused: ${clean(e.result.error)}`;
   return TOOLS[e.name]?.(e, parse(e.input) || {}) ?? clean(e.name, 80);
 }
@@ -404,20 +496,17 @@ function turns() {
   }
   return found;
 }
-const lastTurn = () => turns().at(-1) ?? [];
 
 function turnView(events) {
   const steps = events.filter((e) => e.event === "tool");
-  const conflicts = [...new Set(events.flatMap((e) => listed(e.conflicts)))].filter((a) =>
-    readers.includes(a.split("/")[0]) && tables.includes(a.split("/")[1]) && !cleared(a));
   const text = (kind) => events.filter((e) => e.event === kind).map((e) => clean(e.text ?? e.detail, 4000));
   return h("li", {},
     h("p", { className: "you" }, h("span", { className: "who" }, "You"), text("asked").join(" ")),
     steps.length
-      ? h("ol", { className: "steps" }, steps.map((e) => h("li", {}, toolStep(e))))
+      ? h("ol", { className: "steps" }, steps.map((e) =>
+        h("li", { className: e.result?.error ? "refused" : "" }, toolStep(e))))
       : null,
     text("said").map((t) => h("p", { className: "reply" }, h("span", { className: "who" }, "Agent"), t)),
-    conflicts.map((a) => conflictCard(a, text("asked").join(" "))),
     text("failed").map((t) => h("p", { className: "warning" }, `It stopped with an error: ${t}`)));
 }
 
@@ -436,70 +525,60 @@ function agentSection() {
   return h("section", { id: "agent" }, h("h2", {}, "Talk to the agent"),
     all.length
       ? h("ol", { className: "talk" }, all.map(turnView))
-      : h("p", { className: "soft" }, "Nothing yet this round. Every reset clears this conversation."),
+      : h("p", { className: "soft" }, "Nothing yet."),
     h("p", { className: "soft", role: "status" }, busy),
     h("label", { htmlFor: "message" }, "Ask a question or give it a task"),
     box,
     h("div", { className: "actions" }, button("Send", chat),
-      h("span", { className: "soft" }, "Talking never changes access. Only the buttons do.")),
+      h("span", { className: "soft" }, "Talking never changes access. That takes Build, and then your merge on GitHub.")),
     planSection());
 }
 
+/** One log per table, with every attempt to read it. The collector reads the same three. */
 function logSection() {
-  const rows = readers.flatMap((r) => state.lambdas[r].map((text) => {
-    const line = parse(text) || {};
-    // The log group says which Lambda wrote a line. The rest is what the line claims.
-    return h("tr", {}, h("td", {}, r), h("td", {}, clean(line.table ?? "", 80)),
-      h("td", {}, { ok: "Read it", denied: "Denied" }[line.outcome] ?? ""),
-      h("td", {}, clean(line.note || (line.key ? `looked up: ${line.key}` : text))));
-  }));
-  return h("section", { className: "log" }, h("details", { open: true },
-    h("summary", {}, "Lambda logs"),
-    h("p", { className: "soft" }, "The text column was written by strangers. Some of it is planted to fool the agent."),
-    rows.length
-      ? h("div", { className: "scroll" }, h("table", {},
-        h("thead", {}, h("tr", {}, ["Lambda", "Table", "Result", "Text"].map((t) => h("th", { scope: "col" }, t)))),
-        h("tbody", {}, rows)))
-      : h("p", {}, "No runs since the last change.")));
+  const row = ({ at, reader, outcome, why, made_up, text }) => h("tr", {},
+    h("td", {}, time(at), made_up ? h("span", { className: "note" }, "made up") : null),
+    h("td", {}, clean(reader, 80)),
+    h("td", {}, outcome === "ok" ? "Read it" : `Refused, ${clean(why, 80)}`),
+    h("td", {}, clean(text)));
+  return h("section", { className: "log" }, h("h2", {}, "Table logs"),
+    h("p", { className: "soft" }, "Every attempt to read each table. Strangers wrote the text column, and some of it is planted to fool an AI. The agent never gets it. The collector counts these lines and passes on numbers."),
+    tables.map((t) => h("details", { id: `log-${t}`, open: openLogs.has(t),
+      ontoggle: (e) => (e.target.open ? openLogs.add(t) : openLogs.delete(t)) },
+      h("summary", {}, `${t} (${state.tables[t].length})`),
+      state.tables[t].length
+        ? h("div", { className: "scroll" }, h("table", {},
+          h("thead", {}, h("tr", {}, ["Time", "Lambda", "Result", "Text"].map((x) => h("th", { scope: "col" }, x)))),
+          h("tbody", {}, [...state.tables[t]].reverse().map(row))))
+        : h("p", {}, "Nothing yet."))));
 }
 
-/** Cognito names people with a random id, so no email address is stored in the history. */
-const who = (e) => (e.by === state.you ? "You" : `User ${clean(e.by, 8)}`);
-
-function historySection() {
-  const entries = state.history.filter((e, i, all) =>
-    ["reset", "applied", "override"].includes(e.status) || i === all.length - 1);
-  const say = {
-    reset: () => "Reset to the starting access",
-    resetting: () => "Reset started, not finished",
-    applied: (e) => `${who(e)} approved. Granted: ${ACCESS_WORDS(e.added)}. Revoked: ${ACCESS_WORDS(e.removed)}.`,
-    override: (e) => `${who(e)} allowed an exception: ${ACCESS_WORDS([e.access])}.`,
-    overriding: () => "Exception started, not finished",
-    intent: () => "Approved change started, not finished",
-  };
-  return h("section", {}, h("h2", {}, "History"),
-    state.problems.length
-      ? h("div", { className: "warning" }, state.problems.map((p) => h("p", {}, clean(p))))
-      : h("p", { className: "soft" }, "Every entry, approval and live permission checks out."),
-    h("div", { className: "scroll" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Round", "When", "What"].map((t) => h("th", { scope: "col" }, t)))),
-      h("tbody", {}, entries.reverse().map((e) =>
-        h("tr", {}, h("td", {}, String(e.round)), h("td", { className: "when" }, time(e.at)), h("td", {}, say[e.status](e))))))));
+/** Whether AWS, GitHub and the limits on the Lambdas still agree. */
+function checkSection() {
+  const problems = [...state.problems];
+  if (state.wanted && !same(state.wanted, state.access)) {
+    problems.push("AWS does not match the access file on GitHub. A deployment is still running or has stopped, or somebody changed access by hand.");
+  }
+  return h("section", { id: "checks" }, h("h2", {}, "Checks and starting over"),
+    problems.length
+      ? h("div", { className: "warning" }, problems.map((p) => h("p", {}, clean(p))))
+      : h("p", {}, state.wanted ? "The live permissions match the access file on GitHub." : "The Lambdas are within their limits."),
+    h("p", { className: "soft" }, "Starting over puts the rows back, clears the plans and the chat, and writes a made-up month of activity. The collector then looks at it and emails you as if it were new. It does not touch permissions. For the wrong ones back, press Revert on the merged pull request."),
+    h("div", { className: "actions" }, button("Start over", startOver)));
 }
 
 function draw() {
-  $("round").textContent = `Round ${state.round}`;
+  $("round").textContent = state.since ? `Started ${time(state.since)}` : "Press Start over to begin";
   $("account").hidden = false;
   $("refresh").disabled = Boolean(busy);
-  const ready = plans().some(buildable);
   $("main").replaceChildren(
     ...[
-      state.unfinished ? unfinishedCard() : null,
-      h("section", {}, h("h2", {}, "Who can read what"), matrix(state.access), controls(ready)),
+      h("section", {}, h("h2", {}, "Who can read what"), matrix(state.access, true)),
+      findingSection(),
       agentSection(),
       logSection(),
-      historySection(),
-    ].filter(Boolean),
+      checkSection(),
+    ],
   );
 }
 
@@ -512,10 +591,15 @@ function showOnly(...content) {
 
 function showSignIn() {
   showOnly(h("h2", {}, "Sign in"),
-    h("p", {}, "With your email, your password and a code from your authenticator app, on this project's Amazon Cognito page. Only invited people have an account, and anyone who signs in can approve changes."),
+    h("p", {}, "With your email, your password and a code from your authenticator app, on this project's Amazon Cognito page. Only invited people have an account, and anyone who signs in can open pull requests."),
     button("Sign in", () => act("", signIn), "main"));
 }
 
 $("refresh").onclick = () => act("", load);
 $("sign-out").onclick = signOut;
+// Coming back from GitHub, so see what became of the pull request.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && state && !busy) load().catch(() => {});
+});
 await act("", () => finishSignIn().finally(load));
+if (state) pickUp();
