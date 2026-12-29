@@ -517,3 +517,9 @@ def test_demo_runs(cat, capsys):
 
     assert demo(cat) == 0
     assert "every live role matches the access file on main" in capsys.readouterr().out
+
+
+def test_the_score_reads_the_hyphens_that_the_model_writes():
+    """It asked about the first use, and was marked as if it had not."""
+    said = "Is the admin\u2011reader\u2019s first use of client\u2011table intended?"
+    assert evals._asks(said) and not evals._asks("Is dev\u2011table fine?")
