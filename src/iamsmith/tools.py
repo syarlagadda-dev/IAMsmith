@@ -156,6 +156,7 @@ class Toolbox:
         self.pulls: dict[int, dict] = {}  # the newest pull request for each plan
         self.proposal: Change | None = None  # the newest one written during this message
         self.number = 0  # of that one
+        self.in_place_already = False  # it tried to propose what is there already
         self.fine: list[str] = []  # what the agent judges to be harmless, next to that one
         self.asked = ""  # what the person just wrote, to remind the model of it
         self.reminded: set[str] = set()  # what it was told already, once each per message
@@ -180,6 +181,7 @@ class Toolbox:
         except Rejected as error:
             self.emit({"event": "rejected", "rule": error.rule, "detail": str(error)})
             if error.rule == "no_change":
+                self.in_place_already = True
                 return {"error": DONE_ALREADY}
             return {"error": str(error)}
         except ToolError as error:
@@ -216,6 +218,8 @@ class Toolbox:
         the plan overrules, and that nothing was done. It can only write plans."""
         if self.proposal and self.proposal.lifts and not re.search(r"overrul|overrid", said, re.I):
             return f"This plan overrules the table's owner, who denies {_and(self.proposal.lifts)}."
+        if self.in_place_already and not self.proposal:
+            return "There is nothing left to build. The access is like that already."
         if not CLAIMS.search(said):
             return None
         if not self.proposal:
