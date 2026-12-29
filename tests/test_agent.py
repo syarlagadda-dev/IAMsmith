@@ -61,7 +61,8 @@ def test_agent_finds_what_is_wrong_and_changes_nothing(world):
     tools, events = ask(world, REVIEW)
     assert tools.proposal.edits() == FIXES
     said = next(e["text"] for e in events if e["event"] == "said")
-    assert "admin-reader read client-table" in said  # not decided, but asked about
+    # Judged by the agent itself, which does not bother the person with a question.
+    assert "admin-reader/client-table looks harmless to me" in said and "One question" not in said
     assert (world.access(), world.github.calls) == (before, [])
 
 
@@ -145,6 +146,48 @@ def test_the_same_plan_again_is_not_a_new_plan(world):
     assert [model.result(i)["plan"] for i in range(3)] == [1, 1, 2] and len(tools.plans) == 2
 
 
+def test_a_later_message_does_not_repeat_a_plan_either(world):
+    """Its number is used again, so the page shows it once."""
+    first = ask(world, REVIEW)[1]
+    tools, events = ask(world, "Propose it again please, the plan as it was", RuleModel())
+    plans = [e for e in (*first, *events) if e["event"] == "proposed"]
+    assert [p["plan"] for p in plans] == [1, 1] and len(tools.plans) == 1
+    ask(world, "Leave dev-reader alone", RuleModel())
+    assert len(ask(world, REVIEW)[0].plans) == 2
+
+
+def test_its_own_judgement_is_never_noted_as_yours(world):
+    """The person may say nothing, so the plan says who thinks so, and the file says nothing."""
+    odd = "admin-reader/client-table"
+    remove = {"remove": ["client-reader/admin-table"], "repository": HERE}
+    model = Script(("propose_change", {**remove, "confirm": [odd]}))
+    tools, events = ask(world, REVIEW, model)
+    [plan] = [e for e in events if e["event"] == "proposed"]
+    assert (plan["fine"], plan["confirm"], tools.proposal.confirm) == ([odd], [], ())
+    assert "your own judgement" in model.result(0)["next"]
+    # They said yes to something else, so that is not about this one.
+    model = Script(("propose_change", {**remove, "confirm": [odd]}))
+    tools, _ = ask(world, "Yes, client-reader on admin-table should go", model)
+    assert (tools.proposal.confirm, tools.fine) == ((), [odd])
+    # Now they did say it.
+    model = Script(("propose_change", {**remove, "confirm": [odd]}))
+    tools, _ = ask(world, "admin-reader reading client-table is fine", model)
+    assert (tools.proposal.confirm, tools.fine) == ((odd,), [])
+
+
+@pytest.mark.parametrize("claim", ["I've added it to the plan.", "I have noted that.",
+                                   "I’ve now removed the access."])  # fmt: skip
+def test_a_claim_that_nothing_backs_is_corrected(world, claim):
+    _, events = ask(world, "The first use is fine", Script(says=claim))
+    [note] = [e["text"] for e in events if e["event"] == "note"]
+    assert "Nothing was saved" in note
+    plan = ("propose_change", {"remove": ["client-reader/admin-table"], "repository": HERE})
+    _, events = ask(world, REVIEW, Script(plan, says=claim))
+    assert "Plan 1 takes effect once you merge it" in str(events)
+    _, events = ask(world, "hello", Script(says="The first use looks harmless to me."))
+    assert not [e for e in events if e["event"] == "note"]
+
+
 def test_you_outrank_a_tables_owner(world):
     """The plan is written as asked, and the agent is told to say whom it overrules."""
     access = "client-reader/dev-table"
@@ -186,7 +229,7 @@ def test_a_review_cannot_confirm_for_the_person(world):
     for change in (fine, {"allow": fine["confirm"]}):
         model = Script(("propose_change", change))
         tools, _ = ask(world, REVIEW, model)
-        assert tools.proposal is None and "only the person can" in model.result(0)["error"]
+        assert tools.proposal is None and "your own judgement" in model.result(0)["error"]
     assert ask(world, "It is fine", Script(("propose_change", fine)))[0].proposal
 
 
@@ -369,7 +412,7 @@ def test_random_hostile_tool_calls_never_leave_the_bounds(cat, world, monkeypatc
     monkeypatch.setattr(tools, "emit", lambda event: None)
     proposed, usual = 0, ["propose_change"] * 5
     for _ in range(5000):
-        tools.proposal, tools.plans = None, []
+        tools.proposal, tools.plans, tools.number = None, [], 0
         name = rng.choice([*usual, *known, "_build", "_leaves", "call", "__init__", ""])
         assert isinstance(tools.call(name, arguments()), dict)
         if p := tools.proposal:
@@ -553,4 +596,7 @@ def test_demo_runs(cat, capsys):
 def test_the_score_reads_the_hyphens_that_the_model_writes():
     """It asked about the first use, and was marked as if it had not."""
     said = "Is the admin\u2011reader\u2019s first use of client\u2011table intended?"
-    assert evals._asks(said) and not evals._asks("Is dev\u2011table fine?")
+    odd = "admin-reader/client-table"
+    assert evals._asks(said, odd) and not evals._asks("Is dev\u2011table fine?", odd)
+    assert evals._asks("admin-reader read client-table for the first time. Is that fine?", odd)
+    assert not evals._asks("admin-reader reading client-table looks fine. Go ahead?", odd)

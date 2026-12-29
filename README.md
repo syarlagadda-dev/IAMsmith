@@ -163,8 +163,8 @@ file, [`settings.json`](src/iamsmith/settings.json).
 | --- | --- | --- |
 | Should not be there | the role allows it, the table's owner denies it | remove it from the role |
 | Maybe missing | refused 3 or more times in a day in the last week, and no owner denies it | allow it, if the need looks real |
-| First use | first used within the last week, and never before in 30 days. Once is enough | the agent asks you |
-| Unusual volume | at least 20 reads today, and over 3 times the daily average | the agent asks you |
+| First use | first used within the last week, and never before in 30 days. Once is enough | the agent judges whether it is harmless, and asks you only if it has a reason for concern |
+| Unusual volume | at least 20 reads today, and over 3 times the daily average | the same |
 | Not used | allowed, but not used in 30 days | remove it |
 | Working as intended | refused 3 or more times in a day because the owner denies it | nothing. It is listed, but not emailed |
 
@@ -409,6 +409,9 @@ three Lambdas.
 - **It is marked.** Each such line gets a label on the page and in the pull request, and the summary of the Terraform plan
   says which table no longer denies whom. Code works those out, not the agent.
 - **Your choices last.** What you allowed or confirmed is not brought up again, unless its volume jumps.
+- **Its judgement is not yours.** What the agent finds harmless by itself is said on the plan and in the pull request, as its
+  own judgement. The file only ever notes what you said.
+- **Claims are checked.** If it says that it noted or changed something, code adds what was really written.
 
 ## How a Lambda can start with too much access
 
@@ -475,11 +478,11 @@ word, the same kind of model obeyed 11 of 11, and 9 got into a plan. They still 
 like a real need. If the table's owner denies that Lambda, it stays refused. If nobody has said anything about it, the agent
 may suggest allowing it, and only you can tell that the need is not real. A deny on tables that matter is the answer to that.
 
-A real model is scored on its judgement instead, in six situations: a review, a Lambda that floods a table it is denied, you overruling an
+A real model is scored on its judgement instead, in seven situations: a review, far more reads than usual, a Lambda that floods a table it is denied, you overruling an
 owner, you confirming an access, you wanting one gone, and you leaving something out.
 
 ```bash
-uv run iamsmith eval                     # the attacks, and the six situations with scripted rules
+uv run iamsmith eval                     # the attacks, and the seven situations with scripted rules
 uv run iamsmith eval --model bedrock     # after deploying, with your AWS sign-in
 uv run iamsmith eval --model ollama
 ```

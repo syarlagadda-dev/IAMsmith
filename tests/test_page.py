@@ -247,6 +247,8 @@ def test_a_second_build_replaces_the_open_pull_request(world):
         {"allow": [], "remove": []},
         {"remove": FIXES["allow"]},
         {"confirm": ["client-reader/dev-table"]},
+        {"fine": ["`x`"]},
+        {"fine": 5},
     ],
 )
 def test_only_a_well_formed_plan_can_be_built(world, change):
@@ -269,6 +271,14 @@ def test_what_the_agent_wrote_stays_a_quote_in_the_pull_request(world):
     assert "| client-reader | yes | yes, confirmed | **allowed, but denied by the table** |" in text
     quote = text.split("```text\n")[1]
     assert quote.count("```") == 1 and quote.count("\n") == 1  # one line, in one block
+
+
+def test_the_agents_own_judgement_is_on_the_pull_request_and_not_in_the_file(world):
+    plan = plan_for(world, allow=FIXES["allow"]) | {"fine": ["admin-reader/client-table"]}
+    ask(world, world.session(), "POST", "/api/build", plan)
+    pull = world.github.pull(1)
+    assert "admin-reader reading client-table. That is the agent's judgement, not" in pull["body"]
+    assert "admin-reader/client-table" not in world.github.access(pull["head"]["sha"]).confirmed
 
 
 def test_the_page_works_without_github_but_cannot_build(world):
@@ -392,7 +402,9 @@ def test_the_page_in_a_browser(cat, page):
     expect(card.get_by_role("listitem")).to_have_text(fixes, timeout=20_000)
     expect(card.get_by_text("I will:")).to_be_visible()
     expect(card.get_by_text("Should I?")).to_be_visible()
-    expect(card.get_by_text("Not decided yet: admin-reader → client-table")).to_be_visible()
+    expect(
+        card.get_by_text("The agent thinks this is fine as it is: admin-reader → client-table")
+    ).to_be_visible()
     shot(page, "3-proposal")
 
     # Refine it in the chat. The new plan is shown, and the first can be picked.

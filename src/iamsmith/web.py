@@ -123,7 +123,9 @@ class Web:
             plan = json.loads(body)
             number, reason = int(plan["plan"]), str(plan["reason"])
             repository = str(plan["repository"])
-            edits = {verb: plan[verb] for verb in VERBS}
+            edits, fine = {verb: plan[verb] for verb in VERBS}, set(plan.get("fine", []))
+            if not fine <= set(self.cat.accesses):
+                raise ValueError
             if not all(isinstance(n, str) for names in edits.values() for n in names):
                 raise ValueError
             change = build(self.cat, access.parse(self.cat, plan["before"]), **edits)
@@ -134,7 +136,7 @@ class Web:
             check_target(self.cat, change, repository, sources)
         except Rejected as error:
             raise Refused(409, "wrong_repository") from error
-        title, text = describe(self.cat, number, change, reason, sources)
+        title, text = describe(self.cat, number, change, reason, sources, fine)
         try:
             return self.github[repository].propose(change.before, change.after, title, text)
         except Moved as error:

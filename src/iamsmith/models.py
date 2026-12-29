@@ -11,6 +11,7 @@ import re
 import urllib.request
 
 from .change import VERBS
+from .collector import SETTINGS
 from .tools import REMINDER
 
 
@@ -109,6 +110,7 @@ class RuleModel:
     """
 
     FIX = {"conflict": "remove", "missing": "allow", "unused": "remove"}
+    MANY = SETTINGS["volume_at_least"]  # fewer reads than that by a new Lambda are harmless
     ASKING = [  # what a person may want, in the order it is looked for
         ("confirm", r"\b(fine|intended|expected|keep)\b"),
         ("deny", r"\b(remove|block|deny|suspicious)\b"),
@@ -138,7 +140,10 @@ class RuleModel:
                 if f"{f['function']}/{f['table']}" in named
             ]
             homes = {seen["managed_in"][part] for a in named for part in a.split("/")}
-            return [self._call(messages, "propose_change", **edits,
+            new = [f for f in seen["findings"] if f["kind"] == "first_time"]
+            few = [f for f in new if f["facts"]["worked_today"] < self.MANY]
+            fine = {f"{f['function']}/{f['table']}" for f in few} - named
+            return [self._call(messages, "propose_change", **edits, fine=sorted(fine),
                                repository=min(homes), reason="; ".join(because))]  # fmt: skip
         return [{"text": self._summary(seen)}]
 
@@ -182,9 +187,11 @@ class RuleModel:
         said = ["I wrote a plan, with each step below. Should I go ahead, or change something?"]
         if lifted := result["overrules_the_owner"]:
             said.append(f"It overrules the owner of the table, who denied {', '.join(lifted)}.")
-        said += [f"One question: {f['function']} read {f['table']}, which stands out: "
-                 f"{f['meaning']}. Is that fine, or should I remove it?"
-                 for f in result["ask_the_person_about"]]  # fmt: skip
+        for access in result["fine"]:
+            said.append(f"The first use of {access} looks harmless to me.")
+        for f in result["stands_out_too"]:
+            who = f"{f['function']} read {f['table']} {f['facts']['worked_today']} times today"
+            said.append(f"One question: {who}. Is that fine, or should I remove it?")
         return " ".join(said)
 
     @staticmethod

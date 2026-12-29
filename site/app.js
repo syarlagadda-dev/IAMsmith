@@ -234,8 +234,8 @@ async function chat() {
 /** Open a pull request with the plan that is on screen. The agent has no part in this. */
 function build(p) {
   return act("Opening a pull request…", async () => {
-    const { number: plan, before, edits, repository, reason } = p;
-    const { number, url } = await call("api/build", { plan, before, ...edits, repository, reason });
+    const { number: plan, before, edits, fine, repository, reason } = p;
+    const { number, url } = await call("api/build", { plan, before, ...edits, fine, repository, reason });
     await load();
     if (!state) return;
     newest = plans().at(-1)?.number; // keep showing the plan that was built
@@ -356,11 +356,16 @@ const holds = ({ edits }, access) =>
   edits.allow.every((a) => works(access, a)) && edits.confirm.every((a) => access.confirmed[a]) &&
   edits.deny.every((a) => denies(access, a)) && ![...edits.remove, ...edits.deny].some((a) => allows(access, a));
 
-/** Every plan of this round, oldest first, with what GitHub and AWS say became of it. */
+/** Every plan of this round, the last one written at the end, with what GitHub and AWS say became of it. */
 function plans() {
-  return agentEvents().filter((e) => e.event === "proposed").map((e) => {
+  const written = new Map(); // by number. One that is written again moves to the end
+  for (const e of agentEvents().filter((x) => x.event === "proposed")) {
+    written.delete(e.plan);
+    written.set(e.plan, e);
+  }
+  return [...written.values()].map((e) => {
     const edits = Object.fromEntries(["allow", "remove", "deny", "confirm"].map((v) => [v, listed(e[v])]));
-    const p = { number: Number(e.plan), before: e.before, edits, repository: String(e.repository ?? ""), reason: String(e.reason ?? "") };
+    const p = { number: Number(e.plan), before: e.before, edits, fine: listed(e.fine), repository: String(e.repository ?? ""), reason: String(e.reason ?? "") };
     p.pull = state.pulls?.find((x) => x.plan === p.number);
     if (p.pull?.state === "merged") {
       p.status = holds(p, state.access) ? "Merged and in place"
@@ -384,7 +389,7 @@ function planSection() {
     return node;
   };
   return h("div", { className: "plan", id: "plan" },
-    all.length > 1 ? h("div", { className: "actions tabs" }, all.map(tab)) : null,
+    all.length > 1 ? h("div", { className: "actions tabs" }, [...all].sort((a, b) => a.number - b.number).map(tab)) : null,
     h("h3", {}, `Plan ${p.number}`,
       h("span", { className: "status" }, p.status)),
     steps(p),
@@ -402,12 +407,13 @@ const pending = (p) => ["Ready to build", "Waiting for your merge"].includes(p.s
 /** What this plan does not deal with, worked out here so that it shows even if the agent says "all done". */
 function leftovers(p) {
   const named = Object.values(p.edits).flat();
-  const rest = findings().filter((f) => !QUIET.includes(f.kind) && !named.includes(about(f)));
+  const rest = findings().filter((f) => !QUIET.includes(f.kind) && ![...named, ...p.fine].includes(about(f)));
   const list = (some) => some.map((f) => `${pair(about(f))} (${KINDS[f.kind].toLowerCase()})`).join(", ");
   const [open, wrong] = [rest.filter((f) => QUESTIONS.includes(f.kind)), rest.filter((f) => !QUESTIONS.includes(f.kind))];
   return h("div", {},
     wrong.length ? h("p", { className: "warning" }, `This plan leaves some things as they are: ${list(wrong)}.`) : null,
-    open.length ? h("p", { className: "question" }, `Not decided yet: ${list(open)}. Tell the agent if that is fine or should go.`) : null,
+    open.length ? h("p", { className: "question" }, `Also stands out: ${list(open)}. If it should go, tell the agent.`) : null,
+    p.fine.length ? h("p", {}, `The agent thinks this is fine as it is: ${p.fine.map(pair).join(", ")}. That is its own judgement, not yours.`) : null,
     rest.length ? null : h("p", {}, "This plan deals with everything that stood out."));
 }
 
@@ -445,8 +451,8 @@ const FACTS = {
   conflict: () => "The role allows it, but the owner of the table denies it. The deny wins.",
   missing: (n) => `Refused up to ${count(n.most_refused_in_a_day, "time", "times")} a day. Nothing allows it, and no owner denies it.`,
   unused: () => `Allowed, but not used in ${state.case.window_days} days.`,
-  first_time: () => `Never used before in ${state.case.window_days} days. Is that intended?`,
-  unusual_volume: (n) => `${n.worked_today} reads today, compared to ${n.worked_a_day_on_average_before} a day before. Is that intended?`,
+  first_time: () => `Never used before in ${state.case.window_days} days.`,
+  unusual_volume: (n) => `${n.worked_today} reads today, compared to ${n.worked_a_day_on_average_before} a day before.`,
   blocked: (n) => `Refused up to ${count(n.most_refused_in_a_day, "time", "times")} a day, because the owner of the table denies it.`,
 };
 
@@ -507,6 +513,7 @@ function turnView(events) {
         h("li", { className: e.result?.error ? "refused" : "" }, toolStep(e))))
       : null,
     text("said").map((t) => h("p", { className: "reply" }, h("span", { className: "who" }, "Agent"), t)),
+    text("note").map((t) => h("p", { className: "soft" }, t)),
     text("failed").map((t) => h("p", { className: "warning" }, `It stopped with an error: ${t}`)));
 }
 
