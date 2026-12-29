@@ -127,6 +127,17 @@ def test_after_the_merge_it_can_say_that_all_is_done(world):
     assert len(reminders) == 1 and events[-1]["event"] == "end"
 
 
+def test_the_same_plan_again_is_not_a_new_plan(world):
+    """A real model wrote one four times in one answer."""
+    conflict, odd = ["client-reader/admin-table"], ["dev-reader/dev-table"]
+    calls = [("propose_change", {"remove": conflict, "reason": why}) for why in ("a", "b")]
+    calls.append(("propose_change", {"remove": conflict, "allow": odd}))
+    model = Script(*calls)
+    tools, events = ask(world, REVIEW, model)
+    assert [e["plan"] for e in events if e["event"] == "proposed"] == [1, 2]
+    assert [model.result(i)["plan"] for i in range(3)] == [1, 1, 2] and len(tools.plans) == 2
+
+
 def test_you_outrank_a_tables_owner(world):
     """The plan is written as asked, and the agent is told to say whom it overrules."""
     access = "client-reader/dev-table"
