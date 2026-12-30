@@ -788,7 +788,9 @@ def test_a_model_that_writes_the_old_plan_again_is_told(world):
 
     less = {"allow": ["admin-reader/dev-table"]}
     assert "had seen" not in told_next(REVIEW)
-    assert "This is plan 1, which the person had seen" in told_next("Leave dev-reader alone.")
+    same = told_next("Leave dev-reader alone.")
+    assert "This is plan 1, which the person had seen" in same
+    assert "about dev-reader, and this plan still has allow dev-reader/dev-table." in same
     assert "had seen" not in told_next("Leave dev-reader alone.", **less)
     again = told_next("Redo plan 1.", **less)
     assert "This is plan 2" in again and f"They named plan 1, which is {json.dumps(FIXES)}" in again

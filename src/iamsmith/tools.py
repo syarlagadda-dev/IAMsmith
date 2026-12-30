@@ -114,6 +114,10 @@ SEEN_ALREADY = (
     "This is plan {number}, which the person had seen when they wrote that. If their words ask for "
     "something else, call propose_change again with it. If not, say that the plan stays as it is."
 )
+STILL_THERE = (
+    "The person wrote about {parts}, and this plan still has {steps}. If they want that left alone "
+    "or left out, call propose_change again without it, and with all the rest."
+)
 THEY_NAMED = "They named plan {number}, which is {edits}."
 ONLY_FINE = (
     "This changes nothing, so it needs no plan and no pull request. Nothing was noted. If you "
@@ -413,7 +417,14 @@ class Toolbox:
         # A real model wrote the last plan again, although the person had asked for a change.
         if news and number <= self.seen and self.asked != REVIEW:
             called = [int(n) for n in re.findall(r"\bplan (\d+)", self.asked, re.IGNORECASE)]
-            advice += [] if number in called else [SEEN_ALREADY.format(number=number)]
+            if number not in called:
+                advice.append(SEEN_ALREADY.format(number=number))
+                parts = [n for n in (*self.cat.readers, *self.cat.tables) if n in self.asked]
+                steps = [f"{verb} {name}" for verb, names in p.edits().items() for name in names
+                         if set(name.split("/")) & set(parts)]  # fmt: skip
+                if steps:
+                    about = {"parts": " and ".join(parts), "steps": ", ".join(steps)}
+                    advice.append(STILL_THERE.format(**about))
             advice += [
                 THEY_NAMED.format(number=n, edits=json.dumps(self.plans[n - 1][0].edits()))
                 for n in called
