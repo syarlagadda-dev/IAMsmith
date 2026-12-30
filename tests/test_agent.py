@@ -796,3 +796,14 @@ def test_a_model_that_writes_the_old_plan_again_is_told(world):
     assert "This is plan 2" in again and f"They named plan 1, which is {json.dumps(FIXES)}" in again
     assert "had seen" not in told_next("Redo plan 1.")
     assert "had seen" not in told_next(REVIEW)
+
+
+def test_two_wishes_in_one_message_are_both_heard(world):
+    """Code once dropped the first, because the second named another table."""
+    odd, less = "admin-reader/client-table", ["dev-reader/dev-table"]
+    plan = ("propose_change", {**FIXES, "allow": less, "confirm": [odd], "repository": HERE})
+    got = world.ask("That is fine. But leave out admin-reader on dev-table.", Script(plan)).proposal
+    assert not got.confirm  # it is not clear what is fine
+    first = "admin-reader reading client-table is fine."
+    got = world.ask(f"{first} But admin-reader must not get the dev-table.", Script(plan)).proposal
+    assert (got.confirm, got.allow) == ((odd,), tuple(less))

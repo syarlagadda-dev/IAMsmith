@@ -324,9 +324,13 @@ class Toolbox:
         name a Lambda or a table, it must be this one."""
         if any(name in p.confirm for p, _ in self.plans):
             return True
-        words, (reader, table) = self.asked, name.split("/")
-        named = [n for n in (*self.cat.readers, *self.cat.tables) if n in words]
-        return bool(SAYS_FINE.search(words)) and all(n in (reader, table) for n in named)
+
+        def names(words: str) -> set[str]:
+            return {n for n in (*self.cat.readers, *self.cat.tables) if n in words}
+
+        # Sentence by sentence, because the next one can be about something else.
+        fine = [s for s in re.split(r"(?<=[.!?])\s+|\n+", self.asked) if SAYS_FINE.search(s)]
+        return any((names(s) or names(self.asked)) <= set(name.split("/")) for s in fine)
 
     def _build(self, lists: dict[str, object], fine: object = ()) -> tuple[Change, list[str]]:
         """The plan, and what the agent judges to be harmless. That is never noted as something the
