@@ -628,8 +628,8 @@ access logs to CloudWatch itself, so each Lambda logs its own attempts.
 - The list of approved repositories can be longer, but a pull request can only edit an `infra/access.tf` in the standard style.
   Repositories that set permissions in another way would need their own way to edit them.
 - The repo finder reads public repositories only. A private one would need a token that can only read.
-- The page, the sign-in and **Start over** have run on AWS. The agent's model has been scored on Bedrock,
-  but the whole agent and the GitHub App have been tested only against simulations so far.
+- The page, the sign-in, **Start over** and a whole review by the agent have run on AWS. The GitHub App has been tested only
+  against a simulation so far.
 - What the agent says in the chat is written by a model and can be wrong. The table, the findings, the plan and the
   pull request do not depend on it. Read the changes and their labels, not the explanation.
 - The plan is the model's choice, so check that it has what you asked for and nothing else before you press Build.

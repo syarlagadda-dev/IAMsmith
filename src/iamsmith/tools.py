@@ -73,8 +73,9 @@ def specs(cat: Catalog) -> list[dict]:
               "It tells the reader of the pull request what you judge to be harmless. "
               "Nothing changes until they press Build on the plan and "
               "merge the pull request.",
-              ("repository",), **lists, fine=names,
-              repository={"type": "string", "description": "Where the pull request should go: the "
+              **lists, fine=names,
+              repository={"type": "string", "enum": list(cat.repositories),
+                          "description": "Where the pull request should go: the "
                           "repository that manages every Lambda and table in the plan, as "
                           "list_findings gives it."},
               reason={"type": "string", "description": "One or two sentences."}),
@@ -489,6 +490,10 @@ class Toolbox:
     ) -> dict:  # fmt: skip
         lists = {"allow": allow, "remove": remove, "deny": deny, "confirm": confirm}
         p, fine = self._build({verb: names or [] for verb, names in lists.items()}, fine or [])
+        # This model likes to write hyphens that do not break.
+        repository = re.sub("[\u2010\u2011]", "-", str(repository)).strip()
+        if not repository:
+            raise ToolError("Name the repository as well. list_findings gives it as managed_in.")
         check_target(self.cat, p, repository, self._case()["sources"])
         if (again := REDO.fullmatch(self.asked)) and 0 < int(again[1]) <= self.seen:
             old = self.plans[int(again[1]) - 1][0]
