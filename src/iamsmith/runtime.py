@@ -93,8 +93,8 @@ def _connect(cat: Catalog):
 
     from .models import BedrockModel
 
-    # At most agent.MIN_SECONDS for one answer, retries included.
-    limits = Config(read_timeout=90, retries={"mode": "standard", "total_max_attempts": 3})
+    # At most agent.MIN_SECONDS for one answer, retries and a second, longer try included.
+    limits = Config(read_timeout=60, retries={"mode": "standard", "total_max_attempts": 3})
     model = BedrockModel(boto3.client("bedrock-runtime", config=limits), cat.model)
     functions = boto3.client("lambda")
 

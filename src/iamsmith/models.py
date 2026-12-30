@@ -15,24 +15,36 @@ from .collector import SETTINGS
 from .tools import REMINDER
 
 
+class Throttled(Exception):
+    """Bedrock has a limit on tokens per minute and per day, and this account is at it."""
+
+    def __init__(self, per_day: bool):
+        self.per_day = per_day
+        long = "for today" if per_day else "per minute"
+        super().__init__(
+            f"Amazon Bedrock allows this account only so many tokens {long}, and they are used up. "
+            f"Nothing was changed. Ask again {'tomorrow' if per_day else 'in a few minutes'}."
+        )
+
+
 class BedrockModel:
     """A model on Amazon Bedrock, called with the agent's own AWS role, so there is no API key.
 
     IAM lets that role call one model, the one in catalog.json.
     """
 
+    # Bedrock counts all the room for an answer against the limit per minute before it starts, so
+    # ask for little. The longest answer in the tests took 542 tokens. More only if it was cut off.
+    ROOM = (1024, 2048)
+
     def __init__(self, client, model: str):
         self.client, self.model = client, model
 
     def reply(self, system: str, messages: list[dict], tools: list[dict]) -> list[dict]:
-        answer = self.client.converse(
-            modelId=self.model,
-            system=[{"text": system}],
-            messages=messages,
-            toolConfig={"tools": [{"toolSpec": tool} for tool in tools]},
-            inferenceConfig={"temperature": 0, "maxTokens": 2048},
-            additionalModelRequestFields={"reasoning_effort": "medium"},
-        )
+        for room in self.ROOM:
+            answer = self._ask(system, messages, tools, room)
+            if answer.get("stopReason") != "max_tokens":
+                break
         kept = []
         for block in answer["output"]["message"]["content"]:  # leaves out the model's reasoning
             if block.get("text"):
@@ -40,6 +52,19 @@ class BedrockModel:
             elif call := block.get("toolUse"):
                 kept.append({"toolUse": {**call, "name": _name(call["name"])}})
         return kept
+
+    def _ask(self, system: str, messages: list[dict], tools: list[dict], room: int) -> dict:
+        try:
+            return self.client.converse(
+                modelId=self.model,
+                system=[{"text": system}],
+                messages=messages,
+                toolConfig={"tools": [{"toolSpec": tool} for tool in tools]},
+                inferenceConfig={"temperature": 0, "maxTokens": room},
+                additionalModelRequestFields={"reasoning_effort": "medium"},
+            )
+        except self.client.exceptions.ThrottlingException as error:
+            raise Throttled("per day" in str(error)) from error
 
 
 class OllamaModel:

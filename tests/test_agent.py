@@ -490,6 +490,44 @@ def test_agent_role_can_only_ask(cat, world):
             call()
 
 
+def full_bedrock(world, monkeypatch, message, times, stops=()):
+    """Bedrock refuses this many calls. The first real review failed on that. `stops` then says why
+    each answer ended."""
+    client, rooms, waited = boto3.client("bedrock-runtime", region_name=REGION), [], []
+    monkeypatch.setattr(agent.time, "sleep", waited.append)
+
+    def answer(params, **_kwargs):
+        rooms.append(json.loads(params["body"])["inferenceConfig"]["maxTokens"])
+        if len(rooms) <= times:
+            error = {"Code": "ThrottlingException", "Message": message}
+            return SimpleNamespace(status_code=429), {"Error": error}
+        said = {"role": "assistant", "content": [{"text": f"answer {len(rooms)}"}]}
+        why = dict(enumerate(stops)).get(len(rooms) - times - 1, "end_turn")
+        return HTTP_OK, {"output": {"message": said}, "stopReason": why}
+
+    client.meta.events.register("before-call.bedrock-runtime.Converse", answer)
+    _, events = ask(world, "hello", BedrockModel(client, world.cat.model))
+    return [e["event"] for e in events], events[-2], rooms, waited
+
+
+def test_it_waits_when_bedrock_has_no_tokens_left(world, monkeypatch):
+    busy = "Too many tokens, please wait before trying again."
+    kinds, said, _, waited = full_bedrock(world, monkeypatch, busy, 2)
+    assert kinds == ["asked", "waiting", "waiting", "said", "end"] and said["text"] == "answer 3"
+    assert waited == [agent.WAIT] * 2
+    kinds, said, _, waited = full_bedrock(world, monkeypatch, busy, 99)
+    assert len(waited) == agent.MAX_WAITS and kinds[-2:] == ["failed", "end"]
+    assert "in a few minutes" in said["detail"] and "Exception" not in said["detail"]
+    day = "Too many tokens per day, please wait before trying again."
+    kinds, said, _, waited = full_bedrock(world, monkeypatch, day, 99)
+    assert kinds == ["asked", "failed", "end"] and "tomorrow" in said["detail"] and not waited
+
+
+def test_it_asks_for_more_room_only_when_an_answer_was_cut_off(world, monkeypatch):
+    _, said, rooms, _ = full_bedrock(world, monkeypatch, "", 0, ["max_tokens"])
+    assert rooms == [1024, 2048] and said["text"] == "answer 2"
+
+
 def test_bedrock_model_calls_tools_on_the_one_allowed_model(cat, world):
     client = boto3.client("bedrock-runtime", region_name=REGION)
     sent = []
@@ -622,8 +660,8 @@ def test_in_a_lambda_it_stops_before_the_time_runs_out(world, monkeypatch):
 def test_one_model_call_fits_in_the_time_kept_for_it(cat, monkeypatch):
     monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
     limits = runtime._connect(cat)[0].client.meta.config
-    longest = limits.read_timeout * limits.retries["total_max_attempts"]
-    assert longest < agent.MIN_SECONDS
+    longest = limits.read_timeout * limits.retries["total_max_attempts"] * len(BedrockModel.ROOM)
+    assert longest <= agent.MIN_SECONDS
 
 
 def test_the_agent_writes_its_steps_to_its_own_log(cat, world):

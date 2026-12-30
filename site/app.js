@@ -520,7 +520,10 @@ function turnView(events) {
       : null,
     text("said").map((t) => h("p", { className: "reply" }, h("span", { className: "who" }, "Agent"), t)),
     text("note").map((t) => h("p", { className: "soft" }, t)),
-    text("failed").map((t) => h("p", { className: "warning" }, `It stopped with an error: ${t}`)));
+    text("failed").map((t) => h("p", { className: "warning" }, `It stopped: ${t}`)),
+    events.at(-1).event === "waiting"
+      ? h("p", { className: "soft" }, "Amazon Bedrock allows this account only so many tokens per minute. The agent is waiting for more, and goes on by itself.")
+      : null);
 }
 
 function agentSection() {

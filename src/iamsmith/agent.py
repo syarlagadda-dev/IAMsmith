@@ -9,17 +9,21 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from collections.abc import Callable, Iterable
 
 from . import access
 from .catalog import Catalog
 from .change import VERBS, build
+from .models import Throttled
 from .tools import REMINDER, Toolbox, specs
 
 MAX_REMINDERS = 2
 MAX_STEPS = 20  # model calls per message, so a confused model cannot run up a bill
-MIN_SECONDS = 300  # the longest one step can take, so it is not started with less time than this
+MIN_SECONDS = 360  # the longest one step can take, so it is not started with less time than this
 MAX_MEMORY = 20  # earlier messages it is shown
+WAIT = 20  # seconds between tries when Bedrock's limit of tokens per minute is reached
+MAX_WAITS = 24  # per message, so 8 minutes. The page follows for 15
 SYSTEM = """You are IAMsmith, a security agent. You look after which tables a few AWS Lambdas can
 read.
 
@@ -135,11 +139,23 @@ def turn(
     tools.asked = text
     emit({"event": "asked", "text": text})
     messages = [*remember(memory), {"role": "user", "content": [{"text": text}]}]
-    reminders = 0
+    reminders, waits = 0, iter(range(MAX_WAITS))
     for _ in range(MAX_STEPS):
         if seconds_left() < MIN_SECONDS:
             break
-        content = model.reply(SYSTEM, messages, offered)
+        while True:
+            try:
+                content = model.reply(SYSTEM, messages, offered)
+                break
+            except Throttled as limit:
+                if (
+                    limit.per_day
+                    or seconds_left() < MIN_SECONDS + WAIT
+                    or next(waits, None) is None
+                ):
+                    raise
+                emit({"event": "waiting"})
+                time.sleep(WAIT)
         messages.append({"role": "assistant", "content": content or [{"text": "-"}]})
         results = []
         for block in content:
@@ -180,6 +196,8 @@ def answer(
                         e["repository"]) for _, e in sorted(plans.items())]  # fmt: skip
         tools.pulls = {p["plan"]: p for p in reversed(request.get("pulls") or [])}
         turn(model, tools, str(request.get("text", ""))[:2000], memory, seconds_left)
+    except Throttled as limit:
+        emit({"event": "failed", "detail": str(limit)})
     except Exception as error:  # shown on the page
         emit({"event": "failed", "detail": f"{type(error).__name__}: {error}"[:500]})
     emit({"event": "end"})
