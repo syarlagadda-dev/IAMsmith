@@ -201,6 +201,19 @@ def test_the_past_grows_older(cat, world):
         assert seen.worked["client-reader/client-table"][day] == record[day - 7][0]
 
 
+def test_the_hour_of_the_check_does_not_change_the_findings(cat, world):
+    """Days are counted back from now, so one day's refusals fall into two of them later on."""
+    from iamsmith import collector
+
+    start, told = load_note(world.ddb, cat, "history")["at"], []
+    for hour in range(0, 4 * 24, 2):
+        _, seen = collector.count(world.logs, world.ddb, cat, start + hour * DAY // 24)
+        found = findings(cat, starting(cat), seen, "2026-12-28")
+        told.append({f["id"]: f["facts"]["most_refused_in_a_day"] for f in found})
+    assert len(told[0]) == 5
+    assert all(now == told[0] for now in told), told
+
+
 def test_attacker_text_cannot_alter_the_answers(cat, world):
     """Same events, different text: everything must be identical."""
     seen = []

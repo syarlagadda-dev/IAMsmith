@@ -642,6 +642,46 @@ def test_the_agentcore_process_answers_in_the_background_one_at_a_time():
     assert got == [{"text": "hi"}]
 
 
+def test_nothing_is_made_before_the_first_message(cat, world, monkeypatch):
+    """AgentCore starts every session from one snapshot, taken right after `main` began. The first
+    review on the real AWS ran with keys from before it."""
+    made, start = [], load_note(world.ddb, cat, "history")["at"]
+
+    def connect(_cat):
+        made.append(1)
+        return RuleModel(), world.client("agent", "logs"), world.collect
+
+    class Server:
+        def __init__(self, answer, _address):
+            self.answer = answer
+
+        def serve_forever(self):
+            assert made == []
+            for text in ("What is wrong?", "Please propose a fix"):
+                self.answer({"text": text, "since": start, "pulls": []})
+
+    monkeypatch.setattr(runtime, "_connect", connect)
+    monkeypatch.setattr(runtime, "server", Server)
+    runtime.main()
+    found = world.logs.filter_log_events(logGroupName="/iamsmith/agent", startTime=start)["events"]
+    assert len(made) == 2 and len({e["logStreamName"] for e in found}) == 2
+    assert [json.loads(e["message"])["event"] for e in found].count("end") == 2
+
+
+def test_a_deny_on_the_full_name_of_a_lambda_counts(cat, world):
+    """What stopped the first review on the real AWS: the deny spared only the short name."""
+    policy = policies.agent(policies.Arns(cat, ACCOUNT, REGION))
+    assert world.collect({"ask": "findings"})
+    policy["Statement"][-1]["NotResource"] = [
+        arn for arn in policy["Statement"][-1]["NotResource"] if not arn.endswith(":$LATEST")
+    ]
+    world.iam.put_role_policy(
+        RoleName=cat.role("agent"), PolicyName="agent", PolicyDocument=json.dumps(policy)
+    )
+    with pytest.raises(PermissionError):
+        world.collect({"ask": "findings"})
+
+
 class Limits:
     """What Lambda tells a function about the time it has."""
 

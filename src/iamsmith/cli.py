@@ -157,6 +157,11 @@ def cmd_verify_live(_args, cat: Catalog) -> int:
             (policies.ASK_MODEL, a.models("default"), {policies.WHICH_MODEL: model})
             for model in (cat.model, cat.model + "-other")
         ]
+        + [
+            ("lambda:InvokeFunction", a.function(name) + version, {})
+            for name in ("collector", "reset", *cat.readers)
+            for version in ("", ":$LATEST")
+        ]
     )
     mismatches = 0
     for name, (identity, limit) in roles.items():

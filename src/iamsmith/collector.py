@@ -75,6 +75,17 @@ class Activity:
         self.denied = {a: Counter() for a in cat.accesses}
         self.made_up = {a: Counter() for a in cat.accesses}  # how many of those a reset invented
         self.why = {a: Counter() for a in cat.accesses}
+        self.most_denied = Counter()  # in any 24 hours, so it does not depend on the time of day
+
+
+def most_in_a_day(times: list[int]) -> int:
+    """How many of these happened within 24 hours of each other, at most."""
+    times, first, most = sorted(times), 0, 0
+    for last, at in enumerate(times):
+        while at - times[first] >= DAY:
+            first += 1
+        most = max(most, last - first + 1)
+    return most
 
 
 def round_lines(logs, cat: Catalog, start: int, now: int, table: str) -> Iterator[dict]:
@@ -119,6 +130,7 @@ def count(logs, ddb, cat: Catalog, now: int) -> tuple[int, Activity]:
     def lines_of(table: str) -> list[dict]:
         return list(round_lines(logs, cat, start, now, table))
 
+    recent = now - SETTINGS["recent_days"] * DAY
     read = together(*(partial(lines_of, table) for table in cat.tables))
     for table, lines in zip(cat.tables, read, strict=True):
         for line in lines:
@@ -127,6 +139,10 @@ def count(logs, ddb, cat: Catalog, now: int) -> tuple[int, Activity]:
             found.made_up[name][day] += line["made_up"]
             if line["outcome"] == "denied":
                 found.why[name][line["why"]] += 1
+        for reader in cat.readers:
+            refused = [n["at"] for n in lines if n["reader"] == reader and n["outcome"] == "denied"]
+            most = most_in_a_day([at for at in refused if at > recent])
+            found.most_denied[f"{reader}/{table}"] = most
     return start, found
 
 
@@ -140,7 +156,7 @@ def findings(cat: Catalog, live: Access, seen: Activity, today: str) -> list[dic
         reader, table = name.split("/")
         worked, denied, confirmed = seen.worked[name], seen.denied[name], live.confirmed.get(name)
         recent = range(SETTINGS["recent_days"])
-        most_denied = max(denied[day] for day in recent)
+        most_denied = max(seen.most_denied[name], *(denied[day] for day in recent))
         before = [worked[day] for day in range(1, SETTINGS["window_days"] + 1)]
         average = sum(before) / len(before)
         used = [day for day, times in worked.items() if times]

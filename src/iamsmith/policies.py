@@ -156,8 +156,11 @@ def agent(a: Arns) -> dict:
     It can read no table, no permission and nobody else's log. What it proposes is a line in its own
     log. It can change nothing, and it cannot read the key that opens pull requests.
     """
+    # AWS knows a Lambda without versions as "name" and as "name:$LATEST". The deny below has to
+    # spare both, or it stops the call.
+    collector = a.function("collector")
     allows = [
-        _allow("AskCollector", ["lambda:InvokeFunction"], [a.function("collector")]),
+        _allow("AskCollector", ["lambda:InvokeFunction"], [collector, f"{collector}:$LATEST"]),
         _allow("AskModel", [ASK_MODEL], [a.models()], StringEquals={WHICH_MODEL: a.cat.model}),
         _allow("Remember", ["logs:FilterLogEvents", *LOG_WRITE], [a.logs("agent")]),
         _allow("WriteCrashLog", [*LOG_WRITE, "logs:DescribeLogStreams"], a.crash_logs()),

@@ -8,7 +8,8 @@
         "lambda:InvokeFunction"
       ],
       "Resource": [
-        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector"
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector:$LATEST"
       ]
     },
     {
@@ -58,6 +59,7 @@
       "NotResource": [
         "arn:aws:bedrock-mantle:${region}:${account_id}:project/*",
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector",
+        "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector:$LATEST",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/iamsmith_agent-*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-agent:*",
         "arn:aws:logs:${region}:${account_id}:log-group:/iamsmith/agent:*"

@@ -275,7 +275,9 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
 
     agent_spec = z3.Or(
         z3.And(_is(ACTION, "bedrock-mantle:createinference"), one_model),
-        z3.And(_is(ACTION, "lambda:invokefunction"), functions("collector")),
+        z3.And(  # the same Lambda under both of its names
+            _is(ACTION, "lambda:invokefunction"), functions("collector", "collector:$LATEST")
+        ),
         z3.And(_is(ACTION, "logs:filterlogevents"), _logs(own_log)),
         _writes_log(own_log),
         z3.And(
