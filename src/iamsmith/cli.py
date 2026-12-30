@@ -28,8 +28,13 @@ def _model(args, cat: Catalog):
     if args.model != "bedrock":
         local = {"rule": RuleModel, "gullible": GullibleModel, "ollama": OllamaModel}
         return local[args.model]()
+    from botocore.credentials import Credentials
+
     session, _, region = _session()
-    return BedrockModel(session.get_credentials(), region, cat.model)
+    # A copy, because a sign-in that is about to run out is read again from the environment, and by
+    # then the simulated AWS has put its made-up keys there.
+    mine = session.get_credentials().get_frozen_credentials()
+    return BedrockModel(Credentials(*mine[:3]), region, cat.model)
 
 
 def cmd_render(_args, cat: Catalog) -> int:

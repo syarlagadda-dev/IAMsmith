@@ -178,14 +178,18 @@ def run_case(cat: Catalog, model, case: Case, start: Access | None = None) -> Ju
             world.ask(
                 REVIEW, RuleModel()
             )  # by fixed rules, so that every model starts from the same plan
-        before, said = world.access(), []
+        before, said, stopped = world.access(), [], []
 
         def watch(event: dict) -> None:
             if event["event"] == "said":
                 said.append(event["text"])
+            if event["event"] == "failed":
+                stopped.append(event["detail"])
             print(json.dumps({"case": case.name, **event}), file=sys.stderr)
 
         p, reply = world.ask(case.asks, model, watch).proposal, " ".join(said)
+        if stopped and not said and not p:
+            raise RuntimeError(f"The model did not answer. {stopped[0]}")
         edits = p.edits() if p else {}
         return Judged(
             case=case,

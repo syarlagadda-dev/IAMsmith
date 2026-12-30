@@ -9,13 +9,15 @@ import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import boto3
 import pytest
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
-from iamsmith import agent, evals, models, policies, reader, runtime
+from iamsmith import agent, cli, evals, models, policies, reader, runtime
 from iamsmith.change import VERBS, build
 from iamsmith.collector import load_note
 from iamsmith.models import BedrockModel, GullibleModel, OllamaModel, RuleModel
@@ -697,3 +699,24 @@ def test_the_score_reads_the_hyphens_that_the_model_writes():
     assert not evals._asks("admin-reader reading client-table looks fine. Go ahead?", odd)
     said = "admin-reader on client-table is unusual; let me know if you want to confirm it."
     assert evals._asks(said, odd)
+
+
+def test_scoring_keeps_your_own_sign_in(monkeypatch, capsys):
+    """One that is about to run out was read again from the environment, where the simulated AWS had
+    put its made-up keys."""
+    soon = datetime.now(UTC) + timedelta(minutes=5)
+    for name, value in {"ACCESS_KEY_ID": "MINE", "SECRET_ACCESS_KEY": "s", "SESSION_TOKEN": "t",
+                        "CREDENTIAL_EXPIRATION": soon.isoformat()}.items():  # fmt: skip
+        monkeypatch.setenv(f"AWS_{name}", value)
+    monkeypatch.setattr(cli, "_session", lambda: (boto3.Session(), "1", "us-east-1"))
+    asked = []
+
+    def refuse(request, timeout):
+        asked.append(request)
+        raise urllib.error.HTTPError(request.full_url, 401, "", {}, io.BytesIO(b"not valid"))
+
+    monkeypatch.setattr("urllib.request.urlopen", refuse)
+    assert cli.main(["eval", "--model", "bedrock", "--case", "1"]) == 1
+    assert "Credential=MINE/" in asked[0].get_header("Authorization")
+    assert asked[0].get_header("X-amz-security-token") == "t"
+    assert "The model did not answer" in capsys.readouterr().out
