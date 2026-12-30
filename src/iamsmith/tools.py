@@ -90,6 +90,11 @@ WORDS_ONLY = (
     "it, including what they just said. If you only answered a question, or what they want is in "
     "place already, give your answer again."
 )
+DECIDED = (
+    REMINDER + "The person just decided about {names}, and nothing is noted yet. Call "
+    "propose_change now. Put it under confirm if they said it is fine, or under deny if they want "
+    "it gone. Repeat everything from the last plan that they still want, if there is one."
+)
 LEFT_OPEN = (
     REMINDER + 'Your last plan does not deal with {left}. The person said: "{asked}" If your '
     "answer or their words call for more than the plan holds, call propose_change now with one "
@@ -192,14 +197,16 @@ class Toolbox:
         except ToolError as error:
             return {"error": str(error)}
 
-    def _decided(self) -> bool:
-        """Did the person just say of one thing that stands out whether it is fine?"""
-        if not (SAYS_FINE.search(self.asked) or SAYS_GONE.search(self.asked)):
-            return False
-        return any(
-            f["kind"] in QUESTIONS and f["function"] in self.asked and f["table"] in self.asked
+    def _decided(self) -> list[str]:
+        """What stands out, and the person just said of it whether it is fine."""
+        told = re.sub(r"[^.!?\n]*\?", "", self.asked)  # asking whether it is fine decides nothing
+        if not (SAYS_FINE.search(told) or SAYS_GONE.search(told)):
+            return []
+        return [
+            f"{f['function']}/{f['table']}"
             for f in self._case()["findings"]
-        )
+            if f["kind"] in QUESTIONS and f["function"] in told and f["table"] in told
+        ]
 
     def loose_end(self, said: str) -> str | None:
         """What to tell a model that is about to stop having only talked about a plan."""
@@ -208,7 +215,7 @@ class Toolbox:
             if WORDS_ONLY in self.reminded or not (decided or MEANS_CHANGE.search(said)):
                 return None
             self.reminded.add(WORDS_ONLY)
-            return WORDS_ONLY
+            return DECIDED.format(names=", ".join(decided)) if decided else WORDS_ONLY
         leaves = self._leaves(self.proposal, self.fine)
         answered = SAYS_FINE.search(self.asked) or SAYS_GONE.search(self.asked)
         left = leaves["still_wrong"] + (leaves["stands_out_too"] if answered else [])
@@ -246,7 +253,7 @@ class Toolbox:
             return f"This plan overrules the table's owner, who denies {_and(self.proposal.lifts)}."
         if self.in_place_already and not self.proposal:
             return "There is nothing left to build. The access is like that already."
-        if not CLAIMS.search(said):
+        if not CLAIMS.search(said) and (self.proposal or not self._decided()):
             return None
         if not self.proposal:
             return "Nothing was saved or changed with this answer. No plan was written."

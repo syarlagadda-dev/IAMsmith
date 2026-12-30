@@ -216,8 +216,13 @@ def test_the_person_always_hears_that_a_plan_overrules_an_owner(world):
 
 def test_a_model_that_forgets_what_was_just_decided_is_reminded(world):
     model = Script(says="Everything else is fine.")
-    ask(world, "admin-reader reading client-table is fine.", model)
-    assert "You have not written a plan" in str(model.seen[-1])
+    _, events = ask(world, "admin-reader reading client-table is fine.", model)
+    assert "just decided about admin-reader/client-table" in str(model.seen[-1])
+    [note] = [e["text"] for e in events if e["event"] == "note"]
+    assert note.startswith("Nothing was saved")  # it still wrote no plan
+    model = Script(says="Yes, it looks harmless.")
+    _, events = ask(world, "Is admin-reader reading client-table fine?", model)
+    assert "just decided" not in str(model.seen) and "note" not in str(events)
     model = Script(says="It has no permission.")
     ask(world, "Why can't dev-reader read dev-table? Is that fine?", model)
     assert "You have not written a plan" not in str(model.seen[-1])
