@@ -774,3 +774,23 @@ def test_a_long_chat_does_not_make_the_requests_grow_without_end(world):
         world.ask(f"{wish} {'word ' * 390}", Weighed())
     assert max(sizes[25:]) <= max(sizes[12:20]) * 1.05  # it stopped growing
     assert max(sizes) < 60_000  # about 15,000 tokens
+
+
+def test_a_model_that_writes_the_old_plan_again_is_told(world):
+    """A real model did, after "leave dev-reader alone" and after "Redo plan 1."."""
+
+    def told_next(asked, **lists):
+        model = Script(("propose_change", {**FIXES, **lists, "repository": HERE}))
+        world.ask(asked, model)
+        blocks = [b for m in model.seen[-1] for b in m["content"]]
+        result = next(b["toolResult"] for b in blocks if "toolResult" in b)
+        return json.loads(result["content"][0]["text"]).get("next", "")
+
+    less = {"allow": ["admin-reader/dev-table"]}
+    assert "had seen" not in told_next(REVIEW)
+    assert "This is plan 1, which the person had seen" in told_next("Leave dev-reader alone.")
+    assert "had seen" not in told_next("Leave dev-reader alone.", **less)
+    again = told_next("Redo plan 1.", **less)
+    assert "This is plan 2" in again and f"They named plan 1, which is {json.dumps(FIXES)}" in again
+    assert "had seen" not in told_next("Redo plan 1.")
+    assert "had seen" not in told_next(REVIEW)

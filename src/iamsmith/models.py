@@ -68,6 +68,8 @@ class BedrockModel:
             use = answer.get("usage", {})
             read, wrote = use.get("prompt_tokens", 0), use.get("completion_tokens", 0)
             self.calls.append((time.monotonic(), read, wrote))
+            if not answer.get("choices"):
+                raise RuntimeError(f"Bedrock sent no answer: {json.dumps(answer)[:300]}")
             choice = answer["choices"][0]
             if choice.get("finish_reason") != "length":
                 break

@@ -110,6 +110,11 @@ NOTHING_WRONG = (
     "are attempts that are refused because the owner wants that, so they need no plan."
 )
 SENT_ALREADY = "This plan is on the page already. Do not send it again. Give your answer now."
+SEEN_ALREADY = (
+    "This is plan {number}, which the person had seen when they wrote that. If their words ask for "
+    "something else, call propose_change again with it. If not, say that the plan stays as it is."
+)
+THEY_NAMED = "They named plan {number}, which is {edits}."
 ONLY_FINE = (
     "This changes nothing, so it needs no plan and no pull request. Nothing was noted. If you "
     "judge it to be harmless, just say so in your answer, in a few words and as your own judgement."
@@ -169,6 +174,7 @@ class Toolbox:
         self.in_place_already = False  # it tried to propose what is there already
         self.fine: list[str] = []  # what the agent judges to be harmless, next to that one
         self.asked = ""  # what the person just wrote, to remind the model of it
+        self.seen = 0  # how many plans there were then
         self.reminded: set[str] = set()  # what it was told already, once each per message
         self.case: dict | None = None  # the case file, once it was fetched for this message
 
@@ -404,6 +410,15 @@ class Toolbox:
             why = str(reason)[:1000]
             self.emit({"event": "proposed", "before": before, **written, "reason": why})
         advice = [] if news else [SENT_ALREADY]
+        # A real model wrote the last plan again, although the person had asked for a change.
+        if news and number <= self.seen and self.asked != REVIEW:
+            called = [int(n) for n in re.findall(r"\bplan (\d+)", self.asked, re.IGNORECASE)]
+            advice += [] if number in called else [SEEN_ALREADY.format(number=number)]
+            advice += [
+                THEY_NAMED.format(number=n, edits=json.dumps(self.plans[n - 1][0].edits()))
+                for n in called
+                if n != number and 0 < n <= self.seen
+            ]
         advice += [OVERRULES] if leaves["overrules_the_owner"] else []
         advice += [UNFINISHED] if leaves["still_wrong"] else []
         advice += [ASK] if leaves["stands_out_too"] else []

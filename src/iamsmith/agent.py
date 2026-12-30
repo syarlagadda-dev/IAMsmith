@@ -140,7 +140,7 @@ def turn(
 ) -> str:  # fmt: skip
     """Answer one message, calling tools until the model has nothing more to do."""
     emit, offered = tools.emit, specs(tools.cat)
-    tools.asked = text
+    tools.asked, tools.seen = text, len(tools.plans)
     emit({"event": "asked", "text": text})
     messages = [*remember(memory), {"role": "user", "content": [{"text": text}]}]
     reminders, end = 0, time.monotonic() + MAX_MINUTES * 60
