@@ -23,7 +23,8 @@ MAX_STEPS = 20  # model calls per message, so a confused model cannot run up a b
 MIN_SECONDS = 360  # the longest one step can take, so it is not started with less time than this
 MAX_MEMORY = 20  # earlier messages it is shown
 WAIT = 20  # seconds between tries when Bedrock's limit of tokens per minute is reached
-MAX_WAITS = 24  # per message, so 8 minutes. The page follows for 15
+MAX_WAITS = 6  # for one answer. After 2 minutes, a limit per minute has had time to refill twice
+MAX_MINUTES = 10  # for one message, waits included. The page follows it for 15
 SYSTEM = """You are IAMsmith, a security agent. You look after which tables a few AWS Lambdas can
 read.
 
@@ -139,20 +140,17 @@ def turn(
     tools.asked = text
     emit({"event": "asked", "text": text})
     messages = [*remember(memory), {"role": "user", "content": [{"text": text}]}]
-    reminders, waits = 0, iter(range(MAX_WAITS))
+    reminders, end = 0, time.monotonic() + MAX_MINUTES * 60
     for _ in range(MAX_STEPS):
         if seconds_left() < MIN_SECONDS:
             break
-        while True:
+        for wait in range(MAX_WAITS + 1):
             try:
                 content = model.reply(SYSTEM, messages, offered)
                 break
             except Throttled as limit:
-                if (
-                    limit.per_day
-                    or seconds_left() < MIN_SECONDS + WAIT
-                    or next(waits, None) is None
-                ):
+                late = time.monotonic() > end or seconds_left() < MIN_SECONDS + WAIT
+                if limit.per_day or late or wait == MAX_WAITS:
                     raise
                 emit({"event": "waiting"})
                 time.sleep(WAIT)

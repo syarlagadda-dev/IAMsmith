@@ -517,7 +517,7 @@ def test_it_waits_when_bedrock_has_no_tokens_left(world, monkeypatch):
     assert waited == [agent.WAIT] * 2
     kinds, said, _, waited = full_bedrock(world, monkeypatch, busy, 99)
     assert len(waited) == agent.MAX_WAITS and kinds[-2:] == ["failed", "end"]
-    assert "in a few minutes" in said["detail"] and "Exception" not in said["detail"]
+    assert "only AWS can raise it" in said["detail"] and "Exception" not in said["detail"]
     day = "Too many tokens per day, please wait before trying again."
     kinds, said, _, waited = full_bedrock(world, monkeypatch, day, 99)
     assert kinds == ["asked", "failed", "end"] and "tomorrow" in said["detail"] and not waited

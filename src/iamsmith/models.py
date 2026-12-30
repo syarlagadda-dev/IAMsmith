@@ -20,10 +20,13 @@ class Throttled(Exception):
 
     def __init__(self, per_day: bool):
         self.per_day = per_day
-        long = "for today" if per_day else "per minute"
         super().__init__(
-            f"Amazon Bedrock allows this account only so many tokens {long}, and they are used up. "
-            f"Nothing was changed. Ask again {'tomorrow' if per_day else 'in a few minutes'}."
+            "Amazon Bedrock's limit of tokens per day is used up on this account. Nothing was "
+            "changed. Ask again tomorrow."
+            if per_day
+            else "Amazon Bedrock had no tokens left for this account, also after waiting. Nothing "
+            "was changed. If this happens every time, the account's limit of tokens per minute for "
+            "this model is 0 or too low, and only AWS can raise it. Otherwise ask again shortly."
         )
 
 
