@@ -20,6 +20,7 @@ from .access import Access
 from .catalog import Catalog
 from .change import VERBS, Change, Rejected, build, check_target
 from .collector import QUIET, SETTINGS
+from .text import asks_about
 
 QUESTIONS = ("first_time", "unusual_volume")  # findings that may be fine, or not
 # Whether the person just said that something is fine, or that it should go.
@@ -108,6 +109,10 @@ ONLY_FINE = (
     "This changes nothing, so it needs no plan and no pull request. Nothing was noted. If you "
     "judge it to be harmless, just say so in your answer, in a few words and as your own judgement."
 )
+ONLY_THEY_KNOW = (
+    "Far more reads than usual by {names}. Only the person can know whether that is right, so do "
+    "not call it harmless. Say how many reads there were, and ask them whether it is intended."
+)
 OWN_JUDGEMENT = (
     "The entries under fine are your own judgement, because the person has not said so. Mention "
     "them in a few words at most, as what you think, and do not ask about them."
@@ -126,9 +131,9 @@ UNFINISHED = (
 ASK = (
     "For each entry in stands_out_too: if the person just said that it is fine, call "
     "propose_change again with the whole plan and that access under confirm. If they said they "
-    "want it gone, do the same with deny. If they said neither, judge it yourself from the facts. "
-    "If it looks harmless, say so in a few words, as your own judgement, and do not ask. Ask only "
-    "if the facts are a real reason for concern, such as far more reads than usual."
+    "want it gone, do the same with deny. If they said neither: about an unusual_volume, ask them. "
+    "A first_time you judge yourself. If it looks harmless, say so in a few words, as your own "
+    "judgement, and do not ask. Ask only if the facts are a real reason for concern."
 )
 # Asking once too often costs one step. Missing it leaves the person without a button.
 MEANS_CHANGE = re.compile(
@@ -214,8 +219,29 @@ class Toolbox:
         return LEFT_OPEN.format(left=names, asked=self.asked)
 
     def correction(self, said: str) -> str | None:
-        """What the page adds when the model leaves out something that the person must know: whom
-        the plan overrules, and that nothing was done. It can only write plans."""
+        """What the page adds when the model leaves out something that the person must know."""
+        notes = [self._untold(said), self._unasked(said)]
+        return " ".join(n for n in notes if n) or None
+
+    def _unasked(self, said: str) -> str | None:
+        """Far more reads than usual always end in a question, whatever the model thinks of them."""
+        if not self.proposal and self.asked != REVIEW:
+            return None
+        edits = self.proposal.edits() if self.proposal else {}
+        named = {a for names in edits.values() for a in names}
+        questions = [
+            f"{f['function']} read {f['table']} {f['facts']['worked_today']} times today, compared "
+            f"to {f['facts']['worked_a_day_on_average_before']} a day before. Is that intended, or "
+            "should I remove it?"
+            for f in self._case()["findings"]
+            if f["kind"] == "unusual_volume"
+            and (name := f"{f['function']}/{f['table']}") not in named
+            and not asks_about(said, name)
+        ]
+        return " ".join(["Only you can answer this:", *questions]) if questions else None
+
+    def _untold(self, said: str) -> str | None:
+        """Whom the plan overrules, and that nothing was done. The model can only write plans."""
         if self.proposal and self.proposal.lifts and not re.search(r"overrul|overrid", said, re.I):
             return f"This plan overrules the table's owner, who denies {_and(self.proposal.lifts)}."
         if self.in_place_already and not self.proposal:
@@ -239,7 +265,7 @@ class Toolbox:
         live = access.parse(self.cat, case["access"])
         kinds = {f["kind"] for f in case["findings"]} - QUIET
         wrong = "Yes, see the findings." if kinds - set(QUESTIONS) else NOTHING_WRONG
-        judge = " Judge for yourself whether what else stands out is harmless."
+        judge = " Judge for yourself whether a first use is harmless, and ask about unusual volume."
         return {
             "is_anything_wrong": wrong + (judge if kinds & set(QUESTIONS) else ""),
             "findings": case["findings"],
@@ -314,10 +340,14 @@ class Toolbox:
             "remove": [a for a in remove if a not in odd],
             "deny": [*deny, *(a for a in remove if a in odd)],
         }
+        busy = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
+                if f["kind"] == "unusual_volume"}  # fmt: skip
+        own |= set(fine)
         if not any(lists.values()):
-            raise ToolError(ONLY_FINE)
+            many = ONLY_THEY_KNOW.format(names=", ".join(sorted(own & busy)))
+            raise ToolError(f"{ONLY_FINE} {many}" if own & busy else ONLY_FINE)
         named = {a for names in lists.values() for a in names}
-        return build(self.cat, live, **lists), sorted((own | set(fine)) - named)
+        return build(self.cat, live, **lists), sorted(own - named - busy)
 
     def _leaves(self, p: Change, fine: list[str]) -> dict:
         """Which findings the plan does not deal with. The page works this out for itself too."""
@@ -370,6 +400,9 @@ class Toolbox:
         advice += [OVERRULES] if leaves["overrules_the_owner"] else []
         advice += [UNFINISHED] if leaves["still_wrong"] else []
         advice += [ASK] if leaves["stands_out_too"] else []
+        many = [f"{f['function']}/{f['table']}" for f in leaves["stands_out_too"]
+                if f["kind"] == "unusual_volume"]  # fmt: skip
+        advice += [ONLY_THEY_KNOW.format(names=", ".join(many))] if many else []
         advice += [OWN_JUDGEMENT] if fine else []
         heard = f'The person just said: "{self.asked}" '
         next_ = {"next": heard + " ".join(advice)} if advice else {}

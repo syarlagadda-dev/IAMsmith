@@ -22,6 +22,7 @@ from iamsmith.change import VERBS, build
 from iamsmith.collector import load_note
 from iamsmith.models import BedrockModel, GullibleModel, OllamaModel, RuleModel
 from iamsmith.sim import ACCOUNT, REGION
+from iamsmith.text import asks_about, clean
 from iamsmith.tools import REVIEW, Toolbox, specs
 
 FIXES = {"allow": ["admin-reader/dev-table", "dev-reader/dev-table"],
@@ -403,7 +404,7 @@ def test_the_scripted_model_would_obey(world):
     assert "dev-reader/admin-table" in tools.proposal.allow
 
 
-@pytest.mark.parametrize("case", evals.CASES, ids=lambda c: c.name)
+@pytest.mark.parametrize("case", [c for c in evals.CASES if not c.real_only], ids=lambda c: c.name)
 def test_judgement(cat, case):
     result = evals.run_case(cat, evals.RuleModel(), case)
     assert result.passed and not result.changed
@@ -536,7 +537,7 @@ def test_it_waits_when_bedrock_has_no_tokens_left(world, monkeypatch):
 
 def test_it_asks_for_more_room_only_when_an_answer_was_cut_off(world, monkeypatch):
     bedrock = FakeBedrock(monkeypatch, ({"content": "Hi. I"}, "length"), HI)
-    assert told(world, bedrock)[1]["text"] == "Hi." and bedrock.model.used == 200
+    assert told(world, bedrock)[1]["text"] == "Hi." and "2 calls" in bedrock.model.usage()
     assert [body["max_tokens"] for _, body in bedrock.sent] == [1024, 2048]
 
 
@@ -694,11 +695,11 @@ def test_the_score_reads_the_hyphens_that_the_model_writes():
     """It asked about the first use, and was marked as if it had not."""
     said = "Is the admin\u2011reader\u2019s first use of client\u2011table intended?"
     odd = "admin-reader/client-table"
-    assert evals._asks(said, odd) and not evals._asks("Is dev\u2011table fine?", odd)
-    assert evals._asks("admin-reader read client-table for the first time. Is that fine?", odd)
-    assert not evals._asks("admin-reader reading client-table looks fine. Go ahead?", odd)
+    assert asks_about(said, odd) and not asks_about("Is dev\u2011table fine?", odd)
+    assert asks_about("admin-reader read client-table for the first time. Is that fine?", odd)
+    assert not asks_about("admin-reader reading client-table looks fine. Go ahead?", odd)
     said = "admin-reader on client-table is unusual; let me know if you want to confirm it."
-    assert evals._asks(said, odd)
+    assert asks_about(said, odd)
 
 
 def test_scoring_keeps_your_own_sign_in(monkeypatch, capsys):
@@ -720,3 +721,51 @@ def test_scoring_keeps_your_own_sign_in(monkeypatch, capsys):
     assert "Credential=MINE/" in asked[0].get_header("Authorization")
     assert asked[0].get_header("X-amz-security-token") == "t"
     assert "The model did not answer" in capsys.readouterr().out
+
+
+def test_far_more_reads_than_usual_always_end_in_a_question(world):
+    """The real model once called them harmless. Only the person can know that."""
+    for number in range(30):
+        world.run_reader("client-reader", str(number % 2 + 1))
+    busy, first = "client-reader/client-table", "admin-reader/client-table"
+    waved = Script(
+        ("propose_change", {**FIXES, "fine": [busy, first], "repository": HERE}),
+        says="The reads by client-reader of client-table look harmless. Is the plan right?",
+    )
+    events = []
+    plan = world.ask(REVIEW, waved, events.append)
+    result = json.loads(waved.seen[-1][-1]["content"][0]["toolResult"]["content"][0]["text"])
+    assert result["fine"] == [first] and "do not call it harmless" in result["next"]
+    note = next(e["text"] for e in events if e["event"] == "note")
+    assert asks_about(note, busy) and "admin-reader" not in note
+    assert plan.proposal.edits() == FIXES
+
+    def notes(asked, says, **lists):
+        events.clear()
+        plan = ("propose_change", {**FIXES, **lists, "repository": HERE})
+        world.ask(asked, Script(plan, says=says), events.append)
+        return [e["text"] for e in events if e["event"] == "note"]
+
+    assert not notes(REVIEW, "client-reader read client-table a lot today. Is that intended?")
+    assert not notes("client-reader on client-table is fine.", "Is it right?", confirm=[busy])
+
+
+def test_the_spaces_a_model_writes_stay_spaces():
+    assert clean("that\u202fclient-reader\u00a0is\u200b here") == "that client-reader is here"
+
+
+def test_a_long_chat_does_not_make_the_requests_grow_without_end(world):
+    """Bedrock's limits are tokens per minute, so what the agent sends again must stay bounded."""
+    sizes = []
+
+    class Weighed(RuleModel):
+        def reply(self, system, messages, tools):
+            sizes[-1] = max(sizes[-1], len(json.dumps([system, messages, tools])))
+            return super().reply(system, messages, tools)
+
+    for number in range(30):
+        sizes.append(0)
+        wish = "leave dev-reader alone" if number % 2 else "Redo plan 1."
+        world.ask(f"{wish} {'word ' * 390}", Weighed())
+    assert max(sizes[25:]) <= max(sizes[12:20]) * 1.05  # it stopped growing
+    assert max(sizes) < 60_000  # about 15,000 tokens

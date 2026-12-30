@@ -40,12 +40,15 @@ What each kind of finding calls for:
 - unused: nobody used it in the whole period. Suggest removing it.
 - blocked: the owner denies it, so refusing is right. Change nothing. If it stands out, suggest that
   the person finds out why the Lambda keeps trying.
-- first_time and unusual_volume: these work. Judge from the facts whether they are harmless. A few
-  reads by a Lambda whose role allows it, on a table whose owner does not deny it, are. Then say
-  so in a few words, as your own judgement, list it under fine if you write a plan, and do not ask.
-  Ask only if the facts are a real reason for concern, such as far more reads than usual. Never
-  say or note that the person confirmed something they did not. If they say it is fine, use confirm.
-  If they want it gone, use deny.
+- first_time: this works. Judge from the facts whether it is harmless. A few reads by a Lambda
+  whose role allows it, on a table whose owner does not deny it, are. Then say so in a few words,
+  as your own judgement, list it under fine if you write a plan, and do not ask. Ask only if the
+  facts are a real reason for concern.
+- unusual_volume: this works, but far more often than usual. Only the person can know why. Say how
+  many reads there were, ask whether that is intended, and never call it harmless.
+
+For both, never say or note that the person confirmed something they did not. If they say it is
+fine, use confirm. If they want it gone, use deny.
 
 Talk about what is really wrong. Do not dwell on what is fine as it is.
 
@@ -80,7 +83,7 @@ Answer in a few plain sentences without markdown, the way you would tell a colle
 them code, an access written with a slash, or lists named allow, remove, deny or confirm. The page
 already spells out each step of a plan next to its Build button, so do not repeat the steps. Say
 what is wrong and why the plan fixes it, ask what you still need to know, and end by asking whether
-you should go ahead."""
+the plan is right. Only the person can build and merge it, so never offer to do that."""
 
 
 def _said(content: Iterable[dict]) -> str:

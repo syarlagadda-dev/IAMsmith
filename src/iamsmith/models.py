@@ -44,11 +44,13 @@ class BedrockModel:
     # ask for little. The longest answer in the tests took 542 tokens. More only if it was cut off.
     ROOM = (1024, 2048)
     SECONDS, TRIES = 60, 2  # for one answer
+    PRICE = 0.15, 0.60  # dollars for a million tokens read and written, us-east-1, December 2026
 
     def __init__(self, credentials, region: str, model: str):
         self.credentials, self.region, self.model = credentials, region, model
         self.url = f"https://bedrock-mantle.{region}.api.aws/v1/chat/completions"
-        self.used = 0  # tokens
+        self.calls: list[tuple[float, int, int]] = []  # when, tokens read, tokens written
+        self.refused = 0  # because of a limit
 
     def reply(self, system: str, messages: list[dict], tools: list[dict]) -> list[dict]:
         chat = [{"role": "system", "content": system}]
@@ -63,7 +65,9 @@ class BedrockModel:
         }
         for room in self.ROOM:
             answer = self._ask({**body, "max_tokens": room})
-            self.used += answer.get("usage", {}).get("total_tokens", 0)
+            use = answer.get("usage", {})
+            read, wrote = use.get("prompt_tokens", 0), use.get("completion_tokens", 0)
+            self.calls.append((time.monotonic(), read, wrote))
             choice = answer["choices"][0]
             if choice.get("finish_reason") != "length":
                 break
@@ -74,6 +78,21 @@ class BedrockModel:
             use = {"toolUseId": call["id"], "name": name, "input": _arguments(arguments)}
             blocks.append({"toolUse": use})
         return blocks
+
+    def usage(self) -> str:
+        """What it took, for comparing with the limits per minute."""
+        read, wrote = (sum(call[i] for call in self.calls) for i in (1, 2))
+        busiest = max(
+            (sum(r + w for t, r, w in self.calls if 0 <= t - start < 60)
+             for start, _, _ in self.calls), default=0,
+        )  # fmt: skip
+        dollars = (read * self.PRICE[0] + wrote * self.PRICE[1]) / 1_000_000
+        return (
+            f"{len(self.calls)} calls, {read:,} tokens read and {wrote:,} written, about "
+            f"${dollars:.3f}. Busiest minute: {busiest:,} tokens. Largest call: "
+            f"{max((r for _, r, _ in self.calls), default=0):,} read. Refused because of a limit: "
+            f"{self.refused}."
+        )
 
     @staticmethod
     def _translate(message: dict) -> list[dict]:
@@ -102,6 +121,7 @@ class BedrockModel:
             except urllib.error.HTTPError as error:
                 why = error.read().decode(errors="replace")
                 if error.code == 429:
+                    self.refused += 1
                     raise Throttled("per day" in why) from error
                 if error.code < 500 or not left:
                     raise RuntimeError(f"Bedrock answered {error.code}: {why[:300]}") from error

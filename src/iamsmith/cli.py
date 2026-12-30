@@ -76,7 +76,7 @@ def cmd_eval(args, cat: Catalog) -> int:
     model = _model(args, cat)
     print(report := evals.run(cat, model, args.model == "gullible", args.case))
     if args.model == "bedrock":
-        print(f"{model.used:,} tokens")
+        print(model.usage())
     return 1 if "YES" in report else 0
 
 

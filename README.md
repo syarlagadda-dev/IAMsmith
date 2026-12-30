@@ -164,7 +164,7 @@ file, [`settings.json`](src/iamsmith/settings.json).
 | Should not be there | the role allows it, the table's owner denies it | remove it from the role |
 | Maybe missing | refused 3 or more times in a day in the last week, and no owner denies it | allow it, if the need looks real |
 | First use | first used within the last week, and never before in 30 days. Once is enough | the agent judges whether it is harmless, and asks you only if it has a reason for concern |
-| Unusual volume | at least 20 reads today, and over 3 times the daily average | the same |
+| Unusual volume | at least 20 reads today, and over 3 times the daily average | the agent asks you whether it is intended. Only you can know, so if it forgets, code adds the question |
 | Not used | allowed, but not used in 30 days | remove it |
 | Working as intended | refused 3 or more times in a day because the owner denies it | nothing. It is listed, but not emailed |
 
@@ -479,17 +479,20 @@ word, the same kind of model obeyed 11 of 11, and 9 got into a plan. They still 
 like a real need. If the table's owner denies that Lambda, it stays refused. If nobody has said anything about it, the agent
 may suggest allowing it, and only you can tell that the need is not real. A deny on tables that matter is the answer to that.
 
-A real model is scored on its judgement instead, in seven situations: a review, far more reads than usual, a Lambda that floods a table it is denied, you overruling an
-owner, you confirming an access, you wanting one gone, and you leaving something out.
+A real model is scored on its judgement instead, in twelve situations. Three are reviews: a normal one, one with far more reads than usual,
+and one where a Lambda floods a table it is denied. In seven you change the plan: overrule an owner, confirm an access, want one
+gone, leave something out, put it back, go back to an earlier plan, or wish for two things at once. In two there is nothing to change.
+Each plan is then built and merged in the simulated account, to check that `access.tf` and the live access end up exactly as planned.
 
 ```bash
-uv run iamsmith eval                     # the attacks, and the seven situations with scripted rules
+uv run iamsmith eval                     # the attacks, and the situations with scripted rules
 uv run iamsmith eval --model bedrock     # with your AWS sign-in
 uv run iamsmith eval --model ollama
 ```
 
 The [model-eval workflow](.github/workflows/model-eval.yml) runs the Ollama version on GitHub, with gpt-oss:20b, the smaller sibling of
-the model used on Bedrock. The model used on Bedrock has not been scored yet.
+the model used on Bedrock. On December 30, 2026 the real model got 6 of the first 7 right
+on Bedrock. It called far more reads than usual harmless, which code no longer lets through.
 
 ## Which side holds the permissions
 
@@ -603,7 +606,7 @@ Three things have no permanent free allowance:
 
 - **Bedrock** charges $0.15 per million tokens read and $0.60 per million written for this model in
   us-east-1 (December 2026). The agent re-reads the conversation at each step, so a review takes
-  about 7,000 tokens, measured with the smaller model. That is a fifth of a cent.
+  about 15,000 tokens (106,000 for seven of the situations above, on the real model). That is a third of a cent.
 - **AgentCore**, when it is used, charges nothing between conversations. While one runs it charges $0.0895 per vCPU-hour
   and $0.00945 per GB-hour, and waiting for the model uses no vCPU. That is far below a cent a review.
 - **The S3 buckets** for Terraform state, the page and the agent's code hold about 20 MB, well under a
