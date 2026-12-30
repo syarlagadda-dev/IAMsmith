@@ -491,8 +491,9 @@ uv run iamsmith eval --model ollama
 ```
 
 The [model-eval workflow](.github/workflows/model-eval.yml) runs the Ollama version on GitHub, with gpt-oss:20b, the smaller sibling of
-the model used on Bedrock. On December 30, 2026 the real model got 6 of the first 7 right
-on Bedrock. It called far more reads than usual harmless, which code no longer lets through.
+the model used on Bedrock. The real model was scored on Bedrock on
+December 30, 2026, and what it got wrong led to small checks in code: a review must end with a whole plan, far more reads than usual
+must end in a question, and going back to a plan must give exactly that plan.
 
 ## Which side holds the permissions
 
@@ -606,7 +607,7 @@ Three things have no permanent free allowance:
 
 - **Bedrock** charges $0.15 per million tokens read and $0.60 per million written for this model in
   us-east-1 (December 2026). The agent re-reads the conversation at each step, so a review takes
-  about 15,000 tokens (106,000 for seven of the situations above, on the real model). That is a third of a cent.
+  about 18,000 tokens, measured with the real model. That is about a third of a cent.
 - **AgentCore**, when it is used, charges nothing between conversations. While one runs it charges $0.0895 per vCPU-hour
   and $0.00945 per GB-hour, and waiting for the model uses no vCPU. That is far below a cent a review.
 - **The S3 buckets** for Terraform state, the page and the agent's code hold about 20 MB, well under a

@@ -792,7 +792,7 @@ def test_a_model_that_writes_the_old_plan_again_is_told(world):
     assert "This is plan 1, which the person had seen" in same
     assert "about dev-reader, and this plan still has allow dev-reader/dev-table." in same
     assert "had seen" not in told_next("Leave dev-reader alone.", **less)
-    again = told_next("Redo plan 1.", **less)
+    again = told_next("I liked plan 1 better.", **less)
     assert "This is plan 2" in again and f"They named plan 1, which is {json.dumps(FIXES)}" in again
     assert "had seen" not in told_next("Redo plan 1.")
     assert "had seen" not in told_next(REVIEW)
@@ -807,3 +807,49 @@ def test_two_wishes_in_one_message_are_both_heard(world):
     first = "admin-reader reading client-table is fine."
     got = world.ask(f"{first} But admin-reader must not get the dev-table.", Script(plan)).proposal
     assert (got.confirm, got.allow) == ((odd,), tuple(less))
+
+
+def test_a_review_that_ends_without_a_whole_plan_is_sent_back(world):
+    """The real model once only described the fixes, and once left two of three out of the plan."""
+    model = Script(says="We should remove one, and add the others if they are needed.")
+    world.ask(REVIEW, model)
+    pushed = [m for m in model.seen[-1] if "must end with one written plan" in str(m)]
+    assert len(pushed) == 2 and "admin-reader/dev-table (missing" in str(pushed[0])
+
+    part, whole = (("propose_change", {**FIXES, **lists, "repository": HERE})
+                   for lists in ({"allow": []}, {}))  # fmt: skip
+    model = Script(part, says="Is the plan right?")
+    speak = model.reply
+
+    def reply(system, messages, tools):
+        if "must end with one written plan" in str(messages[-1]):
+            assert "client-reader/admin-table" not in str(messages[-1])
+            model.calls = [whole]
+        return speak(system, messages, tools)
+
+    model.reply = reply
+    assert world.ask(REVIEW, model).proposal.edits() == FIXES
+
+
+def test_going_back_to_a_plan_gives_exactly_that_plan(world):
+    whole, less = (("propose_change", {**FIXES, **lists, "repository": HERE})
+                   for lists in ({}, {"allow": ["admin-reader/dev-table"]}))  # fmt: skip
+    world.ask(REVIEW, Script(whole))
+    world.ask("Leave dev-reader alone.", Script(less))
+    for asked in ("Redo plan 1.", "Go back to plan 1"):
+        model = Script(less, whole)
+        tools = world.ask(asked, model)
+        assert (tools.number, tools.proposal.edits()) == (1, FIXES)
+        assert "exactly these lists" in str(model.seen[1])
+    assert world.ask("Redo plan 1, but without dev-reader.", Script(less)).number == 2
+
+
+def test_a_claimed_pull_request_and_a_needless_deny_are_pointed_out(world):
+    lists = {**FIXES, "allow": ["dev-reader/dev-table"], "deny": ["admin-reader/dev-table"]}
+    plan = ("propose_change", {**lists, "repository": HERE})
+    model = Script(plan, says="I\u2019ve just created a pull\u2011request for it.")
+    events = []
+    world.ask("I don't want admin-reader to get the dev-table.", model, events.append)
+    assert "has no access anyway" in str(model.seen[-1])
+    [note] = [e["text"] for e in events if e["event"] == "note"]
+    assert note == "There is no pull request yet. Building plan 1 opens one."

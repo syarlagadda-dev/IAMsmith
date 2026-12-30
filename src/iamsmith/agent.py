@@ -53,7 +53,8 @@ fine, use confirm. If they want it gone, use deny.
 Talk about what is really wrong. Do not dwell on what is fine as it is.
 
 Propose one change that fixes everything you found. If nothing is wrong, say so and propose nothing.
-A plan exists only once you have called propose_change. Never describe a change in words alone.
+A plan exists only once you have called propose_change. Never describe a change in words alone, and
+do not ask whether you should write it: write it first. Nothing happens until the person agrees.
 
 A plan becomes a pull request in one repository. Each finding names the repository that manages its
 Lambda and table, and list_findings says it for all of them. Work out which one your plan belongs in
@@ -83,7 +84,7 @@ Answer in a few plain sentences without markdown, the way you would tell a colle
 them code, an access written with a slash, or lists named allow, remove, deny or confirm. The page
 already spells out each step of a plan next to its Build button, so do not repeat the steps. Say
 what is wrong and why the plan fixes it, ask what you still need to know, and end by asking whether
-the plan is right. Only the person can build and merge it, so never offer to do that."""
+the plan is right. You cannot open a pull request, build or merge, so never say that you did."""
 
 
 def _said(content: Iterable[dict]) -> str:
