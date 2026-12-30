@@ -847,9 +847,22 @@ def test_going_back_to_a_plan_gives_exactly_that_plan(world):
 def test_a_claimed_pull_request_and_a_needless_deny_are_pointed_out(world):
     lists = {**FIXES, "allow": ["dev-reader/dev-table"], "deny": ["admin-reader/dev-table"]}
     plan = ("propose_change", {**lists, "repository": HERE})
-    model = Script(plan, says="I\u2019ve just created a pull\u2011request for it.")
+    model = Script(plan, plan, says="I\u2019ve just created a pull\u2011request for it.")
     events = []
     world.ask("I don't want admin-reader to get the dev-table.", model, events.append)
-    assert "has no access anyway" in str(model.seen[-1])
+    assert "has no access anyway" in str(model.seen[1])  # and it is accepted the second time
     [note] = [e["text"] for e in events if e["event"] == "note"]
     assert note == "There is no pull request yet. Building plan 1 opens one."
+
+
+def test_steps_that_nobody_spoke_about_stay_in_the_plan(world):
+    """The real model once wrote a plan with the new step only."""
+    world.ask(REVIEW, Script(("propose_change", {**FIXES, "repository": HERE})))
+    gone = {"deny": ["admin-reader/client-table"], "repository": HERE}
+    asked = "I don't know why admin-reader reads client-table. Remove it."
+    model = Script(("propose_change", gone), ("propose_change", {**FIXES, **gone}))
+    assert world.ask(asked, model).proposal.edits() == {**FIXES, "deny": gone["deny"]}
+    left_out = "leaves out allow dev-reader/dev-table, remove client-reader/admin-table"
+    assert left_out in str(model.seen[1])
+    only = Script(("propose_change", gone), ("propose_change", gone))
+    assert world.ask(f"{asked} Nothing else.", only).proposal.edits()["allow"] == []

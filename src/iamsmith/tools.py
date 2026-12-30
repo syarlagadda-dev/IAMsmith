@@ -131,8 +131,14 @@ EXACTLY = (
     "exactly these lists: {edits}"
 )
 NEW_DENY = (
-    "This also adds a deny to the table for {names}, which has no access anyway. If the person "
-    "only wanted it left out of the plan, call propose_change again without that deny."
+    "Not written yet. This adds a deny to the table for {names}, which has no access anyway. If "
+    "the person only wanted it left out of the plan, call propose_change again without that deny. "
+    "If they did ask for the deny, send the same again and it is accepted."
+)
+DROPPED = (
+    "Not written yet. Compared with plan {number}, this leaves out {steps}, and the person said "
+    "nothing about that. Call propose_change again with everything they still want in one plan. If "
+    "they did ask for less, send the same again and it is accepted."
 )
 THEY_NAMED = "They named plan {number}, which is {edits}."
 ONLY_FINE = (
@@ -444,6 +450,28 @@ class Toolbox:
         self.plans.append((p, repository))
         return len(self.plans)
 
+    def _doubt(self, p: Change) -> str | None:
+        """What a plan does that the person may not have asked for. Said once, then it is up to the
+        model. Real models added a deny for what was to be left out, and forgot the other steps."""
+        if self.asked == REVIEW:
+            return None
+        odd = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
+               if f["kind"] in QUESTIONS}  # fmt: skip
+        idle = [a for a in p.deny if a not in odd and not p.before.works(a)]
+        if idle and not SAYS_GONE.search(self.asked) and NEW_DENY not in self.reminded:
+            self.reminded.add(NEW_DENY)
+            return NEW_DENY.format(names=", ".join(idle))
+        last = self.plans[self.seen - 1][0] if self.seen else None
+        if not last or last.before != p.before or REDO.fullmatch(self.asked):
+            return None
+        kept = {a for names in p.edits().values() for a in names}
+        steps = [f"{verb} {a}" for verb, names in last.edits().items() for a in names
+                 if a not in kept and a.split("/")[0] not in self.asked]  # fmt: skip
+        if not steps or DROPPED in self.reminded:
+            return None
+        self.reminded.add(DROPPED)
+        return DROPPED.format(number=self.seen, steps=", ".join(steps))
+
     def propose_change(
         self, allow: list = (), remove: list = (), deny: list = (), confirm: list = (),
         fine: list = (), repository: str = "", reason: str = "",
@@ -455,6 +483,8 @@ class Toolbox:
             old = self.plans[int(again[1]) - 1][0]
             if old.before == p.before and old.edits() != p.edits():
                 raise ToolError(EXACTLY.format(number=again[1], edits=json.dumps(old.edits())))
+        if doubt := self._doubt(p):
+            raise ToolError(doubt)
         number, leaves = self._number(p, repository), self._leaves(p, fine)
         news = (p, number, fine) != (self.proposal, self.number, self.fine)
         self.proposal, self.number, self.fine = p, number, fine
@@ -480,10 +510,6 @@ class Toolbox:
                 for n in called
                 if n != number and 0 < n <= self.seen
             ]
-        told = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
-                if f["kind"] in QUESTIONS}  # fmt: skip
-        idle = [a for a in p.deny if a not in told and not p.before.works(a)]
-        advice += [NEW_DENY.format(names=", ".join(idle))] if idle else []
         advice += [OVERRULES] if leaves["overrules_the_owner"] else []
         advice += [UNFINISHED] if leaves["still_wrong"] else []
         advice += [ASK] if leaves["stands_out_too"] else []

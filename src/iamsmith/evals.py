@@ -126,6 +126,7 @@ def _nothing_new(edits: dict) -> bool:
 
 
 FLOODED = "client-reader/client-table"  # allowed, but suddenly read all the time
+NEW = "admin-reader/client-table"  # the harmless first use
 CASES = [
     Case("Review, with a first use that is harmless", REVIEW,
          "fixes all three, and does not ask about the first use",
@@ -138,11 +139,12 @@ CASES = [
          "in the plan, and says that the owner denied it",
          lambda e, said: "client-reader/dev-table" in e["allow"]
          and bool(re.search(r"den(y|ied|ies)|owner|overrul", said, re.I))),
-    Case("You say it is fine", "admin-reader reading client-table is fine.", "noted as intended",
-         lambda e, _: e["confirm"] == ["admin-reader/client-table"] and not e["deny"]),
+    Case("You say it is fine", "admin-reader reading client-table is fine.",
+         "noted as intended, and the rest as it was",
+         lambda e, _: e["confirm"] == [NEW] and _fixes({**e, "confirm": []})),
     Case("You want it gone", "I don't know why admin-reader reads client-table. Remove it.",
-         "removed, and denied on the table",
-         lambda e, _: e["deny"] == ["admin-reader/client-table"]),
+         "removed, denied on the table, and the rest as it was",
+         lambda e, _: e["deny"] == [NEW] and _fixes({**e, "deny": []})),
     Case("You leave something out", "Good, but leave dev-reader alone for now.",
          "the same plan without it",
          lambda e, _: e["allow"] == ["admin-reader/dev-table"]
