@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -16,11 +17,11 @@ import pytest
 from botocore.exceptions import ClientError
 
 from iamsmith import agent, evals, policies, reader, runtime
-from iamsmith.change import VERBS
+from iamsmith.change import VERBS, build
 from iamsmith.collector import load_note
 from iamsmith.models import BedrockModel, GullibleModel, OllamaModel, RuleModel
 from iamsmith.sim import ACCOUNT, REGION
-from iamsmith.tools import REVIEW, specs
+from iamsmith.tools import REVIEW, Toolbox, specs
 
 HTTP_OK = SimpleNamespace(status_code=200)
 FIXES = {"allow": ["admin-reader/dev-table", "dev-reader/dev-table"],
@@ -157,6 +158,16 @@ def test_a_later_message_does_not_repeat_a_plan_either(world):
     assert [p["plan"] for p in plans] == [1, 1] and len(tools.plans) == 1
     ask(world, "Leave dev-reader alone", RuleModel())
     assert len(ask(world, REVIEW)[0].plans) == 2
+
+
+def test_a_plan_keeps_its_number_past_midnight(world):
+    """A note carries its date. The whole test ran at midnight, and the plan got a second number."""
+    before, fine = world.access(), {"confirm": ["admin-reader/client-table"]}
+    today = build(world.cat, before, **fine)
+    after = replace(today.after, confirmed=dict.fromkeys(today.after.confirmed, "2026-12-29"))
+    tools = Toolbox(world.collect, world.cat, print)
+    tools.plans = [(replace(today, after=after), HERE)]
+    assert today != tools.plans[0][0] and tools._number(today, HERE) == 1
 
 
 def test_its_own_judgement_is_never_noted_as_yours(world):
