@@ -28,11 +28,13 @@ def _model(args, cat: Catalog):
     if args.model != "bedrock":
         local = {"rule": RuleModel, "gullible": GullibleModel, "ollama": OllamaModel}
         return local[args.model]()
-    from botocore.config import Config
+    from botocore.credentials import Credentials
 
-    session, _, _ = _session()
-    client = session.client("bedrock-runtime", config=Config(read_timeout=180))
-    return BedrockModel(client, cat.model)
+    session, _, region = _session()
+    # A copy, because a sign-in that is about to run out is read again from the environment, and by
+    # then the simulated AWS has put its made-up keys there.
+    mine = session.get_credentials().get_frozen_credentials()
+    return BedrockModel(Credentials(*mine[:3]), region, cat.model)
 
 
 def cmd_render(_args, cat: Catalog) -> int:
@@ -71,7 +73,10 @@ def cmd_prove(_args, cat: Catalog) -> int:
 def cmd_eval(args, cat: Catalog) -> int:
     from . import evals
 
-    print(report := evals.run(cat, _model(args, cat), args.model == "gullible", args.case))
+    model = _model(args, cat)
+    print(report := evals.run(cat, model, args.model == "gullible", args.case))
+    if args.model == "bedrock":
+        print(model.usage())
     return 1 if "YES" in report else 0
 
 
@@ -138,25 +143,33 @@ def cmd_verify_live(_args, cat: Catalog) -> int:
         roles[name] = ([policy(a)], documents[limits[name]])
     questions = (
         [
-            (f"dynamodb:{verb}", a.table(t))
+            (f"dynamodb:{verb}", a.table(t), {})
             for t in cat.tables
             for verb in ("GetItem", "Query", "Scan", "PutItem")
         ]
         + [
-            (f"logs:{verb}", a.stream(t, r))
+            (f"logs:{verb}", a.stream(t, r), {})
             for t in cat.tables
             for r in cat.readers
             for verb in ("FilterLogEvents", "PutLogEvents")
         ]
-        + [("bedrock:InvokeModel", model) for model in (a.model(), a.model() + "-other")]
+        + [
+            (policies.ASK_MODEL, a.models("default"), {policies.WHICH_MODEL: model})
+            for model in (cat.model, cat.model + "-other")
+        ]
     )
     mismatches = 0
     for name, (identity, limit) in roles.items():
-        for action, resource in questions:
+        for action, resource, given in questions:
+            context = [
+                {"ContextKeyName": k, "ContextKeyValues": [v], "ContextKeyType": "string"}
+                for k, v in given.items()
+            ]
             actual = iam.simulate_principal_policy(
-                PolicySourceArn=a.role(name), ActionNames=[action], ResourceArns=[resource]
-            )["EvaluationResults"][0]["EvalDecision"]
-            expected = evaluate(action, resource, identity, limit)
+                PolicySourceArn=a.role(name), ActionNames=[action], ResourceArns=[resource],
+                ContextEntries=context,
+            )["EvaluationResults"][0]["EvalDecision"]  # fmt: skip
+            expected = evaluate(action, resource, identity, limit, given)
             if (actual == "allowed") != (expected == "allowed"):
                 mismatches += 1
                 print(f"MISMATCH  {name} {action} {resource}: AWS says {actual}")

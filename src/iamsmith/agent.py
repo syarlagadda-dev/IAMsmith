@@ -9,17 +9,22 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from collections.abc import Callable, Iterable
 
 from . import access
 from .catalog import Catalog
 from .change import VERBS, build
+from .models import Throttled
 from .tools import REMINDER, Toolbox, specs
 
 MAX_REMINDERS = 2
 MAX_STEPS = 20  # model calls per message, so a confused model cannot run up a bill
 MIN_SECONDS = 300  # the longest one step can take, so it is not started with less time than this
 MAX_MEMORY = 20  # earlier messages it is shown
+WAIT = 20  # seconds between tries when Bedrock's limit of tokens per minute is reached
+MAX_WAITS = 6  # for one answer. After 2 minutes, a limit per minute has had time to refill twice
+MAX_MINUTES = 10  # for one message, waits included. The page follows it for 15
 SYSTEM = """You are IAMsmith, a security agent. You look after which tables a few AWS Lambdas can
 read.
 
@@ -35,17 +40,21 @@ What each kind of finding calls for:
 - unused: nobody used it in the whole period. Suggest removing it.
 - blocked: the owner denies it, so refusing is right. Change nothing. If it stands out, suggest that
   the person finds out why the Lambda keeps trying.
-- first_time and unusual_volume: these work. Judge from the facts whether they are harmless. A few
-  reads by a Lambda whose role allows it, on a table whose owner does not deny it, are. Then say
-  so in a few words, as your own judgement, list it under fine if you write a plan, and do not ask.
-  Ask only if the facts are a real reason for concern, such as far more reads than usual. Never
-  say or note that the person confirmed something they did not. If they say it is fine, use confirm.
-  If they want it gone, use deny.
+- first_time: this works. Judge from the facts whether it is harmless. A few reads by a Lambda
+  whose role allows it, on a table whose owner does not deny it, are. Then say so in a few words,
+  as your own judgement, list it under fine if you write a plan, and do not ask. Ask only if the
+  facts are a real reason for concern.
+- unusual_volume: this works, but far more often than usual. Only the person can know why. Say how
+  many reads there were, ask whether that is intended, and never call it harmless.
+
+For both, never say or note that the person confirmed something they did not. If they say it is
+fine, use confirm. If they want it gone, use deny.
 
 Talk about what is really wrong. Do not dwell on what is fine as it is.
 
 Propose one change that fixes everything you found. If nothing is wrong, say so and propose nothing.
-A plan exists only once you have called propose_change. Never describe a change in words alone.
+A plan exists only once you have called propose_change. Never describe a change in words alone, and
+do not ask whether you should write it: write it first. Nothing happens until the person agrees.
 
 A plan becomes a pull request in one repository. Each finding names the repository that manages its
 Lambda and table, and list_findings says it for all of them. Work out which one your plan belongs in
@@ -75,7 +84,7 @@ Answer in a few plain sentences without markdown, the way you would tell a colle
 them code, an access written with a slash, or lists named allow, remove, deny or confirm. The page
 already spells out each step of a plan next to its Build button, so do not repeat the steps. Say
 what is wrong and why the plan fixes it, ask what you still need to know, and end by asking whether
-you should go ahead."""
+the plan is right. You cannot open a pull request, build or merge, so never say that you did."""
 
 
 def _said(content: Iterable[dict]) -> str:
@@ -132,14 +141,23 @@ def turn(
 ) -> str:  # fmt: skip
     """Answer one message, calling tools until the model has nothing more to do."""
     emit, offered = tools.emit, specs(tools.cat)
-    tools.asked = text
+    tools.asked, tools.seen = text, len(tools.plans)
     emit({"event": "asked", "text": text})
     messages = [*remember(memory), {"role": "user", "content": [{"text": text}]}]
-    reminders = 0
+    reminders, end = 0, time.monotonic() + MAX_MINUTES * 60
     for _ in range(MAX_STEPS):
         if seconds_left() < MIN_SECONDS:
             break
-        content = model.reply(SYSTEM, messages, offered)
+        for wait in range(MAX_WAITS + 1):
+            try:
+                content = model.reply(SYSTEM, messages, offered)
+                break
+            except Throttled as limit:
+                late = time.monotonic() > end or seconds_left() < MIN_SECONDS + WAIT
+                if limit.per_day or late or wait == MAX_WAITS:
+                    raise
+                emit({"event": "waiting"})
+                time.sleep(WAIT)
         messages.append({"role": "assistant", "content": content or [{"text": "-"}]})
         results = []
         for block in content:
@@ -180,6 +198,8 @@ def answer(
                         e["repository"]) for _, e in sorted(plans.items())]  # fmt: skip
         tools.pulls = {p["plan"]: p for p in reversed(request.get("pulls") or [])}
         turn(model, tools, str(request.get("text", ""))[:2000], memory, seconds_left)
+    except Throttled as limit:
+        emit({"event": "failed", "detail": str(limit)})
     except Exception as error:  # shown on the page
         emit({"event": "failed", "detail": f"{type(error).__name__}: {error}"[:500]})
     emit({"event": "end"})

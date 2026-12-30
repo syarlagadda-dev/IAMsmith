@@ -17,6 +17,7 @@ from .catalog import Catalog
 
 READ_ACTIONS = ["dynamodb:GetItem", "dynamodb:Query"]
 OWN = ("collector", "repo-finder", "reset", "web")  # every Lambda but the readers
+ASK_MODEL, WHICH_MODEL = "bedrock-mantle:CreateInference", "bedrock-mantle:Model"
 LOG_WRITE = ["logs:CreateLogStream", "logs:PutLogEvents"]
 
 
@@ -52,8 +53,9 @@ class Arns:
         """One log stream in a table's log."""
         return f"{self.logs(table)[:-1]}log-stream:{name}"
 
-    def model(self) -> str:
-        return f"arn:aws:bedrock:{self.region}::foundation-model/{self.cat.model}"
+    def models(self, project: str = "*") -> str:
+        """What Bedrock files a request under. Which model it is for is a condition, not an ARN."""
+        return f"arn:aws:bedrock-mantle:{self.region}:{self.account}:project/{project}"
 
     def user_pools(self) -> str:
         """Cognito names user pools at random, so this covers every pool in the account."""
@@ -156,7 +158,7 @@ def agent(a: Arns) -> dict:
     """
     allows = [
         _allow("AskCollector", ["lambda:InvokeFunction"], [a.function("collector")]),
-        _allow("AskModel", ["bedrock:InvokeModel"], [a.model()]),
+        _allow("AskModel", [ASK_MODEL], [a.models()], StringEquals={WHICH_MODEL: a.cat.model}),
         _allow("Remember", ["logs:FilterLogEvents", *LOG_WRITE], [a.logs("agent")]),
         _allow("WriteCrashLog", [*LOG_WRITE, "logs:DescribeLogStreams"], a.crash_logs()),
     ]

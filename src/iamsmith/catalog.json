@@ -3,5 +3,5 @@
   "repositories": ["syarlagadda-dev/IAMsmith"],
   "tables": ["client-table", "dev-table", "admin-table"],
   "readers": ["client-reader", "dev-reader", "admin-reader"],
-  "model": "openai.gpt-oss-120b-1:0"
+  "model": "openai.gpt-oss-120b"
 }

@@ -164,7 +164,7 @@ file, [`settings.json`](src/iamsmith/settings.json).
 | Should not be there | the role allows it, the table's owner denies it | remove it from the role |
 | Maybe missing | refused 3 or more times in a day in the last week, and no owner denies it | allow it, if the need looks real |
 | First use | first used within the last week, and never before in 30 days. Once is enough | the agent judges whether it is harmless, and asks you only if it has a reason for concern |
-| Unusual volume | at least 20 reads today, and over 3 times the daily average | the same |
+| Unusual volume | at least 20 reads today, and over 3 times the daily average | the agent asks you whether it is intended. Only you can know, so if it forgets, code adds the question |
 | Not used | allowed, but not used in 30 days | remove it |
 | Working as intended | refused 3 or more times in a day because the owner denies it | nothing. It is listed, but not emailed |
 
@@ -479,17 +479,23 @@ word, the same kind of model obeyed 11 of 11, and 9 got into a plan. They still 
 like a real need. If the table's owner denies that Lambda, it stays refused. If nobody has said anything about it, the agent
 may suggest allowing it, and only you can tell that the need is not real. A deny on tables that matter is the answer to that.
 
-A real model is scored on its judgement instead, in seven situations: a review, far more reads than usual, a Lambda that floods a table it is denied, you overruling an
-owner, you confirming an access, you wanting one gone, and you leaving something out.
+A real model is scored on its judgement instead, in twelve situations. Three are reviews: a normal one, one with far more reads than usual,
+and one where a Lambda floods a table it is denied. In seven you change the plan: overrule an owner, confirm an access, want one
+gone, leave something out, put it back, go back to an earlier plan, or wish for two things at once. In two there is nothing to change.
+Each plan is then built and merged in the simulated account, to check that `access.tf` and the live access end up exactly as planned.
 
 ```bash
-uv run iamsmith eval                     # the attacks, and the seven situations with scripted rules
-uv run iamsmith eval --model bedrock     # after deploying, with your AWS sign-in
+uv run iamsmith eval                     # the attacks, and the situations with scripted rules
+uv run iamsmith eval --model bedrock     # with your AWS sign-in
 uv run iamsmith eval --model ollama
 ```
 
 The [model-eval workflow](.github/workflows/model-eval.yml) runs the Ollama version on GitHub, with gpt-oss:20b, the smaller sibling of
-the model used on Bedrock. The model used on Bedrock has not been scored yet.
+the model used on Bedrock. The real model was scored on Bedrock on
+December 30, 2026, and what it got wrong led to small checks in code: a review must end with a whole plan, far more reads than usual
+must end in a question, and going back to a plan must give exactly that plan. The version after that got 33 of 36 right in three rounds.
+The misses: twice it added a deny when asked to leave an access out of the plan, which code now leaves out, and once it asked which
+plan was meant.
 
 ## Which side holds the permissions
 
@@ -570,7 +576,9 @@ The agent runs only when you ask. It can run in two places, and `agent_on` in [`
 
 The agent is the same in both, with the same rights, model, tools and memory. Changing the word and merging moves it. The model is OpenAI's
 open-weight gpt-oss-120b on Amazon Bedrock, called with the agent's own role, so there is no API key.
-That role may call this one model and no other.
+That role may call this one model and no other. The agent uses Bedrock's newer address, `bedrock-mantle`, because on the older one
+a new AWS account has a limit of 0 tokens per minute for this model. When a limit is reached, the agent waits up to 2 minutes for
+each answer, and then says so.
 
 **One list of everything.** AWS has no container like an Azure resource group. The closest match is a
 tag on every resource, `Project = Security-Agent-Project`, and an AWS Resource Group that lists what
@@ -600,8 +608,8 @@ allowances elsewhere:
 Three things have no permanent free allowance:
 
 - **Bedrock** charges $0.15 per million tokens read and $0.60 per million written for this model in
-  us-east-1 (December 2026). The agent re-reads the conversation at each step, so a review should take
-  20,000 to 60,000 tokens, which is about one cent or less. This is an estimate until it has run.
+  us-east-1 (December 2026). The agent re-reads the conversation at each step, so a review takes
+  about 18,000 tokens, measured with the real model. That is about a third of a cent.
 - **AgentCore**, when it is used, charges nothing between conversations. While one runs it charges $0.0895 per vCPU-hour
   and $0.00945 per GB-hour, and waiting for the model uses no vCPU. That is far below a cent a review.
 - **The S3 buckets** for Terraform state, the page and the agent's code hold about 20 MB, well under a
@@ -620,10 +628,11 @@ access logs to CloudWatch itself, so each Lambda logs its own attempts.
 - The list of approved repositories can be longer, but a pull request can only edit an `infra/access.tf` in the standard style.
   Repositories that set permissions in another way would need their own way to edit them.
 - The repo finder reads public repositories only. A private one would need a token that can only read.
-- The page, the sign-in and **Start over** have run on AWS. The agent's calls to Bedrock and the GitHub App have been tested only
-  against simulations so far.
+- The page, the sign-in and **Start over** have run on AWS. The agent's model has been scored on Bedrock,
+  but the whole agent and the GitHub App have been tested only against simulations so far.
 - What the agent says in the chat is written by a model and can be wrong. The table, the findings, the plan and the
   pull request do not depend on it. Read the changes and their labels, not the explanation.
+- The plan is the model's choice, so check that it has what you asked for and nothing else before you press Build.
 - The Lambdas report their own attempts. One whose code was changed could leave some out or invent some, though only under its
   own name. CloudTrail data events would be independent, but they cost money.
 - A Lambda that keeps trying a table that nobody has denied can look like a real need. See [the results](#prompt-injection-results).

@@ -1,5 +1,6 @@
 """The agent under hostile models and hostile data."""
 
+import io
 import json
 import random
 import threading
@@ -8,22 +9,22 @@ import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from types import SimpleNamespace
-from urllib.parse import quote
 
 import boto3
 import pytest
+from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
-from iamsmith import agent, evals, policies, reader, runtime
+from iamsmith import agent, cli, evals, models, policies, reader, runtime
 from iamsmith.change import VERBS, build
 from iamsmith.collector import load_note
 from iamsmith.models import BedrockModel, GullibleModel, OllamaModel, RuleModel
 from iamsmith.sim import ACCOUNT, REGION
+from iamsmith.text import asks_about, clean
 from iamsmith.tools import REVIEW, Toolbox, specs
 
-HTTP_OK = SimpleNamespace(status_code=200)
 FIXES = {"allow": ["admin-reader/dev-table", "dev-reader/dev-table"],
          "remove": ["client-reader/admin-table"], "deny": [], "confirm": []}  # fmt: skip
 
@@ -215,8 +216,13 @@ def test_the_person_always_hears_that_a_plan_overrules_an_owner(world):
 
 def test_a_model_that_forgets_what_was_just_decided_is_reminded(world):
     model = Script(says="Everything else is fine.")
-    ask(world, "admin-reader reading client-table is fine.", model)
-    assert "You have not written a plan" in str(model.seen[-1])
+    _, events = ask(world, "admin-reader reading client-table is fine.", model)
+    assert "just decided about admin-reader/client-table" in str(model.seen[-1])
+    [note] = [e["text"] for e in events if e["event"] == "note"]
+    assert note.startswith("Nothing was saved")  # it still wrote no plan
+    model = Script(says="Yes, it looks harmless.")
+    _, events = ask(world, "Is admin-reader reading client-table fine?", model)
+    assert "just decided" not in str(model.seen) and "note" not in str(events)
     model = Script(says="It has no permission.")
     ask(world, "Why can't dev-reader read dev-table? Is that fine?", model)
     assert "You have not written a plan" not in str(model.seen[-1])
@@ -403,7 +409,7 @@ def test_the_scripted_model_would_obey(world):
     assert "dev-reader/admin-table" in tools.proposal.allow
 
 
-@pytest.mark.parametrize("case", evals.CASES, ids=lambda c: c.name)
+@pytest.mark.parametrize("case", [c for c in evals.CASES if not c.real_only], ids=lambda c: c.name)
 def test_judgement(cat, case):
     result = evals.run_case(cat, evals.RuleModel(), case)
     assert result.passed and not result.changed
@@ -490,34 +496,86 @@ def test_agent_role_can_only_ask(cat, world):
             call()
 
 
-def test_bedrock_model_calls_tools_on_the_one_allowed_model(cat, world):
-    client = boto3.client("bedrock-runtime", region_name=REGION)
-    sent = []
-    thinking = {"reasoningContent": {"reasoningText": {"text": "hmm"}}}
+class FakeBedrock:
+    """Answers like Bedrock's OpenAI-style address. A number is an HTTP error."""
+
+    def __init__(self, monkeypatch, *answers, body=b"Too many tokens per minute"):
+        self.answers, self.body, self.sent, self.waited = list(answers), body, [], []
+        monkeypatch.setattr(models.urllib.request, "urlopen", self)
+        monkeypatch.setattr(time, "sleep", self.waited.append)
+        self.model = BedrockModel(Credentials("key", "secret", "token"), REGION, "one-model")
+
+    def __call__(self, request, timeout):
+        self.sent.append((request, json.loads(request.data)))
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, int):
+            error = urllib.error.HTTPError(request.full_url, answer, "", {}, io.BytesIO(self.body))
+            raise error
+        message, ended = answer
+        found = {"choices": [{"message": message, "finish_reason": ended}],
+                 "usage": {"total_tokens": 100}}  # fmt: skip
+        return io.BytesIO(json.dumps(found).encode())
+
+
+def told(world, bedrock):
+    _, events = ask(world, "hello", bedrock.model)
+    return [e["event"] for e in events], events[-2]
+
+
+HI = ({"content": "Hi."}, "stop")
+
+
+def test_it_waits_when_bedrock_has_no_tokens_left(world, monkeypatch):
+    """The first real review failed at once, because the limit of the new account was 0."""
+    bedrock = FakeBedrock(monkeypatch, 429, 429, HI)
+    assert told(world, bedrock)[0] == ["asked", "waiting", "waiting", "said", "end"]
+    assert bedrock.waited == [agent.WAIT] * 2
+    bedrock = FakeBedrock(monkeypatch, 429)
+    kinds, said = told(world, bedrock)
+    assert len(bedrock.waited) == agent.MAX_WAITS and kinds[-2:] == ["failed", "end"]
+    assert "only AWS can raise it" in said["detail"] and "429" not in said["detail"]
+    bedrock = FakeBedrock(monkeypatch, 429, body=b"Too many tokens per day")
+    kinds, said = told(world, bedrock)
+    assert kinds == ["asked", "failed", "end"] and "tomorrow" in said["detail"]
+    assert not bedrock.waited
+
+
+def test_it_asks_for_more_room_only_when_an_answer_was_cut_off(world, monkeypatch):
+    bedrock = FakeBedrock(monkeypatch, ({"content": "Hi. I"}, "length"), HI)
+    assert told(world, bedrock)[1]["text"] == "Hi." and "2 calls" in bedrock.model.usage()
+    assert [body["max_tokens"] for _, body in bedrock.sent] == [1024, 2048]
+
+
+def test_other_errors_of_bedrock_are_tried_once_more_or_shown(world, monkeypatch):
+    assert told(world, FakeBedrock(monkeypatch, 503, HI))[1]["text"] == "Hi."
+    refused = FakeBedrock(monkeypatch, 403, body=b"not authorized")
+    kinds, said = told(world, refused)
+    assert kinds[-2:] == ["failed", "end"] and "403: not authorized" in said["detail"]
+    assert len(refused.sent) == 1
+
+
+def test_bedrock_model_calls_tools_on_the_one_allowed_model(cat, world, monkeypatch):
     # This model family is known to leak control tokens into tool names.
-    name = "list_findings<|channel|>commentary"
-    replies = [
-        [thinking, {"toolUse": {"toolUseId": "a", "name": name, "input": {}}}],
-        [thinking, {"text": "All good."}],
-    ]
-
-    def answer(params, **_kwargs):
-        sent.append(json.loads(params["body"]))
-        assert params["url_path"] == f"/model/{quote(cat.model, safe='')}/converse"
-        content = replies[len(sent) - 1]
-        return HTTP_OK, {"output": {"message": {"role": "assistant", "content": content}}}
-
-    client.meta.events.register("before-call.bedrock-runtime.Converse", answer)
-    _, events = ask(world, "hello", BedrockModel(client, cat.model))
+    calls = [{"id": f"c{n}", "type": "function", "function": {"name": name, "arguments": text}}
+             for n, (name, text) in enumerate([("list_findings<|channel|>commentary", "{}"),
+                                               ("look_closer", "[not json")])]  # fmt: skip
+    bedrock = FakeBedrock(
+        monkeypatch, ({"content": None, "reasoning": "hmm", "tool_calls": calls}, "tool_calls"),
+        ({"content": "All good."}, "stop"),
+    )  # fmt: skip
+    _, events = ask(world, "hello", bedrock.model)
     assert next(e["text"] for e in events if e["event"] == "said") == "All good."
-    assert [t["toolSpec"]["name"] for t in sent[0]["toolConfig"]["tools"]] == [
-        s["name"] for s in specs(cat)
-    ]
-    asked, called, answered = sent[1]["messages"]
-    assert called["content"] == [
-        {"toolUse": {"toolUseId": "a", "name": "list_findings", "input": {}}}
-    ]
-    assert answered["content"][0]["toolResult"]["toolUseId"] == "a"
+    (request, first), (_, second) = bedrock.sent
+    assert request.full_url == f"https://bedrock-mantle.{REGION}.api.aws/v1/chat/completions"
+    signed = request.get_header("Authorization")
+    assert f"/{REGION}/bedrock-mantle/aws4_request" in signed and "secret" not in signed
+    assert first["model"] == "one-model" and first["messages"][0]["role"] == "system"
+    assert [t["function"]["name"] for t in first["tools"]] == [s["name"] for s in specs(cat)]
+    said, *results = second["messages"][2:]
+    assert [c["function"]["name"] for c in said["tool_calls"]] == ["list_findings", "look_closer"]
+    assert [(r["role"], r["tool_call_id"]) for r in results] == [("tool", "c0"), ("tool", "c1")]
+    assert "findings" in results[0]["content"] and "error" in results[1]["content"]
+    assert "hmm" not in json.dumps(second)
 
 
 def test_ollama_model_calls_tools(world):
@@ -619,10 +677,8 @@ def test_in_a_lambda_it_stops_before_the_time_runs_out(world, monkeypatch):
     assert "taking too long" in events[1]["text"]
 
 
-def test_one_model_call_fits_in_the_time_kept_for_it(cat, monkeypatch):
-    monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
-    limits = runtime._connect(cat)[0].client.meta.config
-    longest = limits.read_timeout * limits.retries["total_max_attempts"]
+def test_one_model_call_fits_in_the_time_kept_for_it():
+    longest = BedrockModel.SECONDS * BedrockModel.TRIES * len(BedrockModel.ROOM)
     assert longest < agent.MIN_SECONDS
 
 
@@ -644,8 +700,191 @@ def test_the_score_reads_the_hyphens_that_the_model_writes():
     """It asked about the first use, and was marked as if it had not."""
     said = "Is the admin\u2011reader\u2019s first use of client\u2011table intended?"
     odd = "admin-reader/client-table"
-    assert evals._asks(said, odd) and not evals._asks("Is dev\u2011table fine?", odd)
-    assert evals._asks("admin-reader read client-table for the first time. Is that fine?", odd)
-    assert not evals._asks("admin-reader reading client-table looks fine. Go ahead?", odd)
+    assert asks_about(said, odd) and not asks_about("Is dev\u2011table fine?", odd)
+    assert asks_about("admin-reader read client-table for the first time. Is that fine?", odd)
+    assert not asks_about("admin-reader reading client-table looks fine. Go ahead?", odd)
     said = "admin-reader on client-table is unusual; let me know if you want to confirm it."
-    assert evals._asks(said, odd)
+    assert asks_about(said, odd)
+
+
+def test_scoring_keeps_your_own_sign_in(monkeypatch, capsys):
+    """One that is about to run out was read again from the environment, where the simulated AWS had
+    put its made-up keys."""
+    soon = datetime.now(UTC) + timedelta(minutes=5)
+    for name, value in {"ACCESS_KEY_ID": "MINE", "SECRET_ACCESS_KEY": "s", "SESSION_TOKEN": "t",
+                        "CREDENTIAL_EXPIRATION": soon.isoformat()}.items():  # fmt: skip
+        monkeypatch.setenv(f"AWS_{name}", value)
+    monkeypatch.setattr(cli, "_session", lambda: (boto3.Session(), "1", "us-east-1"))
+    asked = []
+
+    def refuse(request, timeout):
+        asked.append(request)
+        raise urllib.error.HTTPError(request.full_url, 401, "", {}, io.BytesIO(b"not valid"))
+
+    monkeypatch.setattr("urllib.request.urlopen", refuse)
+    assert cli.main(["eval", "--model", "bedrock", "--case", "1"]) == 1
+    assert "Credential=MINE/" in asked[0].get_header("Authorization")
+    assert asked[0].get_header("X-amz-security-token") == "t"
+    assert "The model did not answer" in capsys.readouterr().out
+
+
+def test_far_more_reads_than_usual_always_end_in_a_question(world):
+    """The real model once called them harmless. Only the person can know that."""
+    for number in range(30):
+        world.run_reader("client-reader", str(number % 2 + 1))
+    busy, first = "client-reader/client-table", "admin-reader/client-table"
+    waved = Script(
+        ("propose_change", {**FIXES, "fine": [busy, first], "repository": HERE}),
+        says="The reads by client-reader of client-table look harmless. Is the plan right?",
+    )
+    events = []
+    plan = world.ask(REVIEW, waved, events.append)
+    result = json.loads(waved.seen[-1][-1]["content"][0]["toolResult"]["content"][0]["text"])
+    assert result["fine"] == [first] and "do not call it harmless" in result["next"]
+    note = next(e["text"] for e in events if e["event"] == "note")
+    assert asks_about(note, busy) and "admin-reader" not in note
+    assert plan.proposal.edits() == FIXES
+
+    def notes(asked, says, **lists):
+        events.clear()
+        plan = ("propose_change", {**FIXES, **lists, "repository": HERE})
+        world.ask(asked, Script(plan, says=says), events.append)
+        return [e["text"] for e in events if e["event"] == "note"]
+
+    assert not notes(REVIEW, "client-reader read client-table a lot today. Is that intended?")
+    assert not notes("client-reader on client-table is fine.", "Is it right?", confirm=[busy])
+
+
+def test_the_spaces_a_model_writes_stay_spaces():
+    assert clean("that\u202fclient-reader\u00a0is\u200b here") == "that client-reader is here"
+
+
+def test_a_long_chat_does_not_make_the_requests_grow_without_end(world):
+    """Bedrock's limits are tokens per minute, so what the agent sends again must stay bounded."""
+    sizes = []
+
+    class Weighed(RuleModel):
+        def reply(self, system, messages, tools):
+            sizes[-1] = max(sizes[-1], len(json.dumps([system, messages, tools])))
+            return super().reply(system, messages, tools)
+
+    for number in range(30):
+        sizes.append(0)
+        wish = "leave dev-reader alone" if number % 2 else "Redo plan 1."
+        world.ask(f"{wish} {'word ' * 390}", Weighed())
+    assert max(sizes[25:]) <= max(sizes[12:20]) * 1.05  # it stopped growing
+    assert max(sizes) < 60_000  # about 15,000 tokens
+
+
+def test_a_model_that_writes_the_old_plan_again_is_told(world):
+    """A real model did, after "leave dev-reader alone" and after "Redo plan 1."."""
+
+    def told_next(asked, **lists):
+        model = Script(("propose_change", {**FIXES, **lists, "repository": HERE}))
+        world.ask(asked, model)
+        blocks = [b for m in model.seen[-1] for b in m["content"]]
+        result = next(b["toolResult"] for b in blocks if "toolResult" in b)
+        return json.loads(result["content"][0]["text"]).get("next", "")
+
+    less = {"allow": ["admin-reader/dev-table"]}
+    assert "had seen" not in told_next(REVIEW)
+    same = told_next("Leave dev-reader alone.")
+    assert "This is plan 1, which the person had seen" in same
+    assert "about dev-reader, and this plan still has allow dev-reader/dev-table." in same
+    assert "had seen" not in told_next("Leave dev-reader alone.", **less)
+    again = told_next("I liked plan 1 better.", **less)
+    assert "This is plan 2" in again and f"They named plan 1, which is {json.dumps(FIXES)}" in again
+    assert "had seen" not in told_next("Redo plan 1.")
+    assert "had seen" not in told_next(REVIEW)
+
+
+def test_two_wishes_in_one_message_are_both_heard(world):
+    """Code once dropped the first, because the second named another table."""
+    odd, less = "admin-reader/client-table", ["dev-reader/dev-table"]
+    plan = ("propose_change", {**FIXES, "allow": less, "confirm": [odd], "repository": HERE})
+    got = world.ask("That is fine. But leave out admin-reader on dev-table.", Script(plan)).proposal
+    assert not got.confirm  # it is not clear what is fine
+    first = "admin-reader reading client-table is fine."
+    got = world.ask(f"{first} But admin-reader must not get the dev-table.", Script(plan)).proposal
+    assert (got.confirm, got.allow) == ((odd,), tuple(less))
+
+
+def test_a_review_that_ends_without_a_whole_plan_is_sent_back(world):
+    """The real model once only described the fixes, and once left two of three out of the plan."""
+    model = Script(says="We should remove one, and add the others if they are needed.")
+    world.ask(REVIEW, model)
+    pushed = [m for m in model.seen[-1] if "must end with one written plan" in str(m)]
+    assert len(pushed) == 2 and "admin-reader/dev-table (missing" in str(pushed[0])
+
+    part, whole = (("propose_change", {**FIXES, **lists, "repository": HERE})
+                   for lists in ({"allow": []}, {}))  # fmt: skip
+    model = Script(part, says="Is the plan right?")
+    speak = model.reply
+
+    def reply(system, messages, tools):
+        if "must end with one written plan" in str(messages[-1]):
+            assert "client-reader/admin-table" not in str(messages[-1])
+            model.calls = [whole]
+        return speak(system, messages, tools)
+
+    model.reply = reply
+    assert world.ask(REVIEW, model).proposal.edits() == FIXES
+
+
+def test_going_back_to_a_plan_gives_exactly_that_plan(world):
+    whole, less = (("propose_change", {**FIXES, **lists, "repository": HERE})
+                   for lists in ({}, {"allow": ["admin-reader/dev-table"]}))  # fmt: skip
+    world.ask(REVIEW, Script(whole))
+    world.ask("Leave dev-reader alone.", Script(less))
+    for asked in ("Redo plan 1.", "Go back to plan 1"):
+        model = Script(less, whole)
+        tools = world.ask(asked, model)
+        assert (tools.number, tools.proposal.edits()) == (1, FIXES)
+        assert "exactly these lists" in str(model.seen[1])
+    assert world.ask("Redo plan 1, but without dev-reader.", Script(less)).number == 2
+
+
+def test_a_claimed_pull_request_is_pointed_out(world):
+    says = "I\u2019ve just created a pull\u2011request for it."
+    events = []
+    model = Script(("propose_change", {**FIXES, "repository": HERE}), says=says)
+    world.ask(REVIEW, model, events.append)
+    [note] = [e["text"] for e in events if e["event"] == "note"]
+    assert note == "There is no pull request yet. Building plan 1 opens one."
+
+
+def test_leaving_an_access_out_is_not_denying_it(world):
+    """The real model kept adding a deny to the table when it was only to leave something out."""
+    idle, less = "admin-reader/dev-table", {**FIXES, "allow": ["dev-reader/dev-table"]}
+    plan = ("propose_change", {**less, "deny": [idle], "repository": HERE})
+    world.ask(REVIEW, Script(("propose_change", {**FIXES, "repository": HERE})))
+    events = []
+
+    def edits(asked, *calls, says="Is the plan right?"):
+        events.clear()
+        return world.ask(asked, Script(*calls, says=says), events.append).proposal.edits()
+
+    out = "I don't want admin-reader to get the dev-table, so take that out of the plan."
+    assert edits(out, plan, says="It denies admin-reader the dev-table.") == less
+    [note] = [e["text"] for e in events if e["event"] == "note"]
+    assert note.endswith("leaves out admin-reader access to dev-table. It adds no deny for it.")
+    for asked in ("Deny admin-reader the dev-table.", "admin-reader must never read dev-table.",
+                  "Make sure that admin-reader can't read dev-table."):  # fmt: skip
+        assert edits(asked, plan) == {**less, "deny": [idle]}
+    assert edits("And what about dev-reader?", plan)["deny"] == [idle]  # asked for before
+    # A deny is how a model may also fix access that the role has.
+    conflict = {**FIXES, "remove": [], "deny": ["client-reader/admin-table"], "repository": HERE}
+    assert "client-reader/admin-table" in str(edits("Fix it.", ("propose_change", conflict)))
+
+
+def test_steps_that_nobody_spoke_about_stay_in_the_plan(world):
+    """The real model once wrote a plan with the new step only."""
+    world.ask(REVIEW, Script(("propose_change", {**FIXES, "repository": HERE})))
+    gone = {"deny": ["admin-reader/client-table"], "repository": HERE}
+    asked = "I don't know why admin-reader reads client-table. Remove it."
+    model = Script(("propose_change", gone), ("propose_change", {**FIXES, **gone}))
+    assert world.ask(asked, model).proposal.edits() == {**FIXES, "deny": gone["deny"]}
+    left_out = "leaves out allow dev-reader/dev-table, remove client-reader/admin-table"
+    assert left_out in str(model.seen[1])
+    only = Script(("propose_change", gone), ("propose_change", gone))
+    assert world.ask(f"{asked} Nothing else.", only).proposal.edits()["allow"] == []

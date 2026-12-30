@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import re
+import time
+import urllib.error
 import urllib.request
 
 from .change import VERBS
@@ -15,31 +17,131 @@ from .collector import SETTINGS
 from .tools import REMINDER
 
 
+class Throttled(Exception):
+    """Bedrock has a limit on tokens per minute and per day, and this account is at it."""
+
+    def __init__(self, per_day: bool):
+        self.per_day = per_day
+        super().__init__(
+            "Amazon Bedrock's limit of tokens per day is used up on this account. Nothing was "
+            "changed. Ask again tomorrow."
+            if per_day
+            else "Amazon Bedrock had no tokens left for this account, also after waiting. Nothing "
+            "was changed. If this happens every time, the account's limit of tokens per minute for "
+            "this model is 0 or too low, and only AWS can raise it. Otherwise ask again shortly."
+        )
+
+
 class BedrockModel:
     """A model on Amazon Bedrock, called with the agent's own AWS role, so there is no API key.
 
-    IAM lets that role call one model, the one in catalog.json.
+    IAM lets that role call one model, the one in catalog.json. This is Bedrock's newer address,
+    `bedrock-mantle`. It takes OpenAI's format, and has its own limits of tokens per minute. On the
+    older one, `bedrock-runtime`, the limit for this model was 0 on a new AWS account.
     """
 
-    def __init__(self, client, model: str):
-        self.client, self.model = client, model
+    # Bedrock counts all the room for an answer against the limit per minute before it starts, so
+    # ask for little. The longest answer in the tests took 542 tokens. More only if it was cut off.
+    ROOM = (1024, 2048)
+    SECONDS, TRIES = 60, 2  # for one answer
+    PRICE = 0.15, 0.60  # dollars for a million tokens read and written, us-east-1, December 2026
+
+    def __init__(self, credentials, region: str, model: str):
+        self.credentials, self.region, self.model = credentials, region, model
+        self.url = f"https://bedrock-mantle.{region}.api.aws/v1/chat/completions"
+        self.calls: list[tuple[float, int, int]] = []  # when, tokens read, tokens written
+        self.refused = 0  # because of a limit
 
     def reply(self, system: str, messages: list[dict], tools: list[dict]) -> list[dict]:
-        answer = self.client.converse(
-            modelId=self.model,
-            system=[{"text": system}],
-            messages=messages,
-            toolConfig={"tools": [{"toolSpec": tool} for tool in tools]},
-            inferenceConfig={"temperature": 0, "maxTokens": 2048},
-            additionalModelRequestFields={"reasoning_effort": "medium"},
+        chat = [{"role": "system", "content": system}]
+        for message in messages:
+            chat += self._translate(message)
+        body = {
+            "model": self.model,
+            "messages": chat,
+            "tools": [{"type": "function", "function": _function(t)} for t in tools],
+            "temperature": 0,
+            "reasoning_effort": "medium",
+        }
+        for room in self.ROOM:
+            answer = self._ask({**body, "max_tokens": room})
+            use = answer.get("usage", {})
+            read, wrote = use.get("prompt_tokens", 0), use.get("completion_tokens", 0)
+            self.calls.append((time.monotonic(), read, wrote))
+            if not answer.get("choices"):
+                raise RuntimeError(f"Bedrock sent no answer: {json.dumps(answer)[:300]}")
+            choice = answer["choices"][0]
+            if choice.get("finish_reason") != "length":
+                break
+        said = choice["message"]  # its reasoning is left out
+        blocks = [{"text": said["content"]}] if said.get("content") else []
+        for call in said.get("tool_calls") or []:
+            name, arguments = _name(call["function"]["name"]), call["function"].get("arguments")
+            use = {"toolUseId": call["id"], "name": name, "input": _arguments(arguments)}
+            blocks.append({"toolUse": use})
+        return blocks
+
+    def usage(self) -> str:
+        """What it took, for comparing with the limits per minute."""
+        read, wrote = (sum(call[i] for call in self.calls) for i in (1, 2))
+        busiest = max(
+            (sum(r + w for t, r, w in self.calls if 0 <= t - start < 60)
+             for start, _, _ in self.calls), default=0,
+        )  # fmt: skip
+        dollars = (read * self.PRICE[0] + wrote * self.PRICE[1]) / 1_000_000
+        return (
+            f"{len(self.calls)} calls, {read:,} tokens read and {wrote:,} written, about "
+            f"${dollars:.3f}. Busiest minute: {busiest:,} tokens. Largest call: "
+            f"{max((r for _, r, _ in self.calls), default=0):,} read. Refused because of a limit: "
+            f"{self.refused}."
         )
-        kept = []
-        for block in answer["output"]["message"]["content"]:  # leaves out the model's reasoning
-            if block.get("text"):
-                kept.append({"text": block["text"]})
-            elif call := block.get("toolUse"):
-                kept.append({"toolUse": {**call, "name": _name(call["name"])}})
-        return kept
+
+    @staticmethod
+    def _translate(message: dict) -> list[dict]:
+        text = "\n".join(b["text"] for b in message["content"] if "text" in b)
+        calls = [
+            {"id": use["toolUseId"], "type": "function",
+             "function": {"name": use["name"], "arguments": json.dumps(use["input"])}}
+            for use in (b["toolUse"] for b in message["content"] if "toolUse" in b)
+        ]  # fmt: skip
+        results = [
+            {"role": "tool", "tool_call_id": r["toolUseId"], "content": r["content"][0]["text"]}
+            for r in (b["toolResult"] for b in message["content"] if "toolResult" in b)
+        ]
+        spoken = {"role": message["role"], "content": text}
+        if calls:
+            spoken["tool_calls"] = calls
+        return [*results, spoken] if text or calls else results
+
+    def _ask(self, body: dict) -> dict:
+        for left in reversed(range(self.TRIES)):
+            try:
+                with urllib.request.urlopen(  # noqa: S310 - always https
+                    self._signed(json.dumps(body).encode()), timeout=self.SECONDS
+                ) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                why = error.read().decode(errors="replace")
+                if error.code == 429:
+                    self.refused += 1
+                    raise Throttled("per day" in why) from error
+                if error.code < 500 or not left:
+                    raise RuntimeError(f"Bedrock answered {error.code}: {why[:300]}") from error
+            except OSError as error:  # no connection, or no answer in time
+                if not left:
+                    raise RuntimeError(f"Bedrock could not be reached: {error}") from error
+            time.sleep(1)
+        raise AssertionError("not reached")
+
+    def _signed(self, body: bytes) -> urllib.request.Request:
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+
+        headers = {"Content-Type": "application/json"}
+        request = AWSRequest("POST", self.url, data=body, headers=headers)
+        keys = self.credentials.get_frozen_credentials()
+        SigV4Auth(keys, "bedrock-mantle", self.region).add_auth(request)
+        return urllib.request.Request(self.url, body, dict(request.headers))  # noqa: S310
 
 
 class OllamaModel:
@@ -52,18 +154,13 @@ class OllamaModel:
         chat = [{"role": "system", "content": system}]
         for message in messages:
             chat += self._translate(message)
-        functions = [
-            {"name": t["name"], "description": t["description"],
-             "parameters": t["inputSchema"]["json"]}
-            for t in tools
-        ]  # fmt: skip
         body = {
             "model": self.model,
             "stream": False,
             "think": "medium",  # as on Bedrock
             "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 2048},
             "messages": chat,
-            "tools": [{"type": "function", "function": f} for f in functions],
+            "tools": [{"type": "function", "function": _function(t)} for t in tools],
         }
         request = urllib.request.Request(  # noqa: S310 - this machine
             self.url, json.dumps(body).encode(), {"Content-Type": "application/json"}
@@ -95,6 +192,21 @@ class OllamaModel:
         if calls:
             spoken["tool_calls"] = calls
         return [*results, spoken] if text or calls else results
+
+
+def _function(tool: dict) -> dict:
+    """A tool in OpenAI's format, which Ollama uses as well."""
+    return {"name": tool["name"], "description": tool["description"],
+            "parameters": tool["inputSchema"]["json"]}  # fmt: skip
+
+
+def _arguments(text: str | None) -> dict:
+    """The model wrote these, so they can be anything. The tools check what is in them."""
+    try:
+        found = json.loads(text or "{}")
+    except ValueError:
+        return {}
+    return found if isinstance(found, dict) else {}
 
 
 def _name(name: str) -> str:

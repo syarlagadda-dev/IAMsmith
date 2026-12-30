@@ -37,8 +37,6 @@ from .web import Web
 
 ACCOUNT, REGION = "123456789012", "us-east-1"
 PERSON = "11111111-2222-3333-4444-555555555555"  # the one invited user, as Cognito names people
-# A real model can be scored against the simulated account, so calls to it go through.
-MOCK = {"core": {"passthrough": {"urls": [r"https://bedrock-runtime\..*"], "services": []}}}
 
 
 def starting(cat: Catalog) -> Access:
@@ -195,7 +193,7 @@ class World(AbstractContextManager):
         self.start, self.emails, self.confirmed = start or starting(cat), [], {}
         self.cat, self.planted, self.model = cat, planted, model
         self.code = {cat.repositories[0]: this_repository(cat)}  # what the repo finder downloads
-        self.mock, self.clients = mock_aws(config=MOCK), {}
+        self.mock, self.clients = mock_aws(), {}
 
     def __enter__(self) -> World:
         os.environ.setdefault("AWS_ACCESS_KEY_ID", "testing")
