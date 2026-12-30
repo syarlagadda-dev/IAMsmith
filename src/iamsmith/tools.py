@@ -343,8 +343,10 @@ class Toolbox:
     def _number(self, p: Change, repository: str) -> int:
         """The same plan keeps its number, so the page never shows it twice. One that was merged is
         used up: if access went back to what it was, the plan is a new one."""
-        for number, known in enumerate(self.plans, 1):
-            if known == (p, repository) and self.pulls.get(number, {}).get("state") != "merged":
+        wanted = (p.before, p.edits(), repository)  # not `after`, which has today's date in it
+        for number, (known, where) in enumerate(self.plans, 1):
+            same = (known.before, known.edits(), where) == wanted
+            if same and self.pulls.get(number, {}).get("state") != "merged":
                 return number
         self.plans.append((p, repository))
         return len(self.plans)

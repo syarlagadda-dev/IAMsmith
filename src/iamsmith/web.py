@@ -19,7 +19,7 @@ from collections.abc import Callable
 from . import access, audit
 from .catalog import Catalog, load
 from .change import VERBS, Rejected, build, check_target, describe
-from .collector import load_note, round_lines
+from .collector import load_note, round_lines, together
 from .github import GitHub, GitHubError, Moved
 from .signin import NotSignedIn, SignIn
 from .tools import REVIEW
@@ -80,23 +80,25 @@ class Web:
 
     def state(self, _body: str) -> dict:
         since = self._round()
-        live = access.current(self.iam, self.ddb, self.cat, self.account, self.confirmed)
-        try:
-            wanted, pulls = self._look()
-        except GitHubError as error:
-            print(json.dumps({"event": "github", "error": str(error)}))
-            wanted, pulls = None, None
+        live, (wanted, pulls), case, problems, agent, *found = together(
+            lambda: access.current(self.iam, self.ddb, self.cat, self.account, self.confirmed),
+            self._look_if_connected,
+            lambda: load_note(self.ddb, self.cat, "case"),
+            lambda: audit.check_live(self.iam, self.ddb, self.cat, self.account),
+            lambda: self._agent(since),
+            *(functools.partial(self._table, table, since) for table in self.cat.tables),
+        )
         return {
             "now": int(time.time() * 1000),
             "since": since,
             "access": access.to_json(self.cat, live),
             "wanted": wanted and access.to_json(self.cat, wanted),
-            "case": load_note(self.ddb, self.cat, "case"),
+            "case": case,
             "pulls": pulls and self._this_round(pulls, since),
             "github": pulls is not None,
-            "agent": [e["message"].strip() for e in self._agent(since)][-MAX_LINES:],
-            "tables": {t: self._table(t, since) for t in self.cat.tables},
-            "problems": audit.check_live(self.iam, self.ddb, self.cat, self.account),
+            "agent": [e["message"].strip() for e in agent][-MAX_LINES:],
+            "tables": dict(zip(self.cat.tables, found, strict=True)),
+            "problems": problems,
         }
 
     def run_readers(self, _body: str) -> dict:
@@ -164,6 +166,13 @@ class Web:
         looks = [github.look() for github in self.github.values()]
         return looks[0][0], [pull for _, pulls in looks for pull in pulls]
 
+    def _look_if_connected(self) -> tuple[access.Access | None, list[dict] | None]:
+        try:
+            return self._look()
+        except GitHubError as error:
+            print(json.dumps({"event": "github", "error": str(error)}))
+            return None, None
+
     def _round(self) -> int:
         """When the last reset ran. Older logs and pull requests no longer count."""
         return load_note(self.ddb, self.cat, "history").get("at", 0)
@@ -199,20 +208,14 @@ class Web:
 
     def _agent(self, since_ms: int) -> list[dict]:
         """The agent's steps in this round, as they are in its log."""
-        found, extra = [], {}
-        for _ in range(10):
-            page = self.logs.filter_log_events(
-                logGroupName=self.cat.log_group("agent"), startTime=since_ms, **extra
-            )
-            found += [e for e in page["events"] if e["message"][:1] == "{"]
-            if not page.get("nextToken"):
-                break
-            extra = {"nextToken": page["nextToken"]}
-        return found
+        pages = self.logs.get_paginator("filter_log_events").paginate(
+            logGroupName=self.cat.log_group("agent"), startTime=since_ms
+        )
+        return [e for page in pages for e in page["events"] if e["message"][:1] == "{"]
 
     def _table(self, name: str, since_ms: int) -> list[dict]:
         """The newest attempts to read one table, the made-up ones of this round included."""
-        found = round_lines(self.logs, self.cat, name, since_ms, int(time.time() * 1000))
+        found = round_lines(self.logs, self.cat, since_ms, int(time.time() * 1000), name)
         return sorted(found, key=lambda line: line["at"])[-MAX_LINES:]
 
 
@@ -282,7 +285,10 @@ def handler(event: dict, _context) -> dict:
     def run(name: str) -> bool:
         """The reset runs in the background, the check while we wait."""
         if name == "reset":
-            reply = functions.invoke(FunctionName=cat.role(name), InvocationType="Event")
+            now = json.dumps({"at": int(time.time() * 1000)}).encode()
+            reply = functions.invoke(
+                FunctionName=cat.role(name), Payload=now, InvocationType="Event"
+            )
         else:
             question = json.dumps({"ask": "check"}).encode()
             reply = functions.invoke(FunctionName=cat.role(name), Payload=question)

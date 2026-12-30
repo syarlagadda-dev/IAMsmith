@@ -175,15 +175,20 @@ async function act(label, work) {
 }
 
 /** Logs take a few seconds to arrive, so look again until `done` or the time is up. */
-async function until(done, seconds) {
+async function until(done, seconds, late = "Still waiting for logs. Refresh in a minute.") {
   const end = Date.now() + seconds * 1000;
   do {
     await new Promise((resolve) => setTimeout(resolve, 2000));
-    await load();
+    try {
+      await load();
+    } catch (problem) {
+      if (problem.error === "sign_in") throw problem;
+      continue; // one slow answer is no reason to stop looking
+    }
     if (!state) return;
     if (done()) return;
   } while (Date.now() < end);
-  notice("Still waiting for logs. Refresh in a minute.");
+  notice(late);
 }
 
 const realLines = () => tables.reduce((n, t) => n + state.tables[t].filter((x) => !x.made_up).length, 0);
@@ -247,11 +252,12 @@ function build(p) {
 }
 
 function startOver() {
-  return act("Starting over. The new logs can take a minute to arrive…", async () => {
+  return act("Starting over. AWS can take a few minutes to find the new logs…", async () => {
     const before = state.since;
     await call("api/reset", {});
     chosen = newest = 0;
-    await until(() => state.since !== before && state.case.findings, 180);
+    await until(() => state.since !== before && state.case.findings, 540,
+      "AWS needs longer than usual to find the new logs. The first check follows by itself. Refresh in a few minutes.");
   });
 }
 

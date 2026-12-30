@@ -153,7 +153,7 @@ locals {
     } },
     {
       repo-finder = { role = aws_iam_role.repo_finder.arn, module = "finder", env = {}, timeout = 60 }
-      reset       = { role = aws_iam_role.reset.arn, module = "reset", env = {}, timeout = 180 }
+      reset       = { role = aws_iam_role.reset.arn, module = "reset", env = {}, timeout = 300 }
       web = { role = aws_iam_role.web.arn, module = "web", env = {
         ACCOUNT_ID = local.account_id
         AGENT_ARN  = join("", aws_bedrockagentcore_agent_runtime.agent[*].agent_runtime_arn) # empty in a Lambda
@@ -172,7 +172,7 @@ resource "aws_lambda_function" "this" {
   runtime          = "python3.13"
   architectures    = ["arm64"]
   timeout          = each.value.timeout
-  memory_size      = 256
+  memory_size      = 1024 # more memory also means a faster processor
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
   tags             = { Component = contains(local.readers, each.key) ? "reader" : each.key }

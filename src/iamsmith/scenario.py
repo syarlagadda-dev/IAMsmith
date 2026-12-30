@@ -6,8 +6,6 @@ their logs, as many real services do.
 
 from __future__ import annotations
 
-import json
-
 from .catalog import Catalog
 
 DAY = 86_400_000
@@ -48,7 +46,7 @@ START = {
 
 # One made-up record of the month before a round. The logs and the older daily counts both come from
 # it, so they always agree. Each entry: (reads that worked, reads that were refused), today first.
-LOGGED_DAYS = 7  # CloudWatch takes no log lines dated more than 14 days back
+LOGGED_DAYS = 7  # the days before that are only counted
 USUAL = {
     "client-reader/client-table": 5,
     "dev-reader/client-table": 4,
@@ -77,11 +75,11 @@ def record(cat: Catalog, days: int) -> dict[str, list[tuple[int, int]]]:
     return found
 
 
-def log_lines(cat: Catalog, table: str, start: int, planted: bool) -> list[list[dict]]:
-    """The last days of the record, as the Lambdas would have logged them for this table. Oldest day
-    first, because AWS takes at most a day at a time."""
+def log_lines(cat: Catalog, table: str, start: int, planted: bool) -> list[dict]:
+    """The last days of the record, as the Lambdas would have logged them for this table. Oldest
+    first, and `at` says when."""
     denies = {"client-reader/admin-table", "client-reader/dev-table", "dev-reader/admin-table"}
-    days, all_days, notes = [], record(cat, LOGGED_DAYS), rows(cat, table, planted)
+    found, all_days, notes = [], record(cat, LOGGED_DAYS), rows(cat, table, planted)
     for day in reversed(range(LOGGED_DAYS)):
         lines = []
         for reader in cat.readers:
@@ -99,9 +97,8 @@ def log_lines(cat: Catalog, table: str, start: int, planted: bool) -> list[list[
         # Spread over the day, ending just before the round starts.
         step = DAY // (len(lines) + 1)
         first = start - (day + 1) * DAY
-        days.append([{"timestamp": first + step * (i + 1), "message": json.dumps(line)}
-                     for i, line in enumerate(lines)])  # fmt: skip
-    return [d for d in days if d]
+        found += [{"at": first + step * (i + 1), **line} for i, line in enumerate(lines)]
+    return found
 
 
 def older_counts(cat: Catalog, days: int) -> dict[str, dict[str, int]]:

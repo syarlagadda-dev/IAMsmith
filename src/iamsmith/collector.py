@@ -17,7 +17,9 @@ import os
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from . import access, scenario
@@ -53,6 +55,15 @@ def save_note(ddb, cat: Catalog, name: str, value: dict) -> None:
     ddb.put_item(TableName=cat.state_table, Item=item)
 
 
+# --- Reading ----------------------------------------------------------------------------------
+
+
+def together(*jobs: Callable[[], object]) -> list:
+    """Do slow things at the same time. Nearly all of the time is waiting for AWS."""
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        return [job.result() for job in [pool.submit(job) for job in jobs]]
+
+
 # --- Counting ---------------------------------------------------------------------------------
 
 
@@ -66,13 +77,15 @@ class Activity:
         self.why = {a: Counter() for a in cat.accesses}
 
 
-def round_lines(logs, cat: Catalog, table: str, start: int, now: int) -> Iterator[dict]:
+def round_lines(logs, cat: Catalog, start: int, now: int, table: str) -> Iterator[dict]:
     """This round's attempts to read one table: the made-up days before the reset, and everything
-    since. The stream tells who wrote a line. Only the reset can write to a made-up one."""
-    first = now - SETTINGS["window_days"] * DAY
+    since. The stream tells who wrote a line. Only the reset can write to a made-up one.
+
+    CloudWatch hands out what it finds in many small pages, one after another and half
+    a second each, so never search further back than this round."""
     pages = logs.get_paginator("filter_log_events").paginate(
         logGroupName=cat.log_group(table),
-        startTime=max(first, start - scenario.LOGGED_DAYS * DAY),
+        startTime=max(start, now - SETTINGS["window_days"] * DAY),
     )
     for event in (e for page in pages for e in page["events"]):
         try:
@@ -82,7 +95,7 @@ def round_lines(logs, cat: Catalog, table: str, start: int, now: int) -> Iterato
             if made_up or (reader in cat.readers and event["timestamp"] >= start):
                 why = line.get("why")
                 yield {
-                    "at": event["timestamp"],
+                    "at": int(line["at"]) if made_up else event["timestamp"],
                     "reader": reader,
                     "outcome": {"ok": "ok", "denied": "denied"}[line["outcome"]],
                     "why": why if why in WHY else "unclear",
@@ -103,8 +116,12 @@ def count(logs, ddb, cat: Catalog, now: int) -> tuple[int, Activity]:
                 found.worked[name][age] += times
                 found.made_up[name][age] += times
 
-    for table in cat.tables:
-        for line in round_lines(logs, cat, table, start, now):
+    def lines_of(table: str) -> list[dict]:
+        return list(round_lines(logs, cat, start, now, table))
+
+    read = together(*(partial(lines_of, table) for table in cat.tables))
+    for table, lines in zip(cat.tables, read, strict=True):
+        for line in lines:
             name, day = f"{line['reader']}/{table}", (now - line["at"]) // DAY
             (found.worked if line["outcome"] == "ok" else found.denied)[name][day] += 1
             found.made_up[name][day] += line["made_up"]
@@ -177,11 +194,15 @@ class Collector:
             raise Question(f"ask must be one of {sorted(kinds)}")
         return kinds[question["ask"]](question)
 
-    def _look(self) -> tuple[int, int, Access, Activity]:
+    def _look(self, *more: Callable[[], object]) -> tuple:
+        """The time, the round, the live access and what happened, and the answers to `more`."""
         now = int(self.now() * 1000)
-        live = access.current(self.iam, self.ddb, self.cat, self.account, self.confirmed)
-        start, seen = count(self.logs, self.ddb, self.cat, now)
-        return now, start, live, seen
+        live, (start, seen), *rest = together(
+            lambda: access.current(self.iam, self.ddb, self.cat, self.account, self.confirmed),
+            lambda: count(self.logs, self.ddb, self.cat, now),
+            *more,
+        )
+        return now, start, live, seen, *rest
 
     def _sources(self, look_again: bool) -> dict:
         """Which repository creates each role and table, from the repo finder. Every check looks
@@ -198,8 +219,7 @@ class Collector:
 
     def findings(self, _question: dict, look_again: bool = False) -> dict:
         """The case file. Kept for the page as well."""
-        now, start, live, seen = self._look()
-        sources = self._sources(look_again)
+        now, start, live, seen, sources = self._look(lambda: self._sources(look_again))
         found = findings(self.cat, live, seen, date(now))
         case = {
             "at": now,

@@ -1,12 +1,13 @@
 """The collector: what it counts, what it finds, what it emails, and the made-up past."""
 
 import json
+import threading
 import time
 from datetime import UTC, datetime
 
 import pytest
 
-from iamsmith import access, reader, scenario
+from iamsmith import access, reader, reset, scenario, tools
 from iamsmith.access import Access
 from iamsmith.collector import DAY, SETTINGS, Activity, Question, findings, load_note
 from iamsmith.sim import ACCOUNT, World, starting
@@ -75,24 +76,49 @@ def test_the_first_case_file_and_email_come_from_the_made_up_record(cat, world):
         assert all(d["of_those_made_up"] == d["worked"] + d["refused"] for d in told)
 
 
-def test_the_made_up_logs_fit_what_aws_accepts(cat):
-    now = int(time.time() * 1000)
+def test_the_made_up_lines_say_when_and_are_written_with_todays_date(cat, world):
+    """The real CloudWatch had not found lines that were dated in the past after 90 seconds."""
+    now = load_note(world.ddb, cat, "history")["at"]
     for table in cat.tables:
-        days = scenario.log_lines(cat, table, now, True)
-        times = [e["timestamp"] for day in days for e in day]
-        assert times == sorted(times) and now - 14 * DAY < times[0] and times[-1] < now
-        assert all(day[-1]["timestamp"] - day[0]["timestamp"] < DAY for day in days)
+        times = [line["at"] for line in scenario.log_lines(cat, table, now, True)]
+        assert times == sorted(times) and now - 7 * DAY < times[0] and times[-1] < now
+        written = world.logs.filter_log_events(logGroupName=cat.log_group(table))["events"]
+        assert {e["timestamp"] for e in written if e["logStreamName"] == f"made-up/{now}"} == {now}
+
+
+def test_another_try_goes_on_with_the_same_round(cat, world, monkeypatch):
+    """Lambda repeats a failed reset. On the real account that threw away the round before."""
+    clients = [world.client("reset", s) for s in ("dynamodb", "logs")]
+    at, checks = int(time.time() * 1000) + 5, []
+
+    def begin():
+        return reset.reset(*clients, cat, lambda: checks.append(1), at=at)
+
+    with monkeypatch.context() as slow:
+        slow.setattr(reset, "PATIENCE", 0)
+        slow.setattr(reset, "_arrived", lambda *_: 0)
+        with pytest.raises(RuntimeError, match="cannot be searched yet"):
+            begin()
+    assert not checks and begin()["at"] == at and checks == [1]
+    made = [e for t in cat.tables for e in lines(world, t) if e[0] == f"made-up/{at}"]
+    assert len(made) == sum(len(scenario.log_lines(cat, t, at, True)) for t in cat.tables)
+
+
+def test_the_reset_takes_only_a_recent_time_from_outside():
+    now = int(time.time() * 1000)
+    assert reset._asked_at({"at": now - 1000}) == now - 1000
+    for odd in ({}, {"at": "x"}, {"at": True}, {"at": 1}, {"at": now + 10 * DAY}):
+        assert reset._asked_at(odd) == 0
 
 
 def test_the_made_up_denials_match_the_starting_access(cat):
     start = starting(cat)
     for table in cat.tables:
-        for day in scenario.log_lines(cat, table, 10 * DAY, True):
-            for line in (json.loads(e["message"]) for e in day):
-                name = f"{line['reader']}/{table}"
-                assert (line["outcome"] == "ok") == start.works(name)
-                if line["outcome"] == "denied":
-                    assert (line["why"] == "explicit deny") == (name in start.deny)
+        for line in scenario.log_lines(cat, table, 10 * DAY, True):
+            name = f"{line['reader']}/{table}"
+            assert (line["outcome"] == "ok") == start.works(name)
+            if line["outcome"] == "denied":
+                assert (line["why"] == "explicit deny") == (name in start.deny)
 
 
 def test_only_new_findings_are_emailed(world):
@@ -264,3 +290,39 @@ def test_worlds_can_start_elsewhere(cat):
     start = Access(frozenset(["dev-reader/client-table"]), frozenset(), {})
     with World(cat, start=start) as world:
         assert world.access() == start
+
+
+def test_logs_in_many_small_pages_give_the_same_answers(cat, world):
+    """The real CloudWatch gives about three lines per page, half a second apart, one table after
+    the other. The page took a minute to load, and missed all but ten pages of the agent's steps."""
+    world.ask(tools.REVIEW)
+    look, session = world.web(), world.session()
+    kept = ("since", "agent", "tables", "access", "problems")
+    case, state = world.collect(FIND), look.respond("GET", "/api/state", session, "")[1]
+
+    at_once, most, asked, lock = 0, 0, [], threading.Lock()
+
+    def begin(params, **_):
+        nonlocal at_once, most
+        with lock:
+            at_once += 1
+            most = max(most, at_once)
+            asked.append(params["startTime"])
+        time.sleep(0.02)
+        return params | {"limit": 3}
+
+    def end(**_):
+        nonlocal at_once
+        with lock:
+            at_once -= 1
+
+    for role in ("web", "collector"):
+        events = world.client(role, "logs").meta.events
+        events.register("provide-client-params.cloudwatch-logs.FilterLogEvents", begin)
+        events.register("after-call.cloudwatch-logs.FilterLogEvents", end)
+    slow = world.collect(FIND)
+    assert slow | {"at": 0} == case | {"at": 0} and len(asked) > 30 and most == len(cat.tables)
+    status, again = look.respond("GET", "/api/state", session, "")
+    assert status == 200 and {k: again[k] for k in kept} == {k: state[k] for k in kept}
+    assert most == len(cat.tables) + 1 and len(state["agent"]) > 3
+    assert min(asked) >= case["round"]  # nothing older than this round is searched
