@@ -20,7 +20,7 @@ from .tools import REMINDER, Toolbox, specs
 
 MAX_REMINDERS = 2
 MAX_STEPS = 20  # model calls per message, so a confused model cannot run up a bill
-MIN_SECONDS = 360  # the longest one step can take, so it is not started with less time than this
+MIN_SECONDS = 300  # the longest one step can take, so it is not started with less time than this
 MAX_MEMORY = 20  # earlier messages it is shown
 WAIT = 20  # seconds between tries when Bedrock's limit of tokens per minute is reached
 MAX_WAITS = 6  # for one answer. After 2 minutes, a limit per minute has had time to refill twice

@@ -15,11 +15,16 @@
       "Sid": "AskModel",
       "Effect": "Allow",
       "Action": [
-        "bedrock:InvokeModel"
+        "bedrock-mantle:CreateInference"
       ],
       "Resource": [
-        "arn:aws:bedrock:${region}::foundation-model/openai.gpt-oss-120b-1:0"
-      ]
+        "arn:aws:bedrock-mantle:${region}:${account_id}:project/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "bedrock-mantle:Model": "openai.gpt-oss-120b"
+        }
+      }
     },
     {
       "Sid": "Remember",
@@ -51,7 +56,7 @@
       "Effect": "Deny",
       "Action": "*",
       "NotResource": [
-        "arn:aws:bedrock:${region}::foundation-model/openai.gpt-oss-120b-1:0",
+        "arn:aws:bedrock-mantle:${region}:${account_id}:project/*",
         "arn:aws:lambda:${region}:${account_id}:function:iamsmith-collector",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/bedrock-agentcore/runtimes/iamsmith_agent-*",
         "arn:aws:logs:${region}:${account_id}:log-group:/aws/lambda/iamsmith-agent:*",

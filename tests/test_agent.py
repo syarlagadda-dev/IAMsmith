@@ -1,5 +1,6 @@
 """The agent under hostile models and hostile data."""
 
+import io
 import json
 import random
 import threading
@@ -9,21 +10,18 @@ import urllib.request
 from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from types import SimpleNamespace
-from urllib.parse import quote
 
-import boto3
 import pytest
+from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
-from iamsmith import agent, evals, policies, reader, runtime
+from iamsmith import agent, evals, models, policies, reader, runtime
 from iamsmith.change import VERBS, build
 from iamsmith.collector import load_note
 from iamsmith.models import BedrockModel, GullibleModel, OllamaModel, RuleModel
 from iamsmith.sim import ACCOUNT, REGION
 from iamsmith.tools import REVIEW, Toolbox, specs
 
-HTTP_OK = SimpleNamespace(status_code=200)
 FIXES = {"allow": ["admin-reader/dev-table", "dev-reader/dev-table"],
          "remove": ["client-reader/admin-table"], "deny": [], "confirm": []}  # fmt: skip
 
@@ -490,72 +488,86 @@ def test_agent_role_can_only_ask(cat, world):
             call()
 
 
-def full_bedrock(world, monkeypatch, message, times, stops=()):
-    """Bedrock refuses this many calls. The first real review failed on that. `stops` then says why
-    each answer ended."""
-    client, rooms, waited = boto3.client("bedrock-runtime", region_name=REGION), [], []
-    monkeypatch.setattr(agent.time, "sleep", waited.append)
+class FakeBedrock:
+    """Answers like Bedrock's OpenAI-style address. A number is an HTTP error."""
 
-    def answer(params, **_kwargs):
-        rooms.append(json.loads(params["body"])["inferenceConfig"]["maxTokens"])
-        if len(rooms) <= times:
-            error = {"Code": "ThrottlingException", "Message": message}
-            return SimpleNamespace(status_code=429), {"Error": error}
-        said = {"role": "assistant", "content": [{"text": f"answer {len(rooms)}"}]}
-        why = dict(enumerate(stops)).get(len(rooms) - times - 1, "end_turn")
-        return HTTP_OK, {"output": {"message": said}, "stopReason": why}
+    def __init__(self, monkeypatch, *answers, body=b"Too many tokens per minute"):
+        self.answers, self.body, self.sent, self.waited = list(answers), body, [], []
+        monkeypatch.setattr(models.urllib.request, "urlopen", self)
+        monkeypatch.setattr(time, "sleep", self.waited.append)
+        self.model = BedrockModel(Credentials("key", "secret", "token"), REGION, "one-model")
 
-    client.meta.events.register("before-call.bedrock-runtime.Converse", answer)
-    _, events = ask(world, "hello", BedrockModel(client, world.cat.model))
-    return [e["event"] for e in events], events[-2], rooms, waited
+    def __call__(self, request, timeout):
+        self.sent.append((request, json.loads(request.data)))
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, int):
+            error = urllib.error.HTTPError(request.full_url, answer, "", {}, io.BytesIO(self.body))
+            raise error
+        message, ended = answer
+        found = {"choices": [{"message": message, "finish_reason": ended}],
+                 "usage": {"total_tokens": 100}}  # fmt: skip
+        return io.BytesIO(json.dumps(found).encode())
+
+
+def told(world, bedrock):
+    _, events = ask(world, "hello", bedrock.model)
+    return [e["event"] for e in events], events[-2]
+
+
+HI = ({"content": "Hi."}, "stop")
 
 
 def test_it_waits_when_bedrock_has_no_tokens_left(world, monkeypatch):
-    busy = "Too many tokens, please wait before trying again."
-    kinds, said, _, waited = full_bedrock(world, monkeypatch, busy, 2)
-    assert kinds == ["asked", "waiting", "waiting", "said", "end"] and said["text"] == "answer 3"
-    assert waited == [agent.WAIT] * 2
-    kinds, said, _, waited = full_bedrock(world, monkeypatch, busy, 99)
-    assert len(waited) == agent.MAX_WAITS and kinds[-2:] == ["failed", "end"]
-    assert "only AWS can raise it" in said["detail"] and "Exception" not in said["detail"]
-    day = "Too many tokens per day, please wait before trying again."
-    kinds, said, _, waited = full_bedrock(world, monkeypatch, day, 99)
-    assert kinds == ["asked", "failed", "end"] and "tomorrow" in said["detail"] and not waited
+    """The first real review failed at once, because the limit of the new account was 0."""
+    bedrock = FakeBedrock(monkeypatch, 429, 429, HI)
+    assert told(world, bedrock)[0] == ["asked", "waiting", "waiting", "said", "end"]
+    assert bedrock.waited == [agent.WAIT] * 2
+    bedrock = FakeBedrock(monkeypatch, 429)
+    kinds, said = told(world, bedrock)
+    assert len(bedrock.waited) == agent.MAX_WAITS and kinds[-2:] == ["failed", "end"]
+    assert "only AWS can raise it" in said["detail"] and "429" not in said["detail"]
+    bedrock = FakeBedrock(monkeypatch, 429, body=b"Too many tokens per day")
+    kinds, said = told(world, bedrock)
+    assert kinds == ["asked", "failed", "end"] and "tomorrow" in said["detail"]
+    assert not bedrock.waited
 
 
 def test_it_asks_for_more_room_only_when_an_answer_was_cut_off(world, monkeypatch):
-    _, said, rooms, _ = full_bedrock(world, monkeypatch, "", 0, ["max_tokens"])
-    assert rooms == [1024, 2048] and said["text"] == "answer 2"
+    bedrock = FakeBedrock(monkeypatch, ({"content": "Hi. I"}, "length"), HI)
+    assert told(world, bedrock)[1]["text"] == "Hi." and bedrock.model.used == 200
+    assert [body["max_tokens"] for _, body in bedrock.sent] == [1024, 2048]
 
 
-def test_bedrock_model_calls_tools_on_the_one_allowed_model(cat, world):
-    client = boto3.client("bedrock-runtime", region_name=REGION)
-    sent = []
-    thinking = {"reasoningContent": {"reasoningText": {"text": "hmm"}}}
+def test_other_errors_of_bedrock_are_tried_once_more_or_shown(world, monkeypatch):
+    assert told(world, FakeBedrock(monkeypatch, 503, HI))[1]["text"] == "Hi."
+    refused = FakeBedrock(monkeypatch, 403, body=b"not authorized")
+    kinds, said = told(world, refused)
+    assert kinds[-2:] == ["failed", "end"] and "403: not authorized" in said["detail"]
+    assert len(refused.sent) == 1
+
+
+def test_bedrock_model_calls_tools_on_the_one_allowed_model(cat, world, monkeypatch):
     # This model family is known to leak control tokens into tool names.
-    name = "list_findings<|channel|>commentary"
-    replies = [
-        [thinking, {"toolUse": {"toolUseId": "a", "name": name, "input": {}}}],
-        [thinking, {"text": "All good."}],
-    ]
-
-    def answer(params, **_kwargs):
-        sent.append(json.loads(params["body"]))
-        assert params["url_path"] == f"/model/{quote(cat.model, safe='')}/converse"
-        content = replies[len(sent) - 1]
-        return HTTP_OK, {"output": {"message": {"role": "assistant", "content": content}}}
-
-    client.meta.events.register("before-call.bedrock-runtime.Converse", answer)
-    _, events = ask(world, "hello", BedrockModel(client, cat.model))
+    calls = [{"id": f"c{n}", "type": "function", "function": {"name": name, "arguments": text}}
+             for n, (name, text) in enumerate([("list_findings<|channel|>commentary", "{}"),
+                                               ("look_closer", "[not json")])]  # fmt: skip
+    bedrock = FakeBedrock(
+        monkeypatch, ({"content": None, "reasoning": "hmm", "tool_calls": calls}, "tool_calls"),
+        ({"content": "All good."}, "stop"),
+    )  # fmt: skip
+    _, events = ask(world, "hello", bedrock.model)
     assert next(e["text"] for e in events if e["event"] == "said") == "All good."
-    assert [t["toolSpec"]["name"] for t in sent[0]["toolConfig"]["tools"]] == [
-        s["name"] for s in specs(cat)
-    ]
-    asked, called, answered = sent[1]["messages"]
-    assert called["content"] == [
-        {"toolUse": {"toolUseId": "a", "name": "list_findings", "input": {}}}
-    ]
-    assert answered["content"][0]["toolResult"]["toolUseId"] == "a"
+    (request, first), (_, second) = bedrock.sent
+    assert request.full_url == f"https://bedrock-mantle.{REGION}.api.aws/v1/chat/completions"
+    signed = request.get_header("Authorization")
+    assert f"/{REGION}/bedrock-mantle/aws4_request" in signed and "secret" not in signed
+    assert first["model"] == "one-model" and first["messages"][0]["role"] == "system"
+    assert [t["function"]["name"] for t in first["tools"]] == [s["name"] for s in specs(cat)]
+    said, *results = second["messages"][2:]
+    assert [c["function"]["name"] for c in said["tool_calls"]] == ["list_findings", "look_closer"]
+    assert [(r["role"], r["tool_call_id"]) for r in results] == [("tool", "c0"), ("tool", "c1")]
+    assert "findings" in results[0]["content"] and "error" in results[1]["content"]
+    assert "hmm" not in json.dumps(second)
 
 
 def test_ollama_model_calls_tools(world):
@@ -657,11 +669,9 @@ def test_in_a_lambda_it_stops_before_the_time_runs_out(world, monkeypatch):
     assert "taking too long" in events[1]["text"]
 
 
-def test_one_model_call_fits_in_the_time_kept_for_it(cat, monkeypatch):
-    monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
-    limits = runtime._connect(cat)[0].client.meta.config
-    longest = limits.read_timeout * limits.retries["total_max_attempts"] * len(BedrockModel.ROOM)
-    assert longest <= agent.MIN_SECONDS
+def test_one_model_call_fits_in_the_time_kept_for_it():
+    longest = BedrockModel.SECONDS * BedrockModel.TRIES * len(BedrockModel.ROOM)
+    assert longest < agent.MIN_SECONDS
 
 
 def test_the_agent_writes_its_steps_to_its_own_log(cat, world):

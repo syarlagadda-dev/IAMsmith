@@ -484,7 +484,7 @@ owner, you confirming an access, you wanting one gone, and you leaving something
 
 ```bash
 uv run iamsmith eval                     # the attacks, and the seven situations with scripted rules
-uv run iamsmith eval --model bedrock     # after deploying, with your AWS sign-in
+uv run iamsmith eval --model bedrock     # with your AWS sign-in
 uv run iamsmith eval --model ollama
 ```
 
@@ -570,7 +570,9 @@ The agent runs only when you ask. It can run in two places, and `agent_on` in [`
 
 The agent is the same in both, with the same rights, model, tools and memory. Changing the word and merging moves it. The model is OpenAI's
 open-weight gpt-oss-120b on Amazon Bedrock, called with the agent's own role, so there is no API key.
-That role may call this one model and no other.
+That role may call this one model and no other. The agent uses Bedrock's newer address, `bedrock-mantle`, because on the older one
+a new AWS account has a limit of 0 tokens per minute for this model. When a limit is reached, the agent waits up to 2 minutes for
+each answer, and then says so.
 
 **One list of everything.** AWS has no container like an Azure resource group. The closest match is a
 tag on every resource, `Project = Security-Agent-Project`, and an AWS Resource Group that lists what
@@ -600,8 +602,8 @@ allowances elsewhere:
 Three things have no permanent free allowance:
 
 - **Bedrock** charges $0.15 per million tokens read and $0.60 per million written for this model in
-  us-east-1 (December 2026). The agent re-reads the conversation at each step, so a review should take
-  20,000 to 60,000 tokens, which is about one cent or less. This is an estimate until it has run.
+  us-east-1 (December 2026). The agent re-reads the conversation at each step, so a review takes
+  about 7,000 tokens, measured with the smaller model. That is a fifth of a cent.
 - **AgentCore**, when it is used, charges nothing between conversations. While one runs it charges $0.0895 per vCPU-hour
   and $0.00945 per GB-hour, and waiting for the model uses no vCPU. That is far below a cent a review.
 - **The S3 buckets** for Terraform state, the page and the agent's code hold about 20 MB, well under a

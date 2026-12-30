@@ -89,13 +89,11 @@ class OwnLog:
 def _connect(cat: Catalog):
     """The model, the logs and the collector, all with the agent's own role."""
     import boto3
-    from botocore.config import Config
 
     from .models import BedrockModel
 
-    # At most agent.MIN_SECONDS for one answer, retries and a second, longer try included.
-    limits = Config(read_timeout=60, retries={"mode": "standard", "total_max_attempts": 3})
-    model = BedrockModel(boto3.client("bedrock-runtime", config=limits), cat.model)
+    session = boto3.Session()
+    model = BedrockModel(session.get_credentials(), session.region_name, cat.model)
     functions = boto3.client("lambda")
 
     def ask_collector(question: dict) -> dict:

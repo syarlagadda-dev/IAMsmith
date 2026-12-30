@@ -262,7 +262,9 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
     )
 
     sees_access = z3.And(_is(ACTION, "iam:listattachedrolepolicies"), _roles(cat, *readers))
-    model = f"arn:aws:bedrock:{REGION}::foundation-model/{cat.model}"
+    projects = z3.StringVal(f"arn:aws:bedrock-mantle:{REGION}:{ACCOUNT}:project/")
+    one_model = z3.And(z3.PrefixOf(projects, RESOURCE),
+                       _is(context("bedrock-mantle:Model"), cat.model))  # fmt: skip
     own_log, reset_log = f"/{cat.prefix}/agent", f"/aws/lambda/{cat.prefix}-reset"
     table_logs = [f"/{cat.prefix}/{t}" for t in tables]
     sees_denies = z3.And(_is(ACTION, "dynamodb:getresourcepolicy"), _tables(cat, *tables))
@@ -272,7 +274,7 @@ def prove_all(cat: Catalog, replace: dict[str, dict] | None = None) -> list[Resu
         return _is(RESOURCE, *(base + n for n in names))
 
     agent_spec = z3.Or(
-        z3.And(_is(ACTION, "bedrock:invokemodel"), _is(RESOURCE, model)),
+        z3.And(_is(ACTION, "bedrock-mantle:createinference"), one_model),
         z3.And(_is(ACTION, "lambda:invokefunction"), functions("collector")),
         z3.And(_is(ACTION, "logs:filterlogevents"), _logs(own_log)),
         _writes_log(own_log),
