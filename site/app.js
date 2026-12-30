@@ -31,6 +31,10 @@ function h(tag, props = {}, ...children) {
 
 /** Drop invisible and direction-changing characters from text a stranger may have written. */
 const clean = (text, limit = 500) => String(text).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "").slice(0, limit);
+/** What the agent said, line by line. It was asked for plain text, but models like to mark it up. */
+const plain = (text) => String(text).slice(0, 4000).split("\n")
+  .map((line) => clean(line, 4000).replace(/\*\*|`/g, "").replace(/^\s*[*-]\s+/, "• ").replace(/^#+\s+/, "").trimEnd())
+  .join("\n").replace(/\n{3,}/g, "\n\n").trim();
 const bytes = (text) => new TextEncoder().encode(text);
 const sha256 = async (data) => new Uint8Array(await crypto.subtle.digest("SHA-256", data));
 const base64url = (buffer) =>
@@ -527,7 +531,8 @@ function turnView(events, i, all) {
       ? h("ol", { className: "steps" }, steps.map((e) =>
         h("li", { className: e.result?.error ? "refused" : "" }, toolStep(e))))
       : null,
-    text("said").map((t) => h("p", { className: "reply" }, h("span", { className: "who" }, "Agent"), t)),
+    events.filter((e) => e.event === "said").map((e) =>
+      h("p", { className: "reply" }, h("span", { className: "who" }, "Agent"), plain(e.text))),
     text("note").map((t) => h("p", { className: "soft" }, t)),
     text("failed").map((t) => (justNow
       ? h("p", { className: "warning" }, `It stopped: ${t}`)

@@ -535,6 +535,25 @@ def test_why_the_agent_stopped_is_shown_once(page):
     assert page.problems == []
 
 
+class MarksUp(RuleModel):
+    SAID = "I see:\n\n1. **Conflict** \u2013 `client-reader`\n* <b>one</b> more\n\nRight?"
+
+    def reply(self, system, messages, tools):
+        return [{"text": self.SAID}]
+
+
+def test_what_the_agent_says_keeps_its_lines_and_loses_the_marks(page):
+    sign_in(page)
+    page.world.model = MarksUp()
+    page.get_by_label("Ask a question").fill("What do you see?")
+    click(page, "Send")
+    reply = page.locator(".reply")
+    expect(reply).to_contain_text("Right?", timeout=20_000)
+    want = "I see:\n\n1. Conflict \u2013 client-reader\n\u2022 <b>one</b> more\n\nRight?"
+    assert reply.inner_text().endswith(want)
+    shot(page, "11-marks")
+
+
 def test_a_sign_in_that_runs_out_leads_back_to_the_same_place(page):
     """Refuse calls the way the server does once a token is an hour old."""
     refuse = {"status": 401, "json": {"error": "sign_in"}}

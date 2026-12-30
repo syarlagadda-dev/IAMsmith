@@ -127,9 +127,13 @@ def test_the_agent_gets_repository_names_and_no_text_from_the_code(cat, world):
 def test_the_agent_can_only_pick_the_repository_that_manages_it(world):
     tools = world.ask("hi")
     fix = {"allow": ["dev-reader/dev-table"], "reason": "x"}
-    for wrong in ("", "evil/repo", "syarlagadda-dev/iamsmith "):
+    for missing in ({}, {"repository": " "}):
+        assert "Name the repository" in tools.call("propose_change", fix | missing)["error"]
+    for wrong in ("evil/repo", "syarlagadda-dev/iamsmith "):
         assert "not_approved" in tools.call("propose_change", fix | {"repository": wrong})["error"]
     assert tools.call("propose_change", fix | {"repository": HERE})["repository"] == HERE
+    typed = HERE.replace("-", "\u2011")  # as the model types it
+    assert tools.call("propose_change", fix | {"repository": typed})["repository"] == HERE
 
 
 def test_an_unknown_home_stops_the_plan_and_the_build(world):
