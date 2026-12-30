@@ -95,8 +95,8 @@ REVIEW_OPEN = REMINDER + (
     "The person asked for a review, so it must end with one written plan for all that is wrong. No "
     "plan of yours deals with this yet: {left}. Call propose_change now, with a step for each of "
     "these and everything you had already. No owner denies what is missing, so if it was refused "
-    "on several days, allow it. The person checks the plan before anything changes. Leave something "
-    "out only if a count or a date speaks against it, and then say which."
+    "on several days, allow it. The person checks the plan before anything changes. Leave "
+    "something out only if a count or a date speaks against it, and then say which."
 )
 DECIDED = (
     REMINDER + "The person just decided about {names}, and nothing is noted yet. Call "
