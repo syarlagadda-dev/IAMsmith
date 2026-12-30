@@ -311,7 +311,11 @@ class World(AbstractContextManager):
                 context["iam:PolicyARN"] = params["PolicyArn"]
         else:
             resource = "*"
-        return evaluate(action, resource, *self._role_policies(role), context, table)
+        given = (*self._role_policies(role), context, table)
+        # The real AWS checked a call to a Lambda under this name as well, and a deny there counts.
+        if service == "lambda" and evaluate(action, f"{resource}:$LATEST", *given) == EXPLICIT_DENY:
+            return EXPLICIT_DENY
+        return evaluate(action, resource, *given)
 
     def client(self, name: str, service: str):
         """A boto3 client limited to what the named role may do."""

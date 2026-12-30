@@ -14,6 +14,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from iamsmith import access, audit, local, scenario, web
 from iamsmith.catalog import DEFAULT_PATH
+from iamsmith.models import RuleModel
 from iamsmith.signin import NotSignedIn, SignIn, encode
 from iamsmith.sim import ACCOUNT, PERSON, UserPool, World, user_pool
 
@@ -499,6 +500,38 @@ def test_the_page_in_a_browser(cat, page):
     page.goto(page.url + "?code=stolen&state=made-up")  # someone else's sign-in link
     expect(page.get_by_text("was not started here")).to_be_visible()
     assert page.title() == "IAMsmith" and page.locator("img").count() == 0
+    assert page.problems == []
+
+
+class StopsAfterItsPlan(RuleModel):
+    def reply(self, system, messages, tools):
+        if any("propose_change" in str(m["content"]) for m in messages):
+            raise RuntimeError("out of order")
+        return super().reply(system, messages, tools)
+
+
+def test_why_the_agent_stopped_is_shown_once(page):
+    sign_in(page)
+    page.world.model = StopsAfterItsPlan()
+    warning, talk = page.get_by_text("It stopped: RuntimeError"), page.locator(".talk > li")
+    click(page, "Ask the agent to review")
+    expect(warning).to_have_count(1, timeout=20_000)
+    shot(page, "9-stopped")
+    click(page, "Check now")
+    expect(warning).to_have_count(0)
+    expect(page.get_by_role("button", name="Refresh")).to_be_enabled(timeout=20_000)
+    expect(warning).to_have_count(0)
+    expect(talk).to_have_count(1)
+    expect(page.get_by_role("button", name="Yes, build plan 1")).to_be_enabled()
+    shot(page, "10-later")
+    page.get_by_label("Ask a question").fill("Please propose a fix again")
+    click(page, "Send")  # its own failure shows, and the first one stays away
+    expect(talk).to_have_count(2, timeout=20_000)
+    expect(warning).to_have_count(1, timeout=20_000)
+    expect(talk.last).to_contain_text("It stopped")
+    page.reload()
+    expect(talk).to_have_count(2, timeout=20_000)
+    expect(warning).to_have_count(0)
     assert page.problems == []
 
 

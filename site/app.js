@@ -18,6 +18,7 @@ let chosen = 0; // the plan on screen, by number
 let newest = 0;
 const openLogs = new Set(); // which table logs are unfolded
 let following = null; // while the agent works: how many turns were done before
+let failuresFrom = null; // show why it stopped only for turns after this many done ones
 
 // --- Small helpers ---------------------------------------------------------------------------
 
@@ -114,7 +115,11 @@ function pickUp() {
   draw();
   const before = following;
   if (before !== null && turnsDone() <= before) act("The agent is working…", () => follow(before));
-  else following = null;
+  else {
+    failuresFrom = before; // it finished while you were signing in
+    following = null;
+    draw();
+  }
 }
 
 function signOut() {
@@ -161,6 +166,7 @@ const PROBLEMS = {
 /** Run one action with the buttons off, and say what went wrong if it fails. */
 async function act(label, work) {
   busy = label;
+  failuresFrom = null;
   notice("");
   if (state) draw();
   try {
@@ -221,7 +227,7 @@ async function ask(path, body, accepted = () => {}) {
 }
 
 async function follow(before) {
-  following = before;
+  following = failuresFrom = before;
   await until(() => turnsDone() > before, 900);
 }
 
@@ -509,7 +515,10 @@ function turns() {
   return found;
 }
 
-function turnView(events) {
+/** Why the agent stopped is shown once, for the message just sent. The agent's log keeps all of it. */
+function turnView(events, i, all) {
+  const doneBefore = all.slice(0, i).filter((t) => t.at(-1).event === "end").length;
+  const justNow = failuresFrom !== null && doneBefore >= failuresFrom;
   const steps = events.filter((e) => e.event === "tool");
   const text = (kind) => events.filter((e) => e.event === kind).map((e) => clean(e.text ?? e.detail, 4000));
   return h("li", {},
@@ -520,7 +529,9 @@ function turnView(events) {
       : null,
     text("said").map((t) => h("p", { className: "reply" }, h("span", { className: "who" }, "Agent"), t)),
     text("note").map((t) => h("p", { className: "soft" }, t)),
-    text("failed").map((t) => h("p", { className: "warning" }, `It stopped: ${t}`)),
+    text("failed").map((t) => (justNow
+      ? h("p", { className: "warning" }, `It stopped: ${t}`)
+      : h("p", { className: "soft" }, "This one was not finished."))),
     events.at(-1).event === "waiting"
       ? h("p", { className: "soft" }, "Amazon Bedrock allows this account only so many tokens per minute. The agent is waiting for more. If there are none after 2 minutes, it stops and says so.")
       : null);

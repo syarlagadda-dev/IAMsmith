@@ -92,9 +92,9 @@ def _connect(cat: Catalog):
 
     from .models import BedrockModel
 
-    session = boto3.Session()
+    session = boto3.Session()  # a new one, so that it looks up the role's keys now
     model = BedrockModel(session.get_credentials(), session.region_name, cat.model)
-    functions = boto3.client("lambda")
+    functions = session.client("lambda")
 
     def ask_collector(question: dict) -> dict:
         payload = json.dumps(question).encode()
@@ -103,17 +103,20 @@ def _connect(cat: Catalog):
             raise RuntimeError("the collector failed. Its log says why")
         return json.loads(reply["Payload"].read())
 
-    return model, boto3.client("logs"), ask_collector
+    return model, session.client("logs"), ask_collector
 
 
 def main() -> None:
-    """On AgentCore."""
+    """On AgentCore.
+
+    It starts this once, takes a snapshot, and begins every session from that copy. Whatever is made
+    before the first message is old and shared by all sessions, so connect for each message.
+    """
     cat = load()
-    model, logs, ask_collector = _connect(cat)
-    emit = OwnLog(logs, cat)
 
     def answer(request: dict) -> None:
-        agent.answer(model, request, ask_collector, logs, cat, emit)
+        model, logs, ask_collector = _connect(cat)
+        agent.answer(model, request, ask_collector, logs, cat, OwnLog(logs, cat))
 
     server(answer, ("0.0.0.0", 8080)).serve_forever()  # noqa: S104 - inside its own machine
 
