@@ -130,10 +130,9 @@ EXACTLY = (
     "The person asked for plan {number} again, with nothing else in it. Call propose_change with "
     "exactly these lists: {edits}"
 )
-NEW_DENY = (
-    "Not written yet. This adds a deny to the table for {names}, which has no access anyway. If "
-    "the person only wanted it left out of the plan, call propose_change again without that deny. "
-    "If they did ask for the deny, send the same again and it is accepted."
+NO_DENY = (
+    "No deny was written for {names}. It has no access anyway, and the person did not ask to deny "
+    "or block it, so it is only left out of the plan. Do not say that it is denied."
 )
 DROPPED = (
     "Not written yet. Compared with plan {number}, this leaves out {steps}, and the person said "
@@ -172,6 +171,12 @@ ASK = (
     "judgement, and do not ask. Ask only if the facts are a real reason for concern."
 )
 # Asking once too often costs one step. Missing it leaves the person without a button.
+# Whether the person wants access blocked, and not only left out of a plan.
+SAYS_DENY = re.compile(
+    r"\b(deny|denied|block\w*|forbid\w*|prevent\w*|ban|banned|never|stop|revoke|lock\w*|make sure"
+    r"|cannot|(?:must|should|may|can) ?not|(?:mustn|shouldn|can)['’]?t)\b",
+    re.IGNORECASE,
+)
 REDO = re.compile(
     r"\s*(?:please )?(?:redo|(?:go )?back to|return to|use) plan (\d+)\W*", re.IGNORECASE
 )
@@ -209,6 +214,7 @@ class Toolbox:
         self.fine: list[str] = []  # what the agent judges to be harmless, next to that one
         self.asked = ""  # what the person just wrote, to remind the model of it
         self.seen = 0  # how many plans there were then
+        self.no_deny: list[str] = []  # denies that the model added by itself, and code left out
         self.pushed = 0  # how often it was told that a review needs a whole plan
         self.reminded: set[str] = set()  # what it was told already, once each per message
         self.case: dict | None = None  # the case file, once it was fetched for this message
@@ -309,6 +315,8 @@ class Toolbox:
             return f"This plan overrules the table's owner, who denies {_and(self.proposal.lifts)}."
         if self.proposal and self.number not in self.pulls and PULL.search(said):
             return f"There is no pull request yet. Building plan {self.number} opens one."
+        if self.proposal and self.no_deny and re.search(r"\b(den(y|ies|ied)|block)", said, re.I):
+            return f"This plan only leaves out {_and(self.no_deny)}. It adds no deny for it."
         if self.in_place_already and not self.proposal:
             return "There is nothing left to build. The access is like that already."
         if not CLAIMS.search(said) and (self.proposal or not self._decided()):
@@ -409,6 +417,15 @@ class Toolbox:
             "remove": [a for a in remove if a not in odd],
             "deny": [*deny, *(a for a in remove if a in odd)],
         }
+        # "Take it out of the plan" is not "deny it". The real model kept mixing these up.
+        before = {a for plan, _ in self.plans[: self.seen] for a in plan.deny}
+        self.no_deny = sorted(
+            a for a in set(lists["deny"]) - odd - before - live.allow - live.deny
+            if a in self.cat.accesses and not SAYS_DENY.search(self.asked)
+        )  # fmt: skip
+        lists["deny"] = [a for a in lists["deny"] if a not in self.no_deny]
+        if self.no_deny and not any(lists.values()):
+            raise ToolError(NO_DENY.format(names=", ".join(self.no_deny)))
         busy = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
                 if f["kind"] == "unusual_volume"}  # fmt: skip
         own |= set(fine)
@@ -452,15 +469,9 @@ class Toolbox:
 
     def _doubt(self, p: Change) -> str | None:
         """What a plan does that the person may not have asked for. Said once, then it is up to the
-        model. Real models added a deny for what was to be left out, and forgot the other steps."""
+        model. The real model once forgot the other steps of the last plan."""
         if self.asked == REVIEW:
             return None
-        odd = {f"{f['function']}/{f['table']}" for f in self._case()["findings"]
-               if f["kind"] in QUESTIONS}  # fmt: skip
-        idle = [a for a in p.deny if a not in odd and not p.before.works(a)]
-        if idle and not SAYS_GONE.search(self.asked) and NEW_DENY not in self.reminded:
-            self.reminded.add(NEW_DENY)
-            return NEW_DENY.format(names=", ".join(idle))
         last = self.plans[self.seen - 1][0] if self.seen else None
         if not last or last.before != p.before or REDO.fullmatch(self.asked):
             return None
@@ -510,6 +521,7 @@ class Toolbox:
                 for n in called
                 if n != number and 0 < n <= self.seen
             ]
+        advice += [NO_DENY.format(names=", ".join(self.no_deny))] if self.no_deny else []
         advice += [OVERRULES] if leaves["overrules_the_owner"] else []
         advice += [UNFINISHED] if leaves["still_wrong"] else []
         advice += [ASK] if leaves["stands_out_too"] else []

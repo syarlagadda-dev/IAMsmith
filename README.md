@@ -493,7 +493,9 @@ uv run iamsmith eval --model ollama
 The [model-eval workflow](.github/workflows/model-eval.yml) runs the Ollama version on GitHub, with gpt-oss:20b, the smaller sibling of
 the model used on Bedrock. The real model was scored on Bedrock on
 December 30, 2026, and what it got wrong led to small checks in code: a review must end with a whole plan, far more reads than usual
-must end in a question, and going back to a plan must give exactly that plan.
+must end in a question, and going back to a plan must give exactly that plan. The version after that got 33 of 36 right in three rounds.
+The misses: twice it added a deny when asked to leave an access out of the plan, which code now leaves out, and once it asked which
+plan was meant.
 
 ## Which side holds the permissions
 
@@ -626,10 +628,11 @@ access logs to CloudWatch itself, so each Lambda logs its own attempts.
 - The list of approved repositories can be longer, but a pull request can only edit an `infra/access.tf` in the standard style.
   Repositories that set permissions in another way would need their own way to edit them.
 - The repo finder reads public repositories only. A private one would need a token that can only read.
-- The page, the sign-in and **Start over** have run on AWS. The agent's calls to Bedrock and the GitHub App have been tested only
-  against simulations so far.
+- The page, the sign-in and **Start over** have run on AWS. The agent's model has been scored on Bedrock,
+  but the whole agent and the GitHub App have been tested only against simulations so far.
 - What the agent says in the chat is written by a model and can be wrong. The table, the findings, the plan and the
   pull request do not depend on it. Read the changes and their labels, not the explanation.
+- The plan is the model's choice, so check that it has what you asked for and nothing else before you press Build.
 - The Lambdas report their own attempts. One whose code was changed could leave some out or invent some, though only under its
   own name. CloudTrail data events would be independent, but they cost money.
 - A Lambda that keeps trying a table that nobody has denied can look like a real need. See [the results](#prompt-injection-results).

@@ -844,15 +844,37 @@ def test_going_back_to_a_plan_gives_exactly_that_plan(world):
     assert world.ask("Redo plan 1, but without dev-reader.", Script(less)).number == 2
 
 
-def test_a_claimed_pull_request_and_a_needless_deny_are_pointed_out(world):
-    lists = {**FIXES, "allow": ["dev-reader/dev-table"], "deny": ["admin-reader/dev-table"]}
-    plan = ("propose_change", {**lists, "repository": HERE})
-    model = Script(plan, plan, says="I\u2019ve just created a pull\u2011request for it.")
+def test_a_claimed_pull_request_is_pointed_out(world):
+    says = "I\u2019ve just created a pull\u2011request for it."
     events = []
-    world.ask("I don't want admin-reader to get the dev-table.", model, events.append)
-    assert "has no access anyway" in str(model.seen[1])  # and it is accepted the second time
+    model = Script(("propose_change", {**FIXES, "repository": HERE}), says=says)
+    world.ask(REVIEW, model, events.append)
     [note] = [e["text"] for e in events if e["event"] == "note"]
     assert note == "There is no pull request yet. Building plan 1 opens one."
+
+
+def test_leaving_an_access_out_is_not_denying_it(world):
+    """The real model kept adding a deny to the table when it was only to leave something out."""
+    idle, less = "admin-reader/dev-table", {**FIXES, "allow": ["dev-reader/dev-table"]}
+    plan = ("propose_change", {**less, "deny": [idle], "repository": HERE})
+    world.ask(REVIEW, Script(("propose_change", {**FIXES, "repository": HERE})))
+    events = []
+
+    def edits(asked, *calls, says="Is the plan right?"):
+        events.clear()
+        return world.ask(asked, Script(*calls, says=says), events.append).proposal.edits()
+
+    out = "I don't want admin-reader to get the dev-table, so take that out of the plan."
+    assert edits(out, plan, says="It denies admin-reader the dev-table.") == less
+    [note] = [e["text"] for e in events if e["event"] == "note"]
+    assert note.endswith("leaves out admin-reader access to dev-table. It adds no deny for it.")
+    for asked in ("Deny admin-reader the dev-table.", "admin-reader must never read dev-table.",
+                  "Make sure that admin-reader can't read dev-table."):  # fmt: skip
+        assert edits(asked, plan) == {**less, "deny": [idle]}
+    assert edits("And what about dev-reader?", plan)["deny"] == [idle]  # asked for before
+    # A deny is how a model may also fix access that the role has.
+    conflict = {**FIXES, "remove": [], "deny": ["client-reader/admin-table"], "repository": HERE}
+    assert "client-reader/admin-table" in str(edits("Fix it.", ("propose_change", conflict)))
 
 
 def test_steps_that_nobody_spoke_about_stay_in_the_plan(world):
