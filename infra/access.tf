@@ -9,7 +9,6 @@ resource "aws_iam_role_policy_attachments_exclusive" "client_reader" {
   role_name = aws_iam_role.reader["client-reader"].name
   policy_arns = [
     "${local.policy_arn}-client-reader-baseline",
-    "${local.policy_arn}-read-admin-table",
     "${local.policy_arn}-read-client-table",
   ]
 }
@@ -19,6 +18,7 @@ resource "aws_iam_role_policy_attachments_exclusive" "dev_reader" {
   policy_arns = [
     "${local.policy_arn}-dev-reader-baseline",
     "${local.policy_arn}-read-client-table",
+    "${local.policy_arn}-read-dev-table",
   ]
 }
 
@@ -28,6 +28,7 @@ resource "aws_iam_role_policy_attachments_exclusive" "admin_reader" {
     "${local.policy_arn}-admin-reader-baseline",
     "${local.policy_arn}-read-admin-table",
     "${local.policy_arn}-read-client-table",
+    "${local.policy_arn}-read-dev-table",
   ]
 }
 
@@ -82,5 +83,9 @@ resource "aws_dynamodb_resource_policy" "admin_table" {
 # With the date, so that nobody is asked again.
 
 locals {
-  confirmed = {}
+  confirmed = {
+    "admin-reader/client-table" = "2026-12-31"
+    "admin-reader/dev-table"    = "2026-12-31"
+    "dev-reader/dev-table"      = "2026-12-31"
+  }
 }
